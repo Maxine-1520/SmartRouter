@@ -1,7 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import { ConnectionPolicy, validKeyPolicy } from '../src/shared/key-policy';
 import { codexAccess, codexPanelFor, goalConfirmation, goalDrafts } from '../src/shared/codex';
 
 describe('Codex 会话入口', () => {
+  it('校验每次握手的 Key 和完整策略，新版连接拒绝降级', () => {
+    const gate = new ConnectionPolicy();
+    const legacy = { kind: 'cf_hello', keyId: 'one' };
+    const policy = { files: true, host: false, native: true, nativeOnly: true, codexWorkspaceOnly: true };
+    expect(gate.accept(legacy, 'one')).toBe(true);
+    expect(gate.accept(legacy, 'one', true)).toBe(false);
+    expect(gate.accept({ ...legacy, policy }, 'other')).toBe(false);
+    expect(gate.accept({ ...legacy, policy }, 'one')).toBe(true);
+    expect(gate.accept(legacy, 'one')).toBe(false);
+    expect(gate.accept({ kind: 'cf_policy', policy: { files: true } }, 'one')).toBe(false);
+    for (const patch of [{ files: '1' }, { host: true }, { native: false }, { codexWorkspaceOnly: false }]) {
+      expect(validKeyPolicy({ ...policy, ...patch })).toBe(false);
+    }
+    expect(gate.current).toEqual(policy);
+  });
   it('只对完整的 Codex 查询和分叉命令打开本地界面', () => {
     expect(codexPanelFor('codex', ' /goal  ')).toBe('goal');
     expect(codexPanelFor('codex', '/goal status')).toBe('goal');

@@ -5,6 +5,7 @@ import { connect, type Socket } from 'node:net';
 import { gunzip } from 'node:zlib';
 import WebSocket from 'ws';
 import type { ConnState, Frame, SendOptions } from '../shared/types';
+import { ConnectionPolicy, POLICY_MISMATCH } from '../shared/key-policy';
 import { LETSENCRYPT_ROOTS } from './roots';
 import type { Ticket } from './ticket';
 
@@ -49,6 +50,8 @@ export class GatewayClient extends EventEmitter {
   private readonly outbox = new Map<string, Outgoing>();
   /** 本机 sshd 端口；登记成功后才接受网关的回连数据流 */
   private hostPort: number | undefined;
+  private hostHello: unknown;
+  private readonly permissions = new ConnectionPolicy();
   /** 回连数据流：编号（32 位十六进制）→ 本机 sshd 连接 */
   private readonly streams = new Map<string, Socket>();
 
@@ -67,7 +70,7 @@ export class GatewayClient extends EventEmitter {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
@@ -174,12 +177,12 @@ export class GatewayClient extends EventEmitter {
     this.connect();
   }
 
-  stop() {
+  stop(error?: string) {
     this.running = false;
     clearTimeout(this.retryTimer);
     clearInterval(this.watchdog);
     this.dropSocket();
-    this.setStatus('disconnected');
+    this.setStatus('disconnected', error);
   }
 
   /** 丢弃当前连接且不触发重连（先摘掉监听，免得旧连接的 close 再安排一次重连）。 */
@@ -316,6 +319,16 @@ export class GatewayClient extends EventEmitter {
   }
 
   private onFrame(frame: Frame) {
+    if (frame.kind === 'cf_hello' || frame.kind === 'cf_policy') {
+      if (!this.permissions.accept(frame, this.ticket.id, this.surface === 'vscode')) return this.stop(POLICY_MISMATCH);
+      if (frame.kind === 'cf_hello' || !this.permissions.current?.host) {
+        this.hostPort = undefined;
+        this.hostHello = undefined;
+        for (const local of this.streams.values()) local.destroy();
+        this.streams.clear();
+      }
+      if (frame.kind === 'cf_policy') this.emit('state', this.state());
+    }
     if (frame.kind === 'cf_hello') {
       this.attempts = 0;
       // 重连后也应立即收回已撤销的文件浏览和本机控制权限。
@@ -324,7 +337,10 @@ export class GatewayClient extends EventEmitter {
       this.resubscribe();
       for (const item of this.outbox.values()) this.raw(item.frame);
       // 每次（重）连都重新登记本机远程控制：由主进程确认 sshd 就绪后调用 registerHost
-      if (this.surface === 'desktop' && (frame.policy as { host?: boolean } | undefined)?.host !== false) this.emit('host-hello', frame.host);
+      if (this.surface === 'desktop' && this.permissions.current?.host !== false) {
+        this.hostHello = frame.host;
+        this.emit('host-hello', frame.host);
+      }
       return;
     }
     if (this.surface === 'vscode' && frame.kind?.startsWith('cf_tunnel_')) return;
@@ -351,8 +367,13 @@ export class GatewayClient extends EventEmitter {
     this.emit('frame', frame);
   }
 
+  /** sshd 检查异步完成时，核对是否仍然是同一次获得授权的握手。 */
+  acceptsHost(info: unknown): boolean {
+    return this.status === 'connected' && this.surface === 'desktop' && this.permissions.current?.host !== false && !!info && info === this.hostHello;
+  }
+
   registerHost(host: { port: number; username: string; hostname: string; hostKey: string }) {
-    if (this.surface !== 'desktop') return;
+    if (this.surface !== 'desktop' || this.status !== 'connected' || this.permissions.current?.host === false) return;
     this.hostPort = host.port;
     this.raw({ type: 'cf.host.register', username: host.username, hostname: host.hostname, hostKey: host.hostKey });
   }
@@ -364,7 +385,7 @@ export class GatewayClient extends EventEmitter {
   private openStream(streamId: string) {
     const port = this.hostPort;
     const ws = this.ws;
-    if (!port || !ws || !/^[0-9a-f]{32}$/.test(streamId) || this.streams.has(streamId)) return;
+    if (this.status !== 'connected' || this.permissions.current?.host === false || !port || !ws || !/^[0-9a-f]{32}$/.test(streamId) || this.streams.has(streamId)) return;
     const id = Buffer.from(streamId, 'hex');
     const local = connect(port, '127.0.0.1');
     this.streams.set(streamId, local);

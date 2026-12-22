@@ -22,7 +22,7 @@ export function App() {
   const { message } = AntApp.useApp();
   const [connection, setConn] = useState<ConnState>({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0 });
   const [access, setAccess] = useState<{ keyId: string; policy?: KeyPolicy }>();
-  const conn = { ...connection, policy: access?.keyId === connection.keyId ? access?.policy : undefined };
+  const conn = { ...connection, policy: connection.policy ?? (access?.keyId === connection.keyId ? access?.policy : undefined) };
   const generation = useRef(0);
   useEffect(() => {
     if (conn.status !== 'connected' || !conn.keyId) return;

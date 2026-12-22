@@ -6,6 +6,7 @@
 // - 从后台回到前台立即重连（手机锁屏、切后台时连接经常被系统断掉）。
 // 手机掉线不会让网关停止任务（连接带 client=mobile），回来后接着看结果。
 import type { ConnState, Frame, SendOptions } from '@shared/types';
+import { ConnectionPolicy, POLICY_MISMATCH } from '@shared/key-policy';
 import { openSocket, request, type Endpoint } from './native';
 import type { Ticket } from './ticket';
 
@@ -32,6 +33,7 @@ export class MobileGateway {
   private socket: ReturnType<typeof openSocket> | undefined;
   private socketOpen = false;
   private running = false;
+  private readonly permissions = new ConnectionPolicy();
   private attempts = 0;
   private status: ConnState['status'] = 'disconnected';
   private lastError: string | undefined;
@@ -58,7 +60,7 @@ export class MobileGateway {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
@@ -121,14 +123,14 @@ export class MobileGateway {
     this.connect();
   }
 
-  stop() {
+  stop(error?: string) {
     this.running = false;
     clearTimeout(this.retryTimer);
     clearInterval(this.watchdog);
     this.socket?.close(1000, 'client stop');
     this.socket = undefined;
     this.socketOpen = false;
-    this.setStatus('disconnected');
+    this.setStatus('disconnected', error);
   }
 
   /** 网络恢复或回到前台：立即重连，不等退避；回到前台时连接可能已被系统断掉，直接重建。 */
@@ -226,7 +228,12 @@ export class MobileGateway {
   }
 
   private onFrameIn(frame: Frame) {
+    if (frame.kind === 'cf_hello' || frame.kind === 'cf_policy') {
+      if (!this.permissions.accept(frame, this.ticket.id)) return this.stop(POLICY_MISMATCH);
+      if (frame.kind === 'cf_policy') this.setStatus(this.status, this.lastError);
+    }
     if (frame.kind === 'cf_hello') {
+      if (frame.policy) this.emitFrame({ kind: 'cf_policy', policy: frame.policy });
       this.attempts = 0;
       this.setStatus('connected');
       this.resubscribe();

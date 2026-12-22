@@ -182,6 +182,7 @@ async function prepareHost(c: GatewayClient, info: unknown) {
   if (installing) return;
   setHost({ state: 'preparing', alias: h.alias });
   const status = await bridge.status();
+  if (client !== c || !c.acceptsHost(info)) return;
   if (status.state !== 'ready') return setHost({ state: 'needs-install', message: status.message, alias: h.alias });
   try {
     bridge.authorize(h.publicKey);
@@ -208,6 +209,8 @@ function connect() {
   client = c;
   c.on('state', () => pushState());
   c.on('frame', (frame) => {
+    if (c !== client) return;
+    if (frame.kind === 'cf_policy' && c.state().policy?.host === false) setHost({ state: 'offline' });
     send('chat:frame', frame);
     notifyDone(frame);
   });

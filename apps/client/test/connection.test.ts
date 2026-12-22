@@ -13,6 +13,8 @@ const fx = (name: string) => readFileSync(fileURLToPath(new URL('../../gateway/t
 const ROOT = fx('le/root.pem');
 const secret = 'K'.repeat(43);
 const ticket = (u: string) => 'cf2.' + Buffer.from(JSON.stringify({ u, k: secret, n: 'test' })).toString('base64url');
+const keyId = parseTicket(ticket('https://127.0.0.1')).id;
+const policy = { files: false, host: true, native: true, codexWorkspaceOnly: true };
 const servers: Array<Server | TcpServer> = [];
 afterAll(() => servers.forEach((s) => s.close()));
 
@@ -40,7 +42,7 @@ describe('trusting the gateway', () => {
       wss.on('connection', (ws, req) => {
         url = req.url ?? '';
         ws.on('message', (raw) => messages.push(JSON.parse(String(raw)).type));
-        ws.send(JSON.stringify({ kind: 'cf_hello', host: { publicKey: 'placeholder' }, policy: { files: false, host: true } }));
+        ws.send(JSON.stringify({ kind: 'cf_hello', keyId, host: { publicKey: 'placeholder' }, policy }));
       });
     });
     const c = new GatewayClient(parseTicket(ticket('https://127.0.0.1:' + port)), [ROOT], 'vscode');
@@ -57,8 +59,66 @@ describe('trusting the gateway', () => {
       await new Promise((r) => setTimeout(r, 100));
       expect(url).toBe('/v1/ws?client=vscode');
       expect(host).toBe(false);
-      expect(policies).toEqual([{ files: false, host: true }]);
+      expect(policies).toEqual([policy]);
       expect(messages).toEqual(['chat.subscribe']);
+    } finally { c.stop(); }
+  });
+  it('stops before replaying private messages when a reconnect drops the Key policy', async () => {
+    for (const surface of ['desktop', 'vscode'] as const) {
+      let handshakes = 0;
+      const sent: string[] = [];
+      const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {
+        wss.on('connection', (ws) => {
+          ws.on('message', (raw) => sent.push(String(raw)));
+          const first = ++handshakes === 1;
+          ws.send(JSON.stringify({ kind: 'cf_hello', keyId, policy: first ? policy : undefined }));
+          if (first) ws.close();
+        });
+      });
+      const c = new GatewayClient(parseTicket(ticket('https://127.0.0.1:' + port)), [ROOT], surface);
+      let queued = false;
+      try {
+        const refused = new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('重连未被拒绝')), 5000);
+          c.on('state', (state) => {
+            if (state.status === 'reconnecting' && !queued) {
+              queued = true;
+              c.send('test-session', '不应重发的研究资料', {});
+            } else if (state.status === 'disconnected') { clearTimeout(timer); resolve(); }
+          });
+        });
+        c.start();
+        await refused;
+        expect(queued).toBe(true);
+        expect(handshakes).toBe(2);
+        expect(c.state().error).toContain('权限策略');
+        expect(c.state().outbox).toBe(1);
+        expect(sent).toEqual([]);
+      } finally { c.stop(); }
+    }
+  }, 15_000);
+
+  it('does not register SSH after the gateway disables host control', async () => {
+    const sent: string[] = [];
+    const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {
+      wss.on('connection', (ws) => {
+        ws.on('message', (raw) => sent.push(String(raw)));
+        ws.send(JSON.stringify({ kind: 'cf_hello', keyId, host: { publicKey: 'fixture' }, policy }));
+        ws.send(JSON.stringify({ kind: 'cf_policy', policy: { ...policy, host: false } }));
+      });
+    });
+    const c = new GatewayClient(parseTicket(ticket('https://127.0.0.1:' + port)), [ROOT]);
+    let hello: unknown;
+    c.on('host-hello', (info) => { hello = info; });
+    try {
+      const disabled = new Promise<void>((resolve) => c.on('state', (s) => { if (s.policy?.host === false) resolve(); }));
+      c.start();
+      await disabled;
+      expect(hello).toBeDefined();
+      expect(c.acceptsHost(hello)).toBe(false);
+      c.registerHost({ port: 22, username: 'local', hostname: 'PC', hostKey: 'fixture' });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(sent).toEqual([]);
     } finally { c.stop(); }
   });
   it('accepts a certificate from the trusted root issued for the key\'s IP', async () => {
@@ -98,7 +158,7 @@ describe('host control tunnel', () => {
       setTimeout(() => reject(new Error('timeout')), 5000);
       void gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) =>
         wss.on('connection', (ws) => {
-          ws.send(JSON.stringify({ kind: 'cf_hello', keyId: 'x', host: null }));
+          ws.send(JSON.stringify({ kind: 'cf_hello', keyId, host: null }));
           let echoed = '';
           ws.on('message', (raw, isBinary) => {
             if (isBinary) {
@@ -132,7 +192,7 @@ describe('waking from sleep', () => {
       wss.on('connection', (ws) => {
         connections++;
         for (const other of wss.clients) if (other !== ws) other.close(4002, 'key in use on another computer');
-        ws.send(JSON.stringify({ kind: 'cf_hello', keyId: 'x', host: null }));
+        ws.send(JSON.stringify({ kind: 'cf_hello', keyId, host: null }));
       }),
     );
     const c = new GatewayClient(parseTicket(ticket(`https://127.0.0.1:${port}`)), [ROOT]);

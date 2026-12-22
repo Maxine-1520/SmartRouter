@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { GatewayClient } from '../../client/src/main/gateway';
+import { validKeyPolicy } from '../../client/src/shared/key-policy';
 import { parseTicket } from '../../client/src/main/ticket';
 import type { Frame, KeyPolicy, Me, Project } from '../../client/src/shared/types';
 import { RemoteDocuments } from './documents';
@@ -47,7 +48,7 @@ export function activate(context: vscode.ExtensionContext) {
     const client = new GatewayClient(ticket, undefined, 'vscode');
     const me = await client.http<Me>('GET', '/v1/me');
     if (pending !== epoch) return;
-    if (me.keyId !== ticket.id || !me.policy) throw new Error('需要本分支配套网关 0.40.0，当前网关尚未提供 Key 策略。');
+    if (me.keyId !== ticket.id || !validKeyPolicy(me.policy)) throw new Error('需要本分支配套网关 0.40.0，当前网关尚未提供 Key 策略。');
     if (save) {
       saving = true;
       try { await context.secrets.store(secretName, raw.trim()); }
@@ -62,7 +63,7 @@ export function activate(context: vscode.ExtensionContext) {
       const state = client.state();
       if (state.status === 'disconnected') {
         disconnect();
-        report(new Error('连接已失效，请检查 Key。'));
+        report(new Error(state.error || '连接已失效，请检查 Key。'));
         return;
       }
       const online = state.status === 'connected';
@@ -129,8 +130,12 @@ export function activate(context: vscode.ExtensionContext) {
     const client = requireClient();
     const me = await client.http<Me>('GET', '/v1/me');
     if (client !== current) return;
+    if (me.keyId !== client.ticket.id || !validKeyPolicy(me.policy)) {
+      disconnect();
+      throw new Error('网关身份或权限策略已变化，请检查版本后重新连接。');
+    }
     policy = me.policy;
-    if (policy?.files) docs.refresh(); else docs.clear();
+    if (policy.files) docs.refresh(); else docs.clear();
     tree.refresh();
   });
   command('more', (entry) => entry?.kind === 'more' && tree.more(entry));
