@@ -40,6 +40,9 @@ const deletedProjects: string[] = [];
 const runEvents = new Map<string, Frame[]>();
 /** 新建会话时收到的类型（会话 ID → provider） */
 const createdProviders = new Map<string, string>();
+const noThread = new Set<string>();
+const forks: string[] = [];
+let beforeForkReply: (() => Promise<void>) | undefined;
 /** 已上传过的那张图（对话记录里出现同样内容时网关给原路径） */
 const UPLOADED_PNG = Buffer.from('uploaded-png');
 const scheduled: Array<{ id: string; sessionId: string; content: string; scheduledFor: string; status: string; options?: unknown }> = [];
@@ -107,7 +110,22 @@ function fakeCloudCli(): Promise<Server> {
     if (url.pathname === '/api/providers/sessions/running')
       return send(200, { success: true, data: { sessions: [...[...running].map((sessionId) => ({ sessionId })), ...[...backgroundOnly].map((sessionId) => ({ sessionId, background: true, canInterrupt: false, tasks: [{ taskId: 'bg-1', taskType: 'local_bash', description: 'npm test', startedAt: 1 }] }))] } });
     const pid = url.pathname.match(/^\/api\/providers\/sessions\/([\w-]+)\/provider-id$/);
+    if (pid && noThread.has(pid[1]!)) return send(409, { error: { code: 'PROVIDER_SESSION_ID_NOT_AVAILABLE' } });
+    if (pid && createdProviders.get(pid[1]!) === 'codex') writeFileSync(join(codexHome, 'prov-' + pid[1]), sessions.get(pid[1]!)!);
     if (pid) return send(200, { success: true, data: { sessionId: 'prov-' + pid[1] } });
+    const fork = url.pathname.match(/^\/api\/providers\/sessions\/([\w-]+)\/fork$/);
+    if (fork && req.method === 'POST') {
+      const source = fork[1]!;
+      if (noThread.has(source)) return send(409, { error: { code: 'FORK_SOURCE_NOT_READY' } });
+      if (Object.keys(body).length) return send(400, { error: 'unexpected arguments' });
+      forks.push(source);
+      const projectPath = sessions.get(source)!;
+      const id = 'sess-' + (sessions.size + 1).toString().padStart(4, '0');
+      sessions.set(id, projectPath);
+      createdProviders.set(id, 'codex');
+      await beforeForkReply?.();
+      return send(201, { success: true, data: { sessionId: id, projectPath, provider: 'codex' } });
+    }
     if (url.pathname === '/api/scheduled-messages' && req.method === 'GET') {
       const sid = url.searchParams.get('sessionId');
       return send(200, { success: true, data: scheduled.filter((x) => x.status === 'pending' && (!sid || x.sessionId === sid)) });
@@ -244,6 +262,20 @@ const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'fake' } });
+  if (m.method === 'thread/read') {
+    const id = m.params.threadId;
+    if (m.params.includeTurns !== false) return send({ id: m.id, error: { message: 'no history' } });
+    return send({ id: m.id, result: { thread: { id, cwd: fs.readFileSync(path.join(home, id), 'utf8') } } });
+  }
+  if (m.method === 'thread/goal/get') {
+    // 同号反向请求不应冒充应答，中文被拆在两个数据块中也不能损坏。
+    send({ id: m.id, method: 'mock/serverRequest', params: {} });
+    const goal = { threadId: m.params.threadId, status: 'complete', objective: '测试目标', tokenBudget: 100, tokensUsed: 7, timeUsedSeconds: 8, extra: 'private' };
+    const line = Buffer.from(JSON.stringify({ id: m.id, result: { goal } }) + '\\n');
+    const cut = line.indexOf(Buffer.from('测试')) + 1;
+    process.stdout.write(line.subarray(0, cut));
+    return setTimeout(() => process.stdout.write(line.subarray(cut)), 20);
+  }
   if (m.method === 'hooks/list') {
     const file = path.join(home, 'hooks.json');
     const config = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -292,6 +324,17 @@ beforeAll(async () => {
   gateway.state.setLimits({ total: 1, perKey: 1, queue: 3 });
   gateway.state.issue(digestOf(secretA), 'A');
   gateway.state.issue(digestOf(secretB), 'B');
+  // 同机可能已有正式网关在监听 47100。给测试 Key 预留系统选择的回环端口，不连接真实服务。
+  const probe = createTcpServer();
+  await new Promise<void>((done) => probe.listen(0, '127.0.0.1', done));
+  const port = (probe.address() as { port: number }).port;
+  await new Promise<void>((done) => probe.close(() => done()));
+  const registerHost = gateway.state.setHost.bind(gateway.state);
+  gateway.state.setHost = (id, host) => {
+    const key = gateway.state.byId(id);
+    if (!key.host) key.host = { ...host, port, updatedAt: Date.now() };
+    return registerHost(id, host);
+  };
   await gateway.start();
   base = `https://127.0.0.1:${gateway.port}`;
 });
@@ -538,6 +581,63 @@ describe('gateway', () => {
     expect(JSON.stringify(providers)).not.toContain('example.com');
   });
 
+  it('reads native Goal state only for an owned Codex session and returns a minimal snapshot', async () => {
+    const id = (await api(secretA, 'POST', '/v1/sessions', { projectId: projectA, provider: 'codex' })).body.sessionId;
+    const endpoint = `/v1/sessions/${id}/codex/goal`;
+    expect((await api(secretB, 'GET', endpoint)).status).toBe(404);
+    expect((await api(secretA, 'GET', `/v1/sessions/${sessionA}/codex/goal`)).status).toBe(404);
+    expect((await api(secretA, 'POST', endpoint)).status).toBe(405);
+    noThread.add(id);
+    expect((await api(secretA, 'GET', endpoint)).body).toEqual({ ready: false, goal: null });
+    noThread.delete(id);
+    expect((await api(secretA, 'GET', endpoint + '?threadId=other')).body).toEqual({
+      ready: true, goal: { status: 'complete', objective: '测试目标', tokensUsed: 7, tokenBudget: 100, timeUsedSeconds: 8 },
+    });
+    expect(runEvents.has(id)).toBe(false);
+  });
+
+  it('forks an idle Codex session once through CloudCLI and keeps the new id under the same Key', async () => {
+    const id = (await api(secretA, 'POST', '/v1/sessions', { projectId: projectA, provider: 'codex' })).body.sessionId;
+    const path = `/v1/sessions/${id}/codex/fork`;
+    expect((await api(secretB, 'POST', path)).status).toBe(404);
+    expect((await api(secretA, 'GET', path)).status).toBe(405);
+    expect((await api(secretA, 'POST', path, { cwd: '/tmp' })).status).toBe(400);
+    expect((await api(secretA, 'POST', `/v1/sessions/${sessionA}/codex/fork`)).status).toBe(404);
+    noThread.add(id);
+    expect((await api(secretA, 'POST', path)).body.error.code).toBe('FORK_SOURCE_NOT_READY');
+    noThread.delete(id);
+    running.add(id);
+    expect((await api(secretA, 'POST', path)).body.error.code).toBe('SESSION_BUSY');
+    running.delete(id);
+    gateway.admission.release(id);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    const proceed = new Promise<void>((resolve) => { release = resolve; });
+    beforeForkReply = () => { enter(); return proceed; };
+    const first = api(secretA, 'POST', path);
+    const a = await client(secretA, true);
+    try {
+      await entered;
+      expect((await api(secretA, 'POST', path)).status).toBe(429);
+      a.ws.send(JSON.stringify({ type: 'chat.send', sessionId: id, content: 'overlap', clientMessageId: 'fork-overlap' }));
+      expect((await a.next((f) => f.clientMessageId === 'fork-overlap')).code).toBe('SESSION_FORKING');
+      expect(runEvents.has(id)).toBe(false);
+    } finally {
+      a.ws.close();
+      beforeForkReply = undefined;
+      release();
+    }
+    const result = await first;
+    expect(result.status).toBe(201);
+    expect(forks).toEqual([id]);
+    const next = result.body.sessionId;
+    expect(next).not.toBe(id);
+    expect(sessions.get(next)).toBe(sessions.get(id));
+    expect((await api(secretA, 'GET', `/v1/sessions/${next}/messages`)).status).toBe(200);
+    expect((await api(secretB, 'GET', `/v1/sessions/${next}/messages`)).status).toBe(404);
+  });
+
   it('lets the manager choose which kinds of conversation each key may use', async () => {
     const idA = gateway.state.byDigest(digestOf(secretA))!.id;
     const codexSession = (await api(secretA, 'POST', '/v1/sessions', { projectId: projectA, provider: 'codex' })).body.sessionId as string;
@@ -551,6 +651,8 @@ describe('gateway', () => {
       expect((gateway.manage({ op: 'keys.update', id: idA, providers: ['claude'] }) as { providers: string[] }).providers).toEqual(['claude']);
       const denied = await api(secretA, 'POST', '/v1/sessions', { projectId: projectA, provider: 'codex' });
       expect(denied.status).toBe(403);
+      expect((await api(secretA, 'GET', `/v1/sessions/${codexSession}/codex/goal`)).status).toBe(403);
+      expect((await api(secretA, 'POST', `/v1/sessions/${codexSession}/codex/fork`)).status).toBe(403);
       expect(denied.body.error).toEqual({ code: 'PROVIDER_DENIED', message: '这把 Key 没有开通 Codex，请联系管理员' });
       expect((await api(secretA, 'POST', `/v1/sessions/${codexSession}/scheduled`, { content: 'x', scheduledFor: new Date(Date.now() + 3_600_000).toISOString() })).status).toBe(403);
       const providers = (await api(secretA, 'GET', '/v1/providers')).body.providers as Array<{ id: string; ready: boolean; reason?: string }>;

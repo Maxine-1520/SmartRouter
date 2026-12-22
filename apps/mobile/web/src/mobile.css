@@ -33,6 +33,10 @@ body { -webkit-tap-highlight-color: transparent; overscroll-behavior: none; }
 .composer-selects { display: flex; gap: 6px; margin-top: 6px; }
 .composer-selects .ant-select { flex: 1 1 0; min-width: 0; width: auto !important; }
 .composer-selects .ant-select:first-child { flex-grow: 1.4; }
+@media (max-width: 360px) {
+  .composer-selects:has(.codex-access) .ant-select:first-child { flex-grow: 1.15; }
+  .composer-selects:has(.codex-access) .ant-select-prefix { display: none; }
+}
 .composer-tools { flex-wrap: nowrap; gap: 0; margin-top: 4px; }
 .composer-tools :is(.ant-btn-text, .ant-btn-variant-text) { width: 36px; height: 36px; padding: 0; font-size: 18px; flex-shrink: 0; }
 .composer-tools :is(.ant-btn-text, .ant-btn-variant-text):not(:disabled) { color: var(--text-2); }

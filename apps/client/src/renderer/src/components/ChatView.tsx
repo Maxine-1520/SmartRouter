@@ -1,4 +1,4 @@
-import { ArrowUpOutlined, BulbOutlined, CameraOutlined, CloseOutlined, CompressOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
+import { ArrowUpOutlined, BulbOutlined, CameraOutlined, CloseOutlined, CompressOutlined, ControlOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
 import { Alert, App as AntApp, Button, Input, Select, Spin } from 'antd';
 import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, type ChatItem, type ChatState, type UserAttachment } from '@shared/chat';
@@ -14,6 +14,8 @@ import { PermissionCard } from './PermissionCard';
 import { ScheduleBanner, SchedulePicker, useScheduled } from './Schedule';
 import { BackgroundBar, Checklist, PlanRecord, QuestionRecord } from './SpecialTools';
 import { UsageRing } from './UsageRing';
+import { CodexSession } from './CodexSession';
+import { codexAccess, codexPanelFor, type CodexPanel } from '@shared/codex';
 
 const cf = window.claudefans;
 
@@ -65,18 +67,20 @@ const WINDOW = 60;
 // v3：默认 Opus · 推理强度 high · 完全放行
 const PREFS_KEY = 'claudefans.composer.v3';
 const DEFAULT_PREFS: SendOptions = { model: 'opus', effort: 'high', permissionMode: 'bypassPermissions' };
-// Codex、Antigravity 各自单独记一份（模型名完全不同）；一律完全放行，没有权限确认
+// Codex 的权限与模型偏好在本机按 Key 保存；旧客户端的通用设置仅用于首次迁移。
 const CODEX_PREFS_KEY = 'claudefans.composer.codex.v1';
 const AGY_PREFS_KEY = 'claudefans.composer.agy.v1';
 const CODEX_PREFS: SendOptions = { permissionMode: 'bypassPermissions' };
-const prefsKey = (provider: Provider) => (provider === 'codex' ? CODEX_PREFS_KEY : provider === 'agy' ? AGY_PREFS_KEY : PREFS_KEY);
-function loadPrefs(provider: Provider): SendOptions {
+const prefsKey = (provider: Provider, key: string | null) => (provider === 'codex' ? CODEX_PREFS_KEY + '.' + key : provider === 'agy' ? AGY_PREFS_KEY : PREFS_KEY);
+function loadPrefs(provider: Provider, key: string | null): SendOptions {
   const base = provider === 'claude' ? DEFAULT_PREFS : CODEX_PREFS;
   try {
-    const saved = { ...base, ...(JSON.parse(localStorage.getItem(prefsKey(provider)) ?? '{}') as SendOptions) };
+    const stored = localStorage.getItem(prefsKey(provider, key)) ?? (provider === 'codex' ? localStorage.getItem(CODEX_PREFS_KEY) : null);
+    const saved = { ...base, ...(JSON.parse(stored ?? '{}') as SendOptions) };
+    if (provider === 'codex') return { ...saved, permissionMode: codexAccess(saved.permissionMode) };
     return provider === 'claude' ? saved : { ...saved, permissionMode: 'bypassPermissions' };
   } catch {
-    return base;
+    return provider === 'codex' ? { permissionMode: 'acceptEdits' } : base;
   }
 }
 
@@ -91,7 +95,7 @@ const MODES: Array<{ value: NonNullable<SendOptions['permissionMode']>; label: s
   { value: 'plan', label: '计划模式' },
 ];
 
-type ChatProps = { sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void };
+type ChatProps = { sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
 
 /** 先弄清这段对话是 Claude、Codex 还是 Antigravity（对话列表里有就直接用，没有再问网关），再显示对话 */
 export function ChatView(props: ChatProps) {
@@ -112,21 +116,23 @@ export function ChatView(props: ChatProps) {
     };
   }, [provider, online, props.sessionId]);
   if (!provider) return <Spin style={{ display: 'block', margin: '40px auto' }} />;
-  return <ChatBody {...props} provider={provider} />;
+  return <ChatBody key={provider} {...props} provider={provider} />;
 }
 
-function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: ChatProps & { provider: Provider }) {
+function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
   const { message } = AntApp.useApp();
   const codex = provider === 'codex';
   const agy = provider === 'agy';
-  /** 不是 Claude：没有权限模式，模型表来自对应的 CLI（/compact 只有 Codex 不支持） */
+  /** 不是 Claude：模型表来自对应的 CLI（/compact 只有 Codex 不支持） */
   const other = provider !== 'claude';
   const [state, dispatch] = useReducer(reducer, undefined, emptyChat);
   const [focus, toggleFocus] = useFocusMode();
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
-  const [prefs, setPrefs] = useState<SendOptions>(() => loadPrefs(provider));
+  const [prefs, setPrefs] = useState<SendOptions>(() => loadPrefs(provider, conn.keyId));
+  const [panel, setPanel] = useState<CodexPanel>();
+  const localCommand = codexPanelFor(provider, draft);
   const [attachments, setAttachments] = useState<Pending[]>([]);
   const [uploading, setUploading] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -319,11 +325,11 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
 
   useEffect(() => {
     try {
-      localStorage.setItem(prefsKey(provider), JSON.stringify(prefs));
+      localStorage.setItem(prefsKey(provider, conn.keyId), JSON.stringify(prefs));
     } catch {
       /* 本地偏好保存失败不影响使用 */
     }
-  }, [prefs]);
+  }, [prefs, provider, conn.keyId]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -413,6 +419,18 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
   const addPhotos = (pick?: (onUpload: () => void) => Promise<Array<Attachment & { preview?: string }>>) => (pick ? upload(pick) : Promise.resolve());
   const pickFiles = () => upload((onUpload) => cf.api.pickAndUpload(onUpload));
 
+  // 查询与分叉不能走普通发送、插话、立即发送或定时发送，尤其不能为查询状态而停止当前任务。
+  const openCommand = () => {
+    if (!localCommand) return false;
+    if (attachments.length || uploading) {
+      message.warning('会话命令不能附带文件，请先处理附件');
+      return true;
+    }
+    setPanel(localCommand);
+    setDraft('');
+    return true;
+  };
+
   /** 运行中补充信息（插话）：下一次工具调用后送达 Claude；这一轮先结束了就作为下一条消息发出 */
   const interject = async () => {
     const text = draft.trim();
@@ -453,6 +471,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
   };
 
   const send = async () => {
+    if (openCommand()) return;
     // Claude 还在工作（包括这一轮结束后只剩后台任务）：作为插话送达，不打断任何任务
     if (state.running || state.queuePosition != null || state.background.length > 0) return interject();
     const text = draft.trim();
@@ -495,10 +514,22 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
         <Select size="small" variant="filled" style={{ width: 104 }} prefix={<BulbOutlined />} value={prefs.effort} placeholder="推理" options={efforts.map((e) => ({ value: e.value, label: e.value }))} onChange={(value) => setPrefs((p) => ({ ...p, effort: value }))} />
       )}
       {!other && <Select size="small" variant="filled" style={{ width: 124 }} value={prefs.permissionMode} options={MODES} onChange={(value) => setPrefs((p) => ({ ...p, permissionMode: value }))} />}
+      {codex && (
+        <IconTip title="Codex 会话设置、目标与分叉">
+          <Button className="codex-access" size="small" icon={<ControlOutlined />} aria-label="Codex 会话设置、目标与分叉" onClick={() => setPanel('status')}>
+            {prefs.permissionMode === 'acceptEdits' ? '工作区' : '全权限'}
+          </Button>
+        </IconTip>
+      )}
     </>
   );
   return (
     <>
+      {codex && panel && (
+        <CodexSession sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
+          hasDraft={!!draft.trim() || !!attachments.length || uploading > 0} onClose={() => setPanel(undefined)}
+          onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />
+      )}
       <div className="chat-body">
       <div
         className="chat-scroll"
@@ -654,6 +685,9 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
                 }
               }}
             />
+            {codex && !localCommand && /^\/(goal|plan|review|compact|fork|status|resume|mcp|skills|permissions)(?:\s|$)/.test(draft.trimStart()) && (
+              <div className="codex-text-note">这条内容将作为文字发给 Codex。单独输入 /goal 可查目标，/fork 可分叉，/status 可看设置。</div>
+            )}
             {mobile && <div className="composer-selects">{selects}</div>}
             <div className="composer-tools">
               <IconTip title={cf.api.pickImages ? '发送文件' : '添加图片或文件（也可以直接粘贴或拖进来）'}>
@@ -675,7 +709,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
                   sessionId={sessionId}
                   draft={draft}
                   options={prefs}
-                  disabled={!ready || !online}
+                  disabled={!ready || !online || !!localCommand}
                   onScheduled={() => {
                     setDraft('');
                     schedule.reload();
@@ -685,7 +719,9 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
               {!mobile && selects}
               <span style={{ flex: 1 }} />
               {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={codex || busy || !ready || !online ? undefined : compact} note={codex ? 'Codex 会在上下文快满时自动压缩' : agy ? '到 300k 时会自动压缩' : undefined} /> : null}
-              {busy ? (
+              {localCommand ? (
+                <Button size="small" type="primary" onClick={openCommand}>{localCommand === 'goal' ? '查目标' : localCommand === 'fork' ? '分叉…' : '状态'}</Button>
+              ) : busy ? (
                 <>
                   <IconTip title="插话：把补充信息交给正在进行的工作，不打断它">
                     <Button className="send-btn" icon={<ArrowUpOutlined />} onClick={() => void interject()} disabled={!draft.trim() || !ready} />
@@ -693,16 +729,18 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, provider }: 
                   <IconTip title="立即发送：先停下当前任务（包括后台任务），再发这条消息">
                     <Button className="send-btn" icon={<ThunderboltOutlined />} onClick={() => void sendNow()} disabled={(!draft.trim() && !attachments.length) || !ready || uploading > 0 || !online} />
                   </IconTip>
-                  <IconTip title="停止">
-                    <Button className="send-btn" danger type="primary" icon={<PauseOutlined />} onClick={() => {
-                      // 只剩后台任务时没有"正在运行的一轮"可停：逐个停止后台任务
-                      if (state.running || state.queuePosition != null) cf.chat.abort(sessionId);
-                      else stopBackground();
-                    }} disabled={!online} />
-                  </IconTip>
                 </>
               ) : (
                 <Button className="send-btn" type="primary" icon={<ArrowUpOutlined />} onClick={() => void send()} disabled={(!draft.trim() && !attachments.length) || uploading > 0 || !conn.keyId || !ready} />
+              )}
+              {busy && (
+                <IconTip title="停止">
+                  <Button className="send-btn" danger type="primary" icon={<PauseOutlined />} onClick={() => {
+                    // 只剩后台任务时没有"正在运行的一轮"可停：逐个停止后台任务
+                    if (state.running || state.queuePosition != null) cf.chat.abort(sessionId);
+                    else stopBackground();
+                  }} disabled={!online} />
+                </IconTip>
               )}
             </div>
           </div>

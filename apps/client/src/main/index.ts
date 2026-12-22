@@ -326,6 +326,8 @@ async function start() {
     requireClient().http<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>('GET', `/v1/projects/${enc(projectId)}/sessions?limit=50&offset=${offset}`));
   handle('api:createSession', (projectId: string, provider?: Provider) =>
     requireClient().http<{ sessionId: string }>('POST', '/v1/sessions', provider && provider !== 'claude' ? { projectId, provider } : { projectId }));
+  handle('api:codexGoal', (sessionId: string) => requireClient().http('GET', `/v1/sessions/${enc(sessionId)}/codex/goal`, undefined, 60_000));
+  handle('api:forkCodex', (sessionId: string) => requireClient().http('POST', `/v1/sessions/${enc(sessionId)}/codex/fork`, {}, 90_000));
   handle('api:sessionProvider', async (sessionId: string): Promise<Provider> => {
     const { provider } = await requireClient().http<{ provider?: string }>('GET', `/v1/sessions/${encodeURIComponent(sessionId)}`);
     return provider === 'codex' || provider === 'agy' ? provider : 'claude';

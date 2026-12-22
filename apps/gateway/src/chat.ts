@@ -35,6 +35,7 @@ export interface ChatContext {
   stopGuard: StopGuard;
   /** 会话是否还在工作（含这一轮结束后仍在运行的后台任务）；不提供时只看网关自己发起的运行 */
   busy?(sessionId: string): boolean;
+  isForking?(sessionId: string): boolean;
   /** 当前缓存的额度：客户端连上时先推一次 */
   quota?(): unknown;
   /** 停止单个后台任务后的复查时间（毫秒），测试时缩短 */
@@ -694,6 +695,7 @@ class Bridge implements TunnelPeer {
     const keyId = this.key.id;
     // Claude 与 Codex 的并发名额分开算
     const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
+    if (ctx.isForking?.(sessionId)) return this.reject(frame, 'SESSION_FORKING', '正在分叉，请稍后重新发送');
     const result = ctx.admission.admit({
       keyId,
       sessionId,

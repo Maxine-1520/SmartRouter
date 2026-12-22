@@ -4,6 +4,7 @@ import type {
   AppSettings,
   Attachment,
   ClientApi,
+  CodexGoalResult,
   ConnState,
   Frame,
   HistoryPage,
@@ -303,6 +304,8 @@ export const api: ClientApi = {
     pickFolder: async () => null,
     sessions: (projectId, offset = 0) => http<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>('GET', `/v1/projects/${enc(projectId)}/sessions?limit=50&offset=${offset}`),
     createSession: (projectId, provider) => http<{ sessionId: string }>('POST', '/v1/sessions', provider && provider !== 'claude' ? { projectId, provider } : { projectId }),
+    codexGoal: (sessionId) => http<CodexGoalResult>('GET', `/v1/sessions/${enc(sessionId)}/codex/goal`, undefined, 60_000),
+    forkCodex: (sessionId) => http<{ sessionId: string }>('POST', `/v1/sessions/${enc(sessionId)}/codex/fork`, {}, 90_000),
     sessionProvider: async (sessionId) => {
       const { provider } = await http<{ provider?: string }>('GET', `/v1/sessions/${encodeURIComponent(sessionId)}`);
       return provider === 'codex' || provider === 'agy' ? provider : 'claude';

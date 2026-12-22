@@ -50,15 +50,21 @@ export function withCodexAppServer<T>(launcher: string[], home: string, setHome:
     child.on('error', (error) => finish(error));
     child.on('exit', () => finish(new Error('Codex 提前退出')));
     child.stdin.on('error', () => undefined);
-    child.stdout.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
+    // JSON 行可能在多字节字符中间分块，尤其是中文目标描述。让流保留上个分块末尾的不完整字符。
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk;
       let i: number;
       while ((i = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, i);
         buffer = buffer.slice(i + 1);
         try {
-          const message = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
-          if (typeof message.id === 'number') waiting.get(message.id)?.(message);
+          const message = JSON.parse(line) as { id?: number; method?: unknown; result?: unknown; error?: { message?: string } };
+          // 服务端发起的请求也带 id，不能当成客户端某次调用的应答。
+          if (typeof message.id === 'number' && !message.method) {
+            waiting.get(message.id)?.(message);
+            waiting.delete(message.id);
+          }
         } catch {
           /* 不是 JSON */
         }

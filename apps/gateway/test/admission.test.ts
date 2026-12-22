@@ -17,10 +17,12 @@ describe('Admission', () => {
     const log: string[] = [];
     expect(a.admit(job('A', 'a1', log)).status).toBe('started');
     expect(a.admit(job('A', 'a2', log))).toEqual({ status: 'queued', position: 1 });
+    expect(a.isQueued('a2')).toBe(true);
     // A 已到单 Key 上限，排在后面的 B 不受影响，可以立刻运行
     expect(a.admit(job('B', 'b1', log)).status).toBe('started');
     expect(log).toEqual(['a1', 'b1']);
     a.release('a1');
+    expect(a.isQueued('a2')).toBe(false);
     expect(log).toEqual(['a1', 'b1', 'a2']);
   });
 

@@ -18,6 +18,7 @@ import { Tunnels } from './tunnel.js';
 import { CodexUsageIndex, UsageIndex, summarize, type UsageRecord } from './usage.js';
 import { QuotaProbe, readCodexQuota, type QuotaView } from './quota.js';
 import { codexLauncher } from './codex-rpc.js';
+import { CodexSessions } from './codex-sessions.js';
 import { Ownership, NotFound, type CloudProject } from './ownership.js';
 import { AgyRuntime, type AgyOptions } from './agy.js';
 import { GatewayState, USD_CNY, digestOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
@@ -250,6 +251,7 @@ export class Gateway {
   readonly tunnels: Tunnels;
   readonly usage: UsageIndex;
   readonly codexUsage: CodexUsageIndex;
+  private readonly codexSessions: CodexSessions;
   /** Antigravity 对话：网关直接驱动 agy acp */
   readonly agy: AgyRuntime;
   /** 额度：只在管理端手动刷新时查询，查到新数值就推送给所有在线客户端 */
@@ -336,6 +338,10 @@ export class Gateway {
       return s ? { path: s.projectPath, provider: 'agy' } : undefined;
     });
     this.admission = new Admission(() => this.state.limits);
+    this.codexSessions = new CodexSessions({
+      cloud: this.cloud, ownership: this.ownership, state: this.state, config,
+      busy: (id) => this.busy(id) || this.admission.isQueued(id),
+    });
     this.hostSsh = new HostSsh(config.sshDir);
     this.usage = new UsageIndex(config.claudeProjectsDir);
     this.codexUsage = new CodexUsageIndex(config.codexSessionsDir ?? join(config.codexHome ?? join(homedir(), '.codex'), 'sessions'));
@@ -359,7 +365,7 @@ export class Gateway {
       sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy });
+    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, isForking: (id) => this.codexSessions.isForking(id) });
   }
 
   authenticate(req: IncomingMessage): KeyRecord | null {
@@ -724,6 +730,12 @@ export class Gateway {
         await this.cloud.data('DELETE', `/api/scheduled-messages/${encodeURIComponent(m[2])}`);
         return json(res, 200, { cancelled: true });
       }
+    }
+    if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/codex\/(goal|fork)$/))) {
+      const goal = m[2] === 'goal';
+      if (method !== (goal ? 'GET' : 'POST')) return fail(res, 405, 'METHOD_NOT_ALLOWED', '不支持的会话操作');
+      if (!goal && Object.keys(await readBody(req, 1024)).length) return fail(res, 400, 'UNEXPECTED_OPTIONS', '分叉不接受额外参数');
+      return json(res, goal ? 200 : 201, await this.codexSessions.run(key, m[1]!, goal ? 'goal' : 'fork'));
     }
     if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/interjections$/)) && method === 'GET') {
       await own.assertSession(key, m[1]!);

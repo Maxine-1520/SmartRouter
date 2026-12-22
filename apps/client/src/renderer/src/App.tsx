@@ -139,7 +139,8 @@ export function App() {
       />}
       <div className="main">
         {active && conn.keyId && conn.keyId === shownKey ? (
-          <ChatView key={active.sessionId} sessionId={active.sessionId} project={projects.find((p) => p.projectId === active.projectId)} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()} />
+          <ChatView key={active.sessionId} sessionId={active.sessionId} project={projects.find((p) => p.projectId === active.projectId)} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
+            onFork={(sessionId) => { open({ projectId: active.projectId, sessionId }); void refresh(); }} />
         ) : (
           <div className="empty-hint">
             <div className="big">SmartRouter</div>

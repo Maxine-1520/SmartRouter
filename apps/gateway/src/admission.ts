@@ -56,6 +56,10 @@ export class Admission {
     return this.active.has(sessionId);
   }
 
+  isQueued(sessionId: string): boolean {
+    return this.queue.some((j) => j.sessionId === sessionId);
+  }
+
   private capOf(pool: Pool): { total: number; perKey: number } {
     const l = this.limits();
     if (pool === 'codex') return { total: l.codexTotal ?? l.total, perKey: l.codexPerKey ?? l.perKey };
@@ -76,7 +80,7 @@ export class Admission {
   }
 
   admit(job: Job): AdmitResult {
-    if (this.queue.some((j) => j.sessionId === job.sessionId)) return { status: 'rejected', reason: '该会话已有一条消息在排队' };
+    if (this.isQueued(job.sessionId)) return { status: 'rejected', reason: '该会话已有一条消息在排队' };
     // 同一会话已在运行：交给 CloudCLI 处理（它会回 RUN_IN_PROGRESS），不占新名额。
     if (this.active.has(job.sessionId)) {
       job.dispatch();

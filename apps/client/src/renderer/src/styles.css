@@ -430,3 +430,13 @@ body {
 .background-task { display: flex; align-items: center; gap: 8px; padding-left: 4px; margin-top: 2px; }
 .background-task .kind { color: var(--accent); white-space: nowrap; }
 .background-task .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Codex 会话工具在手机、桌面共用，目标原文只读并可滚动。 */
+.codex-session { max-height: calc(100dvh - 136px); overflow: auto; overscroll-behavior: contain; }
+.codex-session section { margin: 14px 0; padding-top: 14px; border-top: 1px solid var(--border); }
+.codex-session p { margin: 6px 0; font-size: 13px; line-height: 1.6; color: var(--text-2); }
+.codex-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; }
+.codex-goal { margin-top: 8px; background: var(--bg); padding: 10px 12px; border-radius: 10px; font-size: 13px; }
+.codex-goal > div { margin-top: 8px; max-height: 22dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.codex-text-note { padding: 4px; color: var(--text-2); font-size: 12px; line-height: 1.55; }

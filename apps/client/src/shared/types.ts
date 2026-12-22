@@ -40,6 +40,18 @@ export interface SessionSummary {
 /** 对话的类型：Claude Code、Codex（网关 0.24.0 起）或 Antigravity（网关 0.35.0 起） */
 export type Provider = 'claude' | 'codex' | 'agy';
 
+export type CodexGoalStatus = 'active' | 'paused' | 'blocked' | 'budgetLimited' | 'usageLimited' | 'complete';
+export interface CodexGoalResult {
+  /** 空对话还没有原生线程；与已创建线程但未设置目标分开。 */
+  ready: boolean;
+  goal: {
+    objective: string;
+    status: CodexGoalStatus;
+    tokensUsed: number;
+    tokenBudget: number | null;
+    timeUsedSeconds: number;
+  } | null;
+}
 
 export interface ProviderOption {
   id: Provider;
@@ -276,6 +288,8 @@ export interface ClientApi {
     sessions(projectId: string, offset?: number): Promise<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>;
     /** provider：Claude Code（默认）、Codex 或 Antigravity，新建后不能再改 */
     createSession(projectId: string, provider?: Provider): Promise<{ sessionId: string }>;
+    codexGoal(sessionId: string): Promise<CodexGoalResult>;
+    forkCodex(sessionId: string): Promise<{ sessionId: string }>;
     /** 新建对话时可选的类型（旧网关只有 Claude） */
     providers(): Promise<ProviderOption[]>;
     /** 这段对话的类型（列表里没有这段对话时用） */
