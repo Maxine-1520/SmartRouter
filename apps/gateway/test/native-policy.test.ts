@@ -1,0 +1,79 @@
+import { resolve } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { accessRequest, verifiedAccess } from '../src/native-access.js';
+import { NativeApprovals } from '../src/native-approvals.js';
+import { parseCommand } from '../src/native-commands.js';
+import type { NativeFrame as Frame } from '../src/codex-channel.js';
+
+const root = resolve('test');
+const ask = 'item/tool/requestUserInput';
+const cmd = 'item/commandExecution/requestApproval';
+
+function harness() {
+  const rpc = { reply: vi.fn(), close: vi.fn(), request: vi.fn() };
+  const frames: Frame[] = [];
+  const approvals = new NativeApprovals(rpc, root, (f) => frames.push(f));
+  return { approvals, rpc, frames };
+}
+
+describe('Native session policy', () => {
+  it('requires effective workspace, reviewer, no extra directories and no network', () => {
+    const req = accessRequest(root, false, false);
+    const policy = { type: 'workspaceWrite', writableRoots: [root], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true };
+    const res = { ...req, sandbox: policy };
+    expect(verifiedAccess(req, res)).toEqual({ access: 'workspaceWrite', approval: 'on-request' });
+    expect(verifiedAccess(req, { ...res, sandbox: { type: 'readOnly', networkAccess: false } })?.access).toBe('readOnly');
+    for (const patch of [{ approvalsReviewer: 'auto_review' }, { cwd: 'other' }, { runtimeWorkspaceRoots: [root, 'other'] },
+      { approvalPolicy: 'untrusted' }, ...[{ type: 'dangerFullAccess' }, { excludeSlashTmp: false }, { excludeTmpdirEnvVar: false },
+        { networkAccess: true }, { writableRoots: ['other'] }].map((p) => ({ sandbox: { ...policy, ...p } }))]) {
+      expect(verifiedAccess(req, { ...res, ...patch })).toBeUndefined();
+    }
+    expect(verifiedAccess(accessRequest(root, true, true), { ...res, approvalPolicy: 'never' })).toBeUndefined();
+    expect(verifiedAccess(accessRequest(root, false, true), res)).toBeUndefined();
+  });
+
+  it('declines opaque changes, secret questions, unsupported command scopes and misleading or oversized content', () => {
+    const { rpc, approvals } = harness();
+    const base = { command: 'echo sample', cwd: root };
+    approvals.request(cmd, base, 0, false);
+    const invalid = [{ command: 'A'.repeat(3201) }, { kind: 'writeStdin' }, { command: 'abc\u202E' },
+      { cwd: resolve(root, '..') }, { environmentId: 'remote' }, { additionalPermissions: {} },
+      { networkApprovalContext: {} }, { availableDecisions: ['acceptForSession'] }];
+    invalid.forEach((change, i) => approvals.request(cmd, { ...base, ...change }, i + 1, true));
+    approvals.request('item/fileChange/requestApproval', { reason: 'edit' }, 10, true);
+    approvals.request(ask, { questions: [{ question: 'your key', id: 'a', isSecret: true }] }, 11, true);
+    approvals.request(ask, { questions: [{ question: 'constructor', id: 'a' }] }, 12, true);
+    expect(approvals.list()).toHaveLength(0);
+    expect(rpc.reply).toHaveBeenCalledTimes(invalid.length + 4);
+    expect(rpc.reply).toHaveBeenCalledWith(10, { decision: 'decline' });
+    expect(rpc.reply).toHaveBeenCalledWith(11, { answers: {} });
+  });
+
+  it('binds answers to the questions and declines stalled approvals exactly once', () => {
+    vi.useFakeTimers();
+    const { rpc, approvals, frames } = harness();
+    try {
+      approvals.request(ask, { questions: [{ id: 'purpose', question: '目的', options: null }] }, 'a', false);
+      const key = frames[0]!.requestId as string;
+      expect(approvals.answer(key, true, { answers: { wrong: 'a' } })).toBe(false);
+      expect(approvals.answer(key, true, { answers: { 目的: '复现' } })).toBe(true);
+      expect(rpc.reply).toHaveBeenCalledWith('a', { answers: { purpose: { answers: ['复现'] } } });
+      expect(approvals.answer(key, true)).toBe(false);
+      approvals.request(cmd, { command: 'echo sample', cwd: root, availableDecisions: ['decline', 'accept'] }, 5, true);
+      expect(approvals.list()).toHaveLength(1);
+      vi.advanceTimersByTime(300_000);
+      expect(approvals.list()).toHaveLength(0);
+      expect(rpc.reply).toHaveBeenCalledWith(5, { decision: 'decline' });
+      expect(rpc.reply).toHaveBeenCalledTimes(2);
+    } finally { approvals.clear(); vi.useRealTimers(); }
+  });
+
+  it('limits control commands to exact slash names and validated budgets', () => {
+    expect(parseCommand('/goal --budget 30000 复现\n生成记录')).toEqual({ kind: 'goal', tokenBudget: 30000, objective: '复现\n生成记录' });
+    expect(parseCommand('/goal status')).toEqual({ kind: 'status' });
+    expect(parseCommand('/plan/example')).toEqual({ kind: 'turn', text: '/plan/example' });
+    for (const s of ['/plan', '/goal --budget 0 x', '/goal --budget 42', '/goal --budget 99999999999999999 x', '/goal ' + 'x'.repeat(4001)]) {
+      expect(() => parseCommand(s)).toThrow();
+    }
+  });
+});

@@ -259,7 +259,7 @@ const FAKE_CODEX = `
 const fs = require('fs'), path = require('path'), readline = require('readline');
 const home = process.env.CODEX_HOME;
 const uid = () => require('node:crypto').randomUUID();
-let threadId, turnId;
+let threadId, turnId, cwd;
 const notice = (method, fields) => send({method, params:{threadId, turnId, ...fields}});
 const finish = (status='completed') => notice('turn/completed', {turn:{id:turnId,status}});
 const echo = (text) => notice('item/completed', {item:{type:'agentMessage',id:uid(),text}});
@@ -268,11 +268,13 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'fake' } });
   if (['thread/start','thread/resume','thread/fork'].includes(m.method)) {
-    const cwd = m.params.cwd;
+    cwd = m.params.cwd;
     threadId = m.method === 'thread/resume' ? m.params.threadId : uid();
     fs.writeFileSync(path.join(home,threadId),cwd);
     return send({id:m.id,result:{thread:{id:threadId,cwd},cwd,model:'mock',approvalPolicy:m.params.approvalPolicy,
-      sandbox:{type:m.params.sandbox==='read-only'?'readOnly':'workspaceWrite'}}});
+      approvalsReviewer:m.params.approvalsReviewer,runtimeWorkspaceRoots:m.params.runtimeWorkspaceRoots,
+      sandbox:{type:m.params.sandbox==='read-only'?'readOnly':'workspaceWrite',networkAccess:false,
+        writableRoots:[],excludeTmpdirEnvVar:true,excludeSlashTmp:true}}});
   }
   if (m.method === 'turn/start' || m.method === 'review/start' || m.method === 'thread/compact/start') {
     turnId = uid();
@@ -285,7 +287,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (m.method === 'review/start') { echo(m.params.target.type);return finish() }
     const text = m.params.input[0]?.text;
     if (text === 'approve') {
-      return send({id:m.id,method:'item/commandExecution/requestApproval',params:{threadId,turnId,command:'echo sample'}});
+      return send({id:m.id,method:'item/commandExecution/requestApproval',params:{threadId,turnId,command:'echo sample',cwd}});
     }
     if (text === 'hold') return;
     notice('item/agentMessage/delta',{threadId:uid(),delta:'foreign'});

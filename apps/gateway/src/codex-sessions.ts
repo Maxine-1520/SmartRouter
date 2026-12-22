@@ -5,6 +5,7 @@ import { codexLauncher, withCodexAppServer, type CodexCall } from './codex-rpc.j
 import { NotFound, type Ownership } from './ownership.js';
 import type { NativeCodex } from './native-codex.js';
 import { managedRoot } from './project-files.js';
+import { accessRequest, verifiedAccess } from './native-access.js';
 import { policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 interface Context {
@@ -115,9 +116,10 @@ export class CodexSessions {
         const next = await withCodexAppServer(launcher, config.codexHome ?? join(homedir(), '.codex'), !!config.codexHome, async (call) => {
           await checkThread(call, threadId, root);
           verify();
-          const result = await call('thread/fork', { threadId, cwd: root, sandbox: 'workspace-write', approvalPolicy: 'never', excludeTurns: true, deferGoalContinuation: true }) as { thread?: { id?: string; cwd?: string } };
+          const request = accessRequest(root, true, true);
+          const result = await call('thread/fork', { ...request, threadId, excludeTurns: true, deferGoalContinuation: true }) as { thread?: { id?: string; cwd?: string } };
           const nextId = result?.thread?.id;
-          if (!nextId || nextId === threadId || result.thread?.cwd !== root) throw new Error('invalid fork');
+          if (!nextId || nextId === threadId || result.thread?.cwd !== root || !verifiedAccess(request, result)) throw new Error('invalid fork');
           return nextId;
         }, 16_000, true);
         verify();

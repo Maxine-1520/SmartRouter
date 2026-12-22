@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isAbsolute, relative, sep } from 'node:path';
 import type { NativeChannel, NativeFrame as Frame } from './codex-channel.js';
 
 interface Ticket {
@@ -8,11 +9,28 @@ interface Ticket {
   questions?: Frame[];
 }
 
+const readable = (value: unknown, max: number): value is string =>
+  typeof value === 'string' && !!value.trim() && value.length <= max &&
+  !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value);
+
+function inside(root: string, cwd: unknown) {
+  if (!readable(cwd, 1000) || !isAbsolute(cwd)) return false;
+  const rel = relative(root, cwd);
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
+function validQuestion(q: Frame) {
+  if (!q || q.isSecret || !readable(q.id, 200) || !readable(q.question, 2000) ||
+      Object.hasOwn(Object.prototype, q.question)) return false;
+  return q.options == null || (Array.isArray(q.options) && q.options.length <= 20 &&
+    q.options.every((x) => x && readable(x.label, 400) && (x.description == null || typeof x.description === 'string')));
+}
+
 /** 一个实例只活在一个轮次中。对外暴露一次性随机 ID，不透出 JSON-RPC ID。 */
 export class NativeApprovals {
   private readonly pending = new Map<string, Ticket>();
 
-  constructor(private readonly rpc: NativeChannel, private readonly emit: (frame: Frame) => void) {}
+  constructor(private readonly rpc: NativeChannel, private readonly root: string, private readonly emit: (frame: Frame) => void) {}
 
   list() { return [...this.pending.values()].map((t) => t.frame); }
 
@@ -25,23 +43,25 @@ export class NativeApprovals {
     if ((!mayApprove && !userInput) || this.pending.size >= 12) return decline();
 
     const questions = userInput && Array.isArray(params.questions) ? params.questions as Frame[] : undefined;
-    if (userInput && (!questions?.length || questions.length > 10 || questions.some((q) =>
-      !q || q.isSecret || typeof q.id !== 'string' || typeof q.question !== 'string' || !q.question ||
-      q.question.length > 2000 || q.question === '__proto__') ||
-      new Set(questions.map((q) => q.question)).size !== questions.length)) return decline();
+    if (userInput && (!questions?.length || questions.length > 10 || !questions.every(validQuestion) ||
+        JSON.stringify(questions).length > 20000 || new Set(questions.map((q) => q.id)).size !== questions.length ||
+        new Set(questions.map((q) => q.question)).size !== questions.length)) return decline();
 
-    // 只有界面能完整显示的单次操作才允许询问。拒绝长期授权、额外目录、网络策略变更和额外权限。
-    if (command && (typeof params.command !== 'string' || !params.command || params.command.length > 3200 ||
+    // fileChange/requestApproval 只有理由和 itemId，无法凭理由验证最终补丁。沙箱内正常修改不需要此授权。
+    if (files) return decline();
+    if (command && ((params.kind != null && params.kind !== 'command') || !readable(params.command, 3200) ||
+        !inside(this.root, params.cwd) || (params.reason != null && !readable(params.reason, 1000)) ||
+        (params.environmentId != null && params.environmentId !== 'local') ||
         params.additionalPermissions || params.networkApprovalContext ||
-        (Array.isArray(params.availableDecisions) && !params.availableDecisions.includes('accept')))) return decline();
-    if (files && (params.grantRoot || !params.reason)) return decline();
+        (params.availableDecisions != null && (!Array.isArray(params.availableDecisions) ||
+          !params.availableDecisions.includes('accept'))))) return decline();
     const requestId = 'cx-ask-' + randomUUID();
     const frame = {
       kind: 'permission_request', requestId,
-      toolName: userInput ? 'AskUserQuestion' : command ? 'Codex · 单次执行命令' : 'Codex · 本次文件修改',
+      toolName: userInput ? 'AskUserQuestion' : 'Codex · 仅批准本次命令，可能超出沙箱',
       input: userInput ? { questions } : { command: params.command, cwd: params.cwd, reason: params.reason },
     };
-    if (!userInput && JSON.stringify(frame.input).length > 3800) return decline();
+    if (!userInput && JSON.stringify(frame.input, null, 2).length > 3800) return decline();
     const timer = setTimeout(() => this.answer(requestId, false), 5 * 60_000);
     timer.unref();
     this.pending.set(requestId, { rpcId, frame, timer, questions });

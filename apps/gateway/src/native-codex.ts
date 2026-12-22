@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { CodexChannel, type NativeFrame as Frame, type NativeChannel, type ChannelHandlers } from './codex-channel.js';
+import { accessRequest, verifiedAccess } from './native-access.js';
 import { NativeApprovals } from './native-approvals.js';
 import { NativeHistory, type NativeSession } from './native-history.js';
 import { goalCommand, modelInput, NativeInputError, parseCommand } from './native-commands.js';
@@ -131,7 +132,7 @@ export class NativeCodex extends NativeHistory {
       closed: () => this.finish(run, 'Codex 连接已中断。请查看历史，确认结果后再重试。'),
     };
     const rpc = run.rpc = this.cfg.open?.(root, handlers) ?? new CodexChannel(launcher!, root, this.cfg.codexHome, handlers);
-    run.approvals = new NativeApprovals(rpc, (frame) => this.emit(run, frame, false));
+    run.approvals = new NativeApprovals(rpc, root, (frame) => this.emit(run, frame, false));
     await rpc.request('initialize', { clientInfo: { name: 'smartrouter_gateway', version: '1' }, capabilities: { experimentalApi: true } });
     this.requireLive(run);
     const original = s.threadId;
@@ -158,20 +159,18 @@ export class NativeCodex extends NativeHistory {
       }
     }
     this.requireLive(run);
-    const approvalPolicy = policyOf(run.key).codexWorkspaceOnly ? 'never' : 'on-request';
-    const sandbox = command.kind === 'plan' || command.kind === 'review' ? 'read-only' : 'workspace-write';
+    const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly);
     const model = typeof options.model === 'string' ? options.model : undefined;
-    const settings = { cwd: root, sandbox, approvalPolicy, model, developerInstructions: serverGuidance() };
+    const settings = { ...request, model, developerInstructions: serverGuidance() };
     const result = original
       ? await rpc.request('thread/resume', { ...settings, threadId: original, excludeTurns: true })
       : await rpc.request('thread/start', settings);
     this.requireLive(run);
     const thread = result.thread as Frame;
-    const access = (result.sandbox as Frame | undefined)?.type;
-    const policy = result.approvalPolicy;
-    if (typeof thread?.id !== 'string' || !thread.id || (original && thread.id !== original) ||
-        thread.cwd !== root || result.cwd !== root || (access !== 'readOnly' && (sandbox === 'read-only' || access !== 'workspaceWrite')) ||
-        (policy !== 'never' && (approvalPolicy === 'never' || policy !== 'on-request'))) throw new NativeInputError(sandboxError);
+    const checked = verifiedAccess(request, result);
+    if (!checked || typeof thread?.id !== 'string' || !thread.id || (original && thread.id !== original) ||
+        thread.cwd !== root) throw new NativeInputError(sandboxError);
+    const { access, approval: policy } = checked;
     const threadId = s.threadId = thread.id;
     s.access = access;
     s.approval = policy;
