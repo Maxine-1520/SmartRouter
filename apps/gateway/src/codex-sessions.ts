@@ -3,13 +3,16 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { UpstreamError, type CloudCli } from './cloudcli.js';
 import { codexLauncher, withCodexAppServer, type CodexCall } from './codex-rpc.js';
 import { NotFound, type Ownership } from './ownership.js';
-import { providerDenied, type GatewayState, type KeyRecord } from './state.js';
+import type { NativeCodex } from './native-codex.js';
+import { managedRoot } from './project-files.js';
+import { policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 interface Context {
   cloud: CloudCli;
   ownership: Ownership;
   state: GatewayState;
-  config: { codexBin?: string | false; codexHome?: string };
+  config: { codexBin?: string | false; codexHome?: string; workRoot: string };
+  native: NativeCodex;
   busy(sessionId: string): boolean;
 }
 
@@ -18,12 +21,20 @@ const natural = (n: unknown): n is number => typeof n === 'number' && Number.isS
 
 /** 只读，不 resume，不启动 turn。只返回界面需要的字段，绝不返回原始会话记录。 */
 export async function readGoal(call: CodexCall, threadId: string, project: string) {
+  await checkThread(call, threadId, project);
+  const result = await call('thread/goal/get', { threadId }) as { goal?: Record<string, unknown> | null };
+  return validatedGoal(result, threadId);
+}
+
+async function checkThread(call: CodexCall, threadId: string, project: string) {
   const info = await call('thread/read', { threadId, includeTurns: false }) as { thread?: { id?: unknown; cwd?: unknown } };
   const thread = info?.thread;
   if (thread?.id !== threadId || typeof thread.cwd !== 'string' || !isAbsolute(thread.cwd) || resolve(thread.cwd) !== resolve(project)) {
     throw new NotFound('Codex 对话');
   }
-  const result = await call('thread/goal/get', { threadId }) as { goal?: Record<string, unknown> | null };
+}
+
+function validatedGoal(result: { goal?: Record<string, unknown> | null }, threadId: string) {
   const g = result?.goal;
   if (g === null) return null;
   if (!g || g.threadId !== threadId || typeof g.objective !== 'string' ||
@@ -52,6 +63,8 @@ export class CodexSessions {
     const verify = () => {
       const current = state.byDigest(key.digest);
       if (!current || !current.projects.includes(project)) throw new NotFound('会话');
+      const owned = this.ctx.native.get(id);
+      if (owned && (owned.keyId !== key.id || !policyOf(current).native)) throw new NotFound('原生会话');
       const denied = providerDenied(current, 'codex');
       if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
     };
@@ -74,7 +87,9 @@ export class CodexSessions {
     if (!launcher) throw new UpstreamError(501, '网关找不到 Codex 程序，无法读取目标', 'CODEX_UNAVAILABLE');
     const home = config.codexHome ?? join(homedir(), '.codex');
     try {
-      const { sessionId: threadId } = await cloud.data<{ sessionId: string }>('GET', `/api/providers/sessions/${id}/provider-id`);
+      const local = this.ctx.native.get(id);
+      if (local && !local.threadId) return { ready: false, goal: null };
+      const { sessionId: threadId } = local ? { sessionId: local.threadId } : await cloud.data<{ sessionId: string }>('GET', `/api/providers/sessions/${id}/provider-id`);
       if (typeof threadId !== 'string' || !threadId) throw new Error('Missing thread id');
       const goal = await withCodexAppServer(launcher, home, config.codexHome !== undefined,
         (call) => readGoal(call, threadId, project), 12_000);
@@ -88,6 +103,29 @@ export class CodexSessions {
 
   private async fork(id: string, project: string, verify: () => void) {
     const { cloud, ownership, busy } = this.ctx;
+    const { native, config } = this.ctx;
+    const source = native.get(id);
+    if (source) {
+      if (busy(id)) throw new UpstreamError(409, '请等当前对话结束后再分叉', 'SESSION_BUSY');
+      const launcher = codexLauncher(config.codexBin);
+      const threadId = source.threadId;
+      if (!launcher || !threadId) throw new UpstreamError(409, '尚无可复制的原生对话', 'FORK_UNAVAILABLE');
+      const root = await managedRoot(config.workRoot, source.keyId, project);
+      try {
+        const next = await withCodexAppServer(launcher, config.codexHome ?? join(homedir(), '.codex'), !!config.codexHome, async (call) => {
+          await checkThread(call, threadId, root);
+          verify();
+          const result = await call('thread/fork', { threadId, cwd: root, sandbox: 'workspace-write', approvalPolicy: 'never', excludeTurns: true, deferGoalContinuation: true }) as { thread?: { id?: string; cwd?: string } };
+          const nextId = result?.thread?.id;
+          if (!nextId || nextId === threadId || result.thread?.cwd !== root) throw new Error('invalid fork');
+          return nextId;
+        }, 16_000, true);
+        verify();
+        return { sessionId: native.create(source.keyId, project, { source, threadId: next }).id };
+      } catch {
+        throw new UpstreamError(502, '原生分叉未确认，请检查会话列表。', 'FORK_UNCONFIRMED');
+      }
+    }
     const running = await cloud.data<{ sessions: Array<{ sessionId: string }> }>('GET', '/api/providers/sessions/running');
     if (!Array.isArray(running?.sessions) || running.sessions.some((s) => s.sessionId === id) || busy(id)) {
       throw new UpstreamError(409, '请等当前对话和排队任务结束后再分叉', 'SESSION_BUSY');

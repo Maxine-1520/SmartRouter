@@ -196,22 +196,24 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
     }
   };
 
-  const newChat = (projectId: string, provider?: Provider) =>
+  const newChat = (projectId: string, provider?: Provider, engine?: 'native') =>
     act(async () => {
-      const { sessionId } = await cf.api.createSession(projectId, provider);
+      const { sessionId } = await cf.api.createSession(projectId, provider, engine);
       onOpen({ projectId, sessionId });
     });
   // 新对话可选 Claude Code、Codex 或 Antigravity（旧网关只有 Claude，就不出选择）；类型在新建时定下，之后不能改
   const providers = useProviders(online);
-  const choose = providers.length > 1;
+  const canNative = !!conn.policy?.native && !!providers.find((p) => p.id === 'codex' && p.ready);
+  const choose = providers.length > 1 || canNative;
   const providerItems = (projectId: string): NonNullable<MenuProps['items']> =>
-    providers.map((pv) => ({
+    [...(canNative ? [{ key: 'new-native', icon: <ProviderIcon provider="codex" />, label: 'Codex 原生 · VPS', onClick: () => void newChat(projectId, 'codex', 'native') }] : []),
+    ...providers.map((pv) => ({
       key: `new-${pv.id}`,
       icon: <ProviderIcon provider={pv.id} />,
       label: pv.ready ? pv.label : <Tooltip title={pv.reason} placement="right">{pv.label}（不可用）</Tooltip>,
       disabled: !pv.ready,
       onClick: () => void newChat(projectId, pv.id),
-    }));
+    }))];
 
   const pick = async () => {
     const folder = await cf.api.pickFolder();
@@ -370,7 +372,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
                     <div key={s.id} className={`row session-row${active?.sessionId === s.id ? ' active' : ''}`} onClick={() => onOpen({ projectId: p.projectId, sessionId: s.id })}>
                       <ProviderIcon provider={providerOf(s.provider)} />
                       <span className="row-text" title={s.snippet ?? sessionTitle(s)}>
-                        {sessionTitle(s)}
+                        {s.id.startsWith('cx-') ? '原生 · ' : ''}{sessionTitle(s)}
                         {s.snippet && <span className="row-snippet">{s.snippet}</span>}
                       </span>
                       {working.has(s.id) ? (

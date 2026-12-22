@@ -43,7 +43,7 @@ export class Ownership {
     private readonly state: GatewayState,
     private readonly workRoot: string,
     /** 不在 CloudCLI 里的会话（Antigravity 对话由网关自己记录）：所在项目与类型 */
-    private readonly local?: (sessionId: string) => { path: string; provider: string } | undefined,
+    private readonly local?: (sessionId: string) => { path: string; provider: string; keyId?: string } | undefined,
   ) {}
 
   async allProjects(maxAgeMs = 3_000): Promise<CloudProject[]> {
@@ -148,6 +148,8 @@ export class Ownership {
   }
 
   async ownsSession(key: KeyRecord, sessionId: string): Promise<boolean> {
+    const local = this.local?.(sessionId);
+    if (local?.keyId && local.keyId !== key.id) return false;
     const path = await this.sessionPath(sessionId);
     return path !== null && Boolean(this.state.byDigest(key.digest)?.projects.includes(path));
   }

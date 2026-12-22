@@ -258,10 +258,56 @@ let codexHome: string;
 const FAKE_CODEX = `
 const fs = require('fs'), path = require('path'), readline = require('readline');
 const home = process.env.CODEX_HOME;
+const uid = () => require('node:crypto').randomUUID();
+let threadId, turnId;
+const notice = (method, fields) => send({method, params:{threadId, turnId, ...fields}});
+const finish = (status='completed') => notice('turn/completed', {turn:{id:turnId,status}});
+const echo = (text) => notice('item/completed', {item:{type:'agentMessage',id:uid(),text}});
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'fake' } });
+  if (['thread/start','thread/resume','thread/fork'].includes(m.method)) {
+    const cwd = m.params.cwd;
+    threadId = m.method === 'thread/resume' ? m.params.threadId : uid();
+    fs.writeFileSync(path.join(home,threadId),cwd);
+    return send({id:m.id,result:{thread:{id:threadId,cwd},cwd,model:'mock',approvalPolicy:m.params.approvalPolicy,
+      sandbox:{type:m.params.sandbox==='read-only'?'readOnly':'workspaceWrite'}}});
+  }
+  if (m.method === 'turn/start' || m.method === 'review/start' || m.method === 'thread/compact/start') {
+    turnId = uid();
+    send({id:m.id,result:{turn:{id:turnId}}});
+    notice('turn/started',{turn:{id:turnId}});
+    if (m.method === 'thread/compact/start') {
+      notice('item/completed',{item:{type:'contextCompaction',id:uid()}});
+      return finish();
+    }
+    if (m.method === 'review/start') { echo(m.params.target.type);return finish() }
+    const text = m.params.input[0]?.text;
+    if (text === 'approve') {
+      return send({id:m.id,method:'item/commandExecution/requestApproval',params:{threadId,turnId,command:'echo sample'}});
+    }
+    if (text === 'hold') return;
+    notice('item/agentMessage/delta',{threadId:uid(),delta:'foreign'});
+    notice('item/agentMessage/delta',{delta:'hello'});
+    notice('turn/plan/updated',{plan:[{step:'verify',status:'inProgress'}]});
+    echo(m.params.collaborationMode.mode + ':' + text);
+    if (text === '整理摘要') notice('thread/goal/updated', {goal:{threadId,status:'complete'}});
+    return finish();
+  }
+  if (m.method === 'turn/steer') {
+    if (m.params.expectedTurnId !== turnId) return send({id:m.id,error:{message:'wrong turn'}});
+    send({id:m.id,result:{turnId}});
+    return echo(m.params.input[0].text);
+  }
+  if (m.method === 'turn/interrupt') {
+    send({id:m.id,result:{}});
+    return finish('interrupted');
+  }
+  if (m.method === 'thread/goal/set') {
+    return send({id:m.id,result:{goal:{...m.params,threadId}}});
+  }
+  if (!m.method && m.result?.decision) {echo('decision:' + m.result.decision); return finish()}
   if (m.method === 'thread/read') {
     const id = m.params.threadId;
     if (m.params.includeTurns !== false) return send({ id: m.id, error: { message: 'no history' } });
@@ -736,6 +782,85 @@ describe('gateway', () => {
     expect((await api(secret, 'GET', '/v1/me')).status).toBe(401);
     gateway.manage({ op: 'keys.delete', id });
   });
+
+  it('drives native sessions without CloudCLI turns, bounds approvals and handles reconnect, steer, fork and stop', async () => {
+    const secret = 'v'.repeat(43);
+    const { id } = gateway.state.issue(digestOf(secret), 'native');
+    const { projectId } = (await api(secret, 'POST', '/v1/projects', { name: 'native' })).body.project;
+    const create = () => api(secret, 'POST', '/v1/codex/sessions', { projectId });
+    expect((await create()).status).toBe(403);
+    const policy = { host: false, codexWorkspaceOnly: false, files: false, native: true };
+    gateway.manage({ op: 'keys.update', id, policy });
+    const { sessionId } = (await create()).body;
+    expect(sessionId).toMatch(/^cx-/);
+    const path = '/v1/sessions/' + sessionId;
+    expect((await api(secretB, 'GET', path + '/messages')).status).toBe(404);
+    expect((await api(secret, 'GET', path + '/codex/goal')).body.ready).toBe(false);
+    const peer = await client(secret, true);
+    const other = await client(secretB, true);
+    await peer.next((f) => f.kind === 'cf_hello');
+    const send = (content: string) => {
+      peer.frames.length = 0;
+      peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content, options: { permissionMode: 'bypassPermissions' }, clientMessageId: 'native-' + content }));
+    };
+    const done = () => peer.next((f) => f.kind === 'complete', 6000);
+    const answer = (socket: WebSocket, requestId: unknown) => socket.send(JSON.stringify({ type: 'chat.permission-response', requestId, allow: true }));
+    const subscribe = (socket: WebSocket) => socket.send(JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId, lastSeq: 0 }] }));
+    try {
+      send('/plan 测试');
+      await done();
+      expect(peer.frames.find((f) => f.kind === 'cf_codex_access')?.access).toBe('readOnly');
+      expect(peer.frames.some((f) => f.content === 'foreign')).toBe(false);
+      expect(peer.frames.some((f) => f.content === 'plan:测试')).toBe(true);
+      expect(peer.frames.some((f) => f.kind === 'cf_codex_plan')).toBe(true);
+      expect((await api(secret, 'GET', path + '/codex/goal')).body.goal.status).toBe('complete');
+      send('approve');
+      const ask = await peer.next((f) => f.kind === 'permission_request');
+      expect(ask.requestId).toMatch(/^cx-ask-/);
+      subscribe(other.ws);
+      answer(other.ws, ask.requestId);
+      await other.next((f) => f.code === 'UNKNOWN_REQUEST');
+      expect(other.frames.some((f) => f.kind === 'permission_request')).toBe(false);
+      const same = await client(secret, true);
+      subscribe(same.ws);
+      expect((await same.next((f) => f.kind === 'chat_subscribed')).pendingPermissions).toMatchObject([{requestId:ask.requestId}]);
+      answer(same.ws, ask.requestId);
+      await done();
+      same.ws.close();
+      expect(peer.frames.some((f) => f.content === 'decision:accept')).toBe(true);
+      answer(peer.ws, ask.requestId);
+      await peer.next((f) => f.code === 'UNKNOWN_REQUEST');
+      send('hold');
+      await peer.next((f) => f.kind === 'cf_dispatched');
+      expect((await api(secret, 'POST', path + '/codex/fork', {})).status).toBe(409);
+      peer.ws.send(JSON.stringify({ type: 'cf.interject', sessionId, content: '补充', clientMessageId: 'native-extra' }));
+      await peer.next((f) => f.kind === 'cf_interject_delivered');
+      peer.ws.send(JSON.stringify({ type: 'chat.abort', sessionId }));
+      expect((await done()).aborted).toBe(true);
+      send('/review');
+      await done();
+      expect(peer.frames.some((f) => f.content === 'uncommittedChanges')).toBe(true);
+      send('/compact');
+      await done();
+      expect(peer.frames.some((f) => (f.compact as Frame)?.phase === 'done')).toBe(true);
+      send('/goal --budget 300 整理摘要');
+      await done();
+      expect(peer.frames.some((f) => f.content === 'default:整理摘要')).toBe(true);
+      const fork = (await api(secret, 'POST', path + '/codex/fork', {})).body.sessionId;
+      expect(fork).toMatch(/^cx-/);
+      const history = (await api(secret, 'GET', '/v1/sessions/' + fork + '/messages')).body;
+      expect(history.messages.some((f: Frame) => f.content === '补充' && f.sessionId === fork)).toBe(true);
+      expect((await api(secretB, 'GET', '/v1/sessions/' + fork)).status).toBe(404);
+      expect((await api(secret, 'GET', '/v1/projects')).body.projects[0].sessions).toHaveLength(2);
+      expect(gateway.admission.isActive(sessionId)).toBe(false);
+      expect(sessions.has(sessionId)).toBe(false);
+    } finally {
+      peer.ws.close();
+      other.ws.close();
+      gateway.manage({ op: 'keys.update', id, revoked: true });
+      gateway.manage({ op: 'keys.delete', id });
+    }
+  }, 30_000);
 
   it('registers the interjection hook for Codex next to the user\'s own hooks and trusts only its own', async () => {
     const batch = join(codexHome, 'batch.json');

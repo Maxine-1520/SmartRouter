@@ -440,3 +440,10 @@ body {
 .codex-goal > div { margin-top: 8px; max-height: 22dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .codex-text-note { padding: 4px; color: var(--text-2); font-size: 12px; line-height: 1.55; }
+
+.native-codex-strip { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:5px 8px; font-size:12px; line-height:1.5; }
+.native-codex-strip > span { opacity:.76; margin-right:auto; }
+.native-codex-strip button { color:inherit; background:transparent; border:1px solid #8885; border-radius:6px; cursor:pointer; }
+.native-codex-strip button:hover { background:#8882; }
+.native-codex-strip details { flex-basis:100%; max-height:115px; overflow:auto; overflow-wrap:anywhere; }
+.native-codex-strip summary { cursor:pointer; }

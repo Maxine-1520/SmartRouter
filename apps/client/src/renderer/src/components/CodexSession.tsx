@@ -29,6 +29,8 @@ interface Props {
   busy: boolean;
   online: boolean;
   restricted: boolean;
+  native: boolean;
+  accessLabel: string;
   hasDraft: boolean;
   prefs: SendOptions;
   usage?: { used?: number; total?: number };
@@ -38,7 +40,7 @@ interface Props {
 }
 
 /** 由桌面、安卓及网页共用。只在用户查询时读取目标，不后台轮询。 */
-export function CodexSession({ sessionId, section, busy, online, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose }: Props) {
+export function CodexSession({ sessionId, section, busy, online, native, accessLabel, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose }: Props) {
   const [goal, setGoal] = useState<CodexGoalResult>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState<'goal' | 'fork'>();
@@ -82,7 +84,12 @@ export function CodexSession({ sessionId, section, busy, online, restricted, has
           <Tag>{!online ? '未连接' : busy ? '正在工作或排队' : '当前空闲'}</Tag>
         </div>
         {usage?.total && usage.used !== undefined ? <p>上下文约 {usage.used.toLocaleString()} / {usage.total.toLocaleString()} tokens</p> : null}
-        <section>
+        {native ? <section>
+          <strong>原生 Codex · VPS 项目目录</strong>
+          <p>{accessLabel ? (busy ? '本轮' : '上轮') + accessLabel + '。' : ''}普通任务请求工作区写入，计划和审阅请求只读。{restricted ? '管理员已禁止提权。' : '如需超出沙箱的操作，支持逐次命令审批。'}</p>
+          <p><code>/plan 任务</code> 规划一轮，<code>/review</code> 审阅未提交改动，<code>/compact</code> 压缩。</p>
+          <p><code>/goal --budget 30000 目标</code> 设置并启动目标。Codex 可能自动续跑多轮，建议保留预算。空闲时用 <code>/goal pause</code>、<code>/goal resume</code> 或 <code>/goal clear</code>。运行时可点停止，随后查询目标状态。</p>
+        </section> : <section>
           <div className="codex-row">
             <strong>下次发送的权限</strong>
             <Radio.Group disabled={restricted} size="small" value={access} optionType="button"
@@ -91,7 +98,7 @@ export function CodexSession({ sessionId, section, busy, online, restricted, has
           </div>
           <p>{access === 'acceptEdits' ? '限制写入范围。联网和远程操作可能受限，越权操作不会弹窗申请。' : '不启用 Codex 文件沙箱，也不逐项询问。仅在信任的环境使用。'}</p>
           <p>{restricted ? '管理员已限制这把 Key 的写入权限。' : '本机按 Key 保存。已发出、排队或定时的消息不变。'}</p>
-        </section>
+        </section>}
         <section>
           <div className="codex-row">
             <strong>目标 · Goal</strong>

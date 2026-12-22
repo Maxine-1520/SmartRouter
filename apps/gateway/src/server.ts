@@ -19,7 +19,8 @@ import { Tunnels } from './tunnel.js';
 import { CodexUsageIndex, UsageIndex, summarize, type UsageRecord } from './usage.js';
 import { QuotaProbe, readCodexQuota, type QuotaView } from './quota.js';
 import { codexLauncher } from './codex-rpc.js';
-import { inspectFile } from './project-files.js';
+import { NativeCodex } from './native-codex.js';
+import { inspectFile, managedRoot } from './project-files.js';
 import { CodexSessions } from './codex-sessions.js';
 import { Ownership, NotFound, type CloudProject } from './ownership.js';
 import { AgyRuntime, type AgyOptions } from './agy.js';
@@ -257,6 +258,7 @@ export class Gateway {
   private readonly codexSessions: CodexSessions;
   /** Antigravity 对话：网关直接驱动 agy acp */
   readonly agy: AgyRuntime;
+  readonly native: NativeCodex;
   /** 额度：只在管理端手动刷新时查询，查到新数值就推送给所有在线客户端 */
   readonly quota: QuotaProbe;
   private compactWindowCache: { at: number; value: number | undefined } | undefined;
@@ -328,7 +330,7 @@ export class Gateway {
       },
       agy: () => this.agy.quota(),
     });
-    this.agy = new AgyRuntime({ stateDir: config.stateDir, ...config.agy, emit: (sessionId, keyId, frame) => this.hub?.agyFrame(sessionId, keyId, frame), log });
+    this.agy = new AgyRuntime({ stateDir: config.stateDir, ...config.agy, emit: (sessionId, keyId, frame) => this.hub?.localFrame(sessionId, keyId, frame), log });
     if ((config.tls ?? 'acme') === 'acme') {
       if (!config.publicOrigin) throw new Error('配置缺少 publicOrigin，无法申请证书');
       this.certs = new Certificates(config.stateDir, new URL(config.publicOrigin).hostname, { directory: config.acmeDirectory, log, obtain: config.acmeObtain });
@@ -336,13 +338,19 @@ export class Gateway {
     this.uploads = new UploadStore(config.stateDir, config.assetsDir ? [config.assetsDir] : undefined);
     this.historyImages = new HistoryImages(join(config.stateDir, 'history-images'));
     this.cloud = new CloudCli(config.cloudcli);
+    this.native = new NativeCodex({
+      state: this.state, stateDir: config.stateDir, workRoot: config.workRoot, codexBin: config.codexBin, codexHome: config.codexHome,
+      emit: (id, keyId, frame) => this.hub?.localFrame(id, keyId, frame),
+    });
     this.ownership = new Ownership(this.cloud, this.state, config.workRoot, (sessionId) => {
+      const n = this.native.get(sessionId);
+      if (n) return { path: n.projectPath, provider: 'codex', keyId: n.keyId };
       const s = this.agy.get(sessionId);
       return s ? { path: s.projectPath, provider: 'agy' } : undefined;
     });
     this.admission = new Admission(() => this.state.limits);
     this.codexSessions = new CodexSessions({
-      cloud: this.cloud, ownership: this.ownership, state: this.state, config,
+      cloud: this.cloud, ownership: this.ownership, state: this.state, config, native: this.native,
       busy: (id) => this.busy(id) || this.admission.isQueued(id),
     });
     this.hostSsh = new HostSsh(config.sshDir);
@@ -368,7 +376,7 @@ export class Gateway {
       sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, isForking: (id) => this.codexSessions.isForking(id) });
+    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id) });
   }
 
   authenticate(req: IncomingMessage): KeyRecord | null {
@@ -382,7 +390,7 @@ export class Gateway {
 
   /** 会话是否还在工作：网关发起的一轮在跑，或这一轮结束后后台任务还在跑（插话据此决定是否送达）。 */
   busy(sessionId: string): boolean {
-    return this.admission.isActive(sessionId) || this.backgroundSessions.has(sessionId) || this.agy.isRunning(sessionId);
+    return this.admission.isActive(sessionId) || this.backgroundSessions.has(sessionId) || this.agy.isRunning(sessionId) || this.native.isRunning(sessionId);
   }
 
   /** 只剩后台任务的会话 → 所属 Key（管理端据此显示每把 Key 的后台任务数） */
@@ -456,6 +464,10 @@ export class Gateway {
         ids.add(r.sessionId);
         this.admission.markRunning(r.sessionId, r.keyId, 'agy');
       }
+      for (const r of this.native.running()) {
+        ids.add(r.sessionId);
+        this.admission.markRunning(r.sessionId, r.keyId, 'codex');
+      }
       for (const s of live) {
         const path = await this.ownership.sessionPath(s.sessionId);
         const owner = path ? this.state.ownerOfProject(path) : undefined;
@@ -514,15 +526,16 @@ export class Gateway {
     }
     const withFolder = <P extends { path: string }>(p: P) => ({ ...p, localFolder: policyOf(key).host ? this.state.folderOf(key.id, p.path) ?? null : null });
     // 项目里的 Antigravity 对话（网关自己记录）与 CloudCLI 的对话合在一起，按最近活动排序
-    const withAgy = (p: CloudProject): CloudProject => {
-      const extra = this.agy.list(p.path);
+    const localSessions = (path: string) => [...this.agy.list(path), ...this.native.list(path, key.id)];
+    const withLocal = (p: CloudProject): CloudProject => {
+      const extra = localSessions(p.path);
       if (!extra.length) return p;
       const shown = Array.isArray(p.sessions) ? (p.sessions as SessionItem[]) : [];
       const total = (p.sessionMeta?.total ?? shown.length) + extra.length;
       const size = Math.max(20, shown.length);
       return { ...p, sessions: [...shown, ...extra].sort(byActivity).slice(0, size), sessionMeta: { total, hasMore: total > size } };
     };
-    if (method === 'GET' && path === '/v1/projects') return json(res, 200, { projects: (await own.ownedProjects(key)).map(withAgy).map(withFolder) });
+    if (method === 'GET' && path === '/v1/projects') return json(res, 200, { projects: (await own.ownedProjects(key)).map(withLocal).map(withFolder) });
     if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/files$/))) {
       if (!policyOf(key).files) throw new UpstreamError(403, '管理员尚未开启 VPS 文件浏览', 'FILES_DISABLED');
       if (this.readingFiles.size >= 8) throw new UpstreamError(429, '请稍后再试', 'FILES_BUSY');
@@ -548,7 +561,8 @@ export class Gateway {
         return [{ projectId, sessions: (r.sessions ?? []).filter((x) => typeof x.sessionId === 'string').map((x) => ({ sessionId: x.sessionId as string, snippet: firstSnippet(x) })) }];
       });
       // Antigravity 对话的记录在网关这里，单独搜
-      for (const hit of await this.agy.search(new Set(owned.keys()), q)) {
+      const paths = new Set(owned.keys());
+      for (const hit of [...await this.agy.search(paths, q), ...await this.native.search(key.id, paths, q)]) {
         const projectId = owned.get(resolvePath(hit.projectPath));
         if (!projectId) continue;
         let entry = results.find((r) => r.projectId === projectId);
@@ -641,7 +655,7 @@ export class Gateway {
       const project = await own.project(key, m[1]!);
       const limit = Math.min(100, Number(url.searchParams.get('limit') ?? 20) || 20);
       const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
-      const extra = this.agy.list(project.path);
+      const extra = localSessions(project.path);
       if (!extra.length) return json(res, 200, await this.cloud.request('GET', `/api/projects/${project.projectId}/sessions?limit=${limit}&offset=${offset}`));
       // 有 Antigravity 对话：和 CloudCLI 的从头合并排序后再取这一页（CloudCLI 一次最多给 200 条）
       const page = await this.cloud.request<{ sessions?: SessionItem[]; total?: number }>('GET', `/api/projects/${project.projectId}/sessions?limit=${Math.min(200, offset + limit)}&offset=0`);
@@ -649,14 +663,23 @@ export class Gateway {
       const total = (page.total ?? page.sessions?.length ?? 0) + extra.length;
       return json(res, 200, { ...page, sessions: merged.slice(offset, offset + limit), total, hasMore: offset + limit < total });
     }
-    if (method === 'POST' && path === '/v1/sessions') {
+    if (method === 'POST' && (path === '/v1/sessions' || path === '/v1/codex/sessions')) {
       const body = await readBody(req);
+      if (path === '/v1/codex/sessions') { body.provider = 'codex'; body.engine = 'native'; }
       const project = await own.project(key, String(body.projectId ?? ''));
       // 对话属于哪一家在新建时定下，之后不能改（0.24.0 起可选 codex，0.35.0 起可选 agy，默认 claude）
       if (body.provider !== undefined && body.provider !== 'claude' && body.provider !== 'codex' && body.provider !== 'agy') throw new UpstreamError(400, '不支持的类型', 'INVALID_PROVIDER');
       // 管理端给这把 Key 设定的可用类型（0.31.0 起）
       const denied = providerDenied(key, body.provider === 'codex' ? 'codex' : body.provider === 'agy' ? 'agy' : 'claude');
       if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
+      if (body.engine !== undefined) {
+        if (body.provider !== 'codex' || body.engine !== 'native') throw new UpstreamError(400, '不支持的对话引擎', 'INVALID_ENGINE');
+        if (!policyOf(key).native || !this.native.available()) throw new UpstreamError(403, '尚未启用原生 Codex', 'NATIVE_DISABLED');
+        await managedRoot(this.config.workRoot, key.id, project.path);
+        if (!this.state.byDigest(key.digest)?.projects.includes(project.path) || !policyOf(key).native || providerDenied(key, 'codex')) throw new NotFound('项目');
+        const s = this.native.create(key.id, project.path);
+        return json(res, 201, this.native.details(s));
+      }
       if (body.provider === 'agy') {
         // Antigravity 对话不经 CloudCLI：网关自己记录，第一次发消息时才在 agy 里建对话
         if (!this.agy.status().installed) throw new UpstreamError(409, '服务器上没有安装 Antigravity', 'PROVIDER_UNAVAILABLE');
@@ -700,8 +723,8 @@ export class Gateway {
             })),
         });
       }
-      for (const r of this.agy.running()) {
-        if (r.keyId === key.id || (await own.ownsSession(key, r.sessionId))) out.push({ sessionId: r.sessionId, projectId: await projectOf(r.sessionId), background: false, tasks: [] });
+      for (const r of [...this.agy.running(), ...this.native.running()]) {
+        if (await own.ownsSession(key, r.sessionId)) out.push({ sessionId: r.sessionId, projectId: await projectOf(r.sessionId), background: false, tasks: [] });
       }
       return json(res, 200, { running: out });
     }
@@ -715,6 +738,10 @@ export class Gateway {
     if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/scheduled(?:\/([\w-]+))?$/))) {
       const sessionId = m[1]!;
       await own.assertSession(key, sessionId);
+      if (this.native.has(sessionId)) {
+        if (method === 'GET') return json(res, 200, { scheduled: [] });
+        throw new UpstreamError(400, '原生 Codex 暂不支持定时消息', 'UNSUPPORTED');
+      }
       const list = async () => ((await this.cloud.data<ScheduledMessage[]>('GET', `/api/scheduled-messages?sessionId=${encodeURIComponent(sessionId)}`)) ?? []).map(stripScheduled);
       if (method === 'GET' && !m[2]) return json(res, 200, { scheduled: await list() });
       if (method === 'POST' && !m[2]) {
@@ -765,6 +792,32 @@ export class Gateway {
       const sessionId = m[1]!;
       await own.assertSession(key, sessionId);
       const sub = m[2];
+      const native = this.native.get(sessionId);
+      if (native) {
+        if (method === 'GET' && sub === '/messages') {
+          const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+          const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+          const page = await this.native.history(native, limit, offset);
+          await own.assertSession(key, sessionId);
+          return json(res, 200, slimHistory(page));
+        }
+        if (method === 'GET' && sub === '/token-usage') return json(res, 200, native.context ?? {});
+        if (method === 'GET' && !sub) return json(res, 200, this.native.details(native));
+        if (method === 'PUT' && !sub) {
+          const summary = String((await readBody(req)).summary ?? '').trim().slice(0, 200);
+          await own.assertSession(key, sessionId);
+          native.title = summary;
+          this.native.save(native);
+          return json(res, 200, { sessionId, summary });
+        }
+        if (method === 'DELETE' && !sub) {
+          if (this.busy(sessionId) || this.admission.isQueued(sessionId) || this.codexSessions.isForking(sessionId)) throw new UpstreamError(409, '请先结束当前任务', 'SESSION_BUSY');
+          native.archived = true;
+          this.native.save(native);
+          return json(res, 200, { sessionId, archived: true });
+        }
+        throw new NotFound('接口');
+      }
       if (this.agy.has(sessionId)) {
         // Antigravity 对话：记录在网关这里
         if (method === 'GET' && sub === '/messages') {
@@ -867,6 +920,7 @@ export class Gateway {
       case 'keys.update': {
         const before = policyOf(this.state.byId(id));
         const key = this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers, policy: request.policy });
+        this.native.enforce(id);
         if (key.revokedAt || request.policy !== undefined || request.providers !== undefined) this.hub.policyChanged(key, before.host !== policyOf(key).host);
         return key;
       }
@@ -880,7 +934,11 @@ export class Gateway {
         return this.state.assignProject(id, String(request.path ?? ''));
       case 'keys.unassignProject':
         this.ownership.invalidate();
-        return this.state.unassignProject(id, String(request.path ?? ''));
+        {
+          const key = this.state.unassignProject(id, String(request.path ?? ''));
+          this.native.enforce(id);
+          return key;
+        }
       case 'usage.summary': {
         const days = Math.min(90, Math.max(1, Number(request.days ?? 30) || 30));
         const tz = Number(request.tz ?? -480);
@@ -970,7 +1028,7 @@ export class Gateway {
         socket.write('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n');
         return socket.destroy();
       }
-      wss.handleUpgrade(req, socket, head, (ws) => this.hub.attach(ws, key, url.searchParams.get('client') === 'mobile'));
+      wss.handleUpgrade(req, socket, head, (ws) => this.hub.attach(ws, key, ['mobile', 'vscode'].includes(url.searchParams.get('client') ?? '')));
     });
     this.server = server;
 
@@ -1102,6 +1160,7 @@ export class Gateway {
     this.tunnels.closeAll();
     this.interjections.close();
     this.stopGuard.close();
+    this.native.close();
     this.agy.close();
     this.admin?.close();
     this.server?.close();

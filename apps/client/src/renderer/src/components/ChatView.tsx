@@ -122,6 +122,9 @@ export function ChatView(props: ChatProps) {
 function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
   const { message } = AntApp.useApp();
   const codex = provider === 'codex';
+  const native = codex && sessionId.startsWith('cx-');
+  const [access, setAccess] = useState('');
+  const [steps, setSteps] = useState<Array<{ step: string; status: string }>>([]);
   const agy = provider === 'agy';
   /** 不是 Claude：模型表来自对应的 CLI（/compact 只有 Codex 不支持） */
   const other = provider !== 'claude';
@@ -132,7 +135,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const [models, setModels] = useState<ModelOption[]>([]);
   const [selected, setPrefs] = useState<SendOptions>(() => loadPrefs(provider, conn.keyId));
   const restricted = codex && !!conn.policy?.codexWorkspaceOnly;
-  const prefs: SendOptions = restricted ? { ...selected, permissionMode: 'acceptEdits' } : selected;
+  const prefs: SendOptions = (restricted || native) ? { ...selected, permissionMode: 'acceptEdits' } : selected;
   const [panel, setPanel] = useState<CodexPanel>();
   const localCommand = codexPanelFor(provider, draft);
   const [attachments, setAttachments] = useState<Pending[]>([]);
@@ -243,7 +246,15 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   // 打开会话：先订阅实时事件，再读历史；重复的消息按 ID 去重
   useEffect(() => {
     const off = cf.chat.onFrame((frame) => {
-      if (frame.sessionId === sessionId) lastFrameAt.current = Date.now();
+      if (frame.sessionId === sessionId) {
+        lastFrameAt.current = Date.now();
+        if (frame.kind === 'cf_codex_access') {
+          setAccess(frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批');
+          setSteps([]);
+        }
+        if (frame.kind === 'cf_codex_plan' && Array.isArray(frame.plan)) setSteps(frame.plan);
+        if (frame.kind === 'complete') setSteps([]);
+      }
       if (frame.sessionId === sessionId || (frame.sessionId == null && frame.kind === 'protocol_error')) dispatch({ type: 'frame', frame });
       // 派发后 CloudCLI 仍可能以"已有一轮在运行"拒绝，所以派发了也先记着（只留最近 30 条）
       if (frame.kind === 'protocol_error' && typeof frame.clientMessageId === 'string') restore(frame.clientMessageId);
@@ -357,10 +368,10 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     return () => observer.disconnect();
   }, []);
 
-  const folder = conn.policy?.host === false ? null : project?.localFolder ?? null;
+  const folder = native || conn.policy?.host === false ? null : project?.localFolder ?? null;
   /** 手机没有本机远程控制，不要求绑定文件夹 */
   const mobile = cf.platform === 'mobile';
-  const ready = mobile || conn.policy?.host === false || Boolean(folder);
+  const ready = native || mobile || conn.policy?.host === false || Boolean(folder);
   const chooseFolder = async () => {
     if (!project) return;
     try {
@@ -437,6 +448,10 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const interject = async () => {
     const text = draft.trim();
     if (!text || !ready) return;
+    if (native && /^\/(goal|plan|review|compact)(?:\s|$)/.test(text)) {
+      message.info('请先停止当前任务或等它结束，再发送原生命令。');
+      return;
+    }
     try {
       const id = await cf.chat.interject(sessionId, text);
       remember(id, text);
@@ -519,7 +534,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       {codex && (
         <IconTip title="Codex 会话设置、目标与分叉">
           <Button className="codex-access" size="small" icon={<ControlOutlined />} aria-label="Codex 会话设置、目标与分叉" onClick={() => setPanel('status')}>
-            {prefs.permissionMode === 'acceptEdits' ? '工作区' : '全权限'}
+            {native ? '原生 · VPS' : prefs.permissionMode === 'acceptEdits' ? '工作区' : '全权限'}
           </Button>
         </IconTip>
       )}
@@ -528,7 +543,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   return (
     <>
       {codex && panel && (
-        <CodexSession restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
+        <CodexSession native={native} accessLabel={access} restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
           hasDraft={!!draft.trim() || !!attachments.length || uploading > 0} onClose={() => setPanel(undefined)}
           onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />
       )}
@@ -609,6 +624,13 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       </div>
       <div className="composer">
         <div className="composer-box">
+          {native && <div className="native-codex-strip">
+            <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : '工作区沙箱'}</span>
+            {!busy && !draft && ['/plan ', '/review', '/goal '].map((cmd) =>
+              <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim()}</button>)}
+            {steps.length > 0 && <details><summary>计划 {steps.filter((s) => s.status === 'completed').length}/{steps.length}</summary>
+              {steps.map((s, i) => <div key={i}>{s.status === 'completed' ? '✓' : s.status === 'inProgress' ? '→' : '○'} {s.step}</div>)}</details>}
+          </div>}
           {!ready && (
             <Alert
               type="warning"
@@ -687,7 +709,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
                 }
               }}
             />
-            {codex && !localCommand && /^\/(goal|plan|review|compact|fork|status|resume|mcp|skills|permissions)(?:\s|$)/.test(draft.trimStart()) && (
+            {codex && !native && !localCommand && /^\/(goal|plan|review|compact|fork|status|resume|mcp|skills|permissions)(?:\s|$)/.test(draft.trimStart()) && (
               <div className="codex-text-note">这条内容将作为文字发给 Codex。单独输入 /goal 可查目标，/fork 可分叉，/status 可看设置。</div>
             )}
             {mobile && <div className="composer-selects">{selects}</div>}
@@ -706,7 +728,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
                 </IconTip>
               )}
               {/* Antigravity 对话由网关直接驱动，暂不支持定时消息 */}
-              {!agy && (
+              {!agy && !native && (
                 <SchedulePicker
                   sessionId={sessionId}
                   draft={draft}
@@ -720,7 +742,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
               )}
               {!mobile && selects}
               <span style={{ flex: 1 }} />
-              {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={codex || busy || !ready || !online ? undefined : compact} note={codex ? 'Codex 会在上下文快满时自动压缩' : agy ? '到 300k 时会自动压缩' : undefined} /> : null}
+              {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={(codex && !native) || busy || !ready || !online ? undefined : compact} note={codex && !native ? 'Codex 会在上下文快满时自动压缩' : agy ? '到 300k 时会自动压缩' : undefined} /> : null}
               {localCommand ? (
                 <Button size="small" type="primary" onClick={openCommand}>{localCommand === 'goal' ? '查目标' : localCommand === 'fork' ? '分叉…' : '状态'}</Button>
               ) : busy ? (

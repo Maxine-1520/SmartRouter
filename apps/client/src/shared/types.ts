@@ -43,6 +43,7 @@ export interface SessionSummary {
   lastActivity?: string | null;
   /** 这段对话属于哪一家（新建时定下，之后不变）；没有即 Claude */
   provider?: string;
+  engine?: 'native';
 }
 
 /** 对话的类型：Claude Code、Codex（网关 0.24.0 起）或 Antigravity（网关 0.35.0 起） */
@@ -296,7 +297,7 @@ export interface ClientApi {
     pickFolder(): Promise<string | null>;
     sessions(projectId: string, offset?: number): Promise<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>;
     /** provider：Claude Code（默认）、Codex 或 Antigravity，新建后不能再改 */
-    createSession(projectId: string, provider?: Provider): Promise<{ sessionId: string }>;
+    createSession(projectId: string, provider?: Provider, engine?: 'native'): Promise<{ sessionId: string }>;
     codexGoal(sessionId: string): Promise<CodexGoalResult>;
     forkCodex(sessionId: string): Promise<{ sessionId: string }>;
     /** 新建对话时可选的类型（旧网关只有 Claude） */

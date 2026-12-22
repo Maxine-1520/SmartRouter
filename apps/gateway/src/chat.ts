@@ -7,6 +7,7 @@ import type { Interjections } from './interject.js';
 import type { StopGuard } from './stopguard.js';
 import type { TunnelPeer, Tunnels } from './tunnel.js';
 import type { Ownership } from './ownership.js';
+import type { NativeCodex } from './native-codex.js';
 import type { AgyRuntime } from './agy.js';
 import { sessionOptions } from './session-policy.js';
 import { policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
@@ -41,6 +42,7 @@ export interface ChatContext {
   taskStopSteps?: number[];
   /** Antigravity 对话（网关直接驱动 agy，不经 CloudCLI） */
   agy?: AgyRuntime;
+  native?: NativeCodex;
 }
 
 /** 每把 Key 最近的消息 ID，用于去重：客户端没收到确认而重发时不会重复执行。 */
@@ -137,7 +139,8 @@ export class ChatHub {
     const running = this.ctx.admission.activeOf(keyId);
     this.ctx.interjections.dropForKey(keyId);
     for (const sessionId of running) {
-      if (this.ctx.agy?.has(sessionId)) this.ctx.agy.cancel(sessionId);
+      if (this.ctx.native?.has(sessionId)) this.ctx.native.cancel(sessionId);
+      else if (this.ctx.agy?.has(sessionId)) this.ctx.agy.cancel(sessionId);
       else this.ctx.stopGuard.stop(sessionId, keyId, reason);
     }
     // 这一轮已结束、只剩后台任务（后台命令、子代理、工作流）的对话也要停：不等结果，不耽误回复客户端
@@ -177,13 +180,12 @@ export class ChatHub {
    */
   async stopAndWait(sessionId: string, keyId: string, timeoutMs = 40_000): Promise<boolean> {
     this.ctx.admission.cancelQueued(sessionId);
-    const agy = this.ctx.agy;
-    if (agy?.has(sessionId)) {
-      // Antigravity：停止这一轮，等它结束（agy 没回应时宽限期一到也按已停止处理）
-      if (!agy.cancel(sessionId)) return true;
+    const local = this.ctx.native?.has(sessionId) ? this.ctx.native : this.ctx.agy;
+    if (local?.has(sessionId)) {
+      if (!local.cancel(sessionId)) return true;
       const end = Date.now() + timeoutMs;
-      while (agy.isRunning(sessionId) && Date.now() < end) await new Promise((r) => setTimeout(r, 200));
-      return !agy.isRunning(sessionId);
+      while (local.isRunning(sessionId) && Date.now() < end) await new Promise((r) => setTimeout(r, 200));
+      return !local.isRunning(sessionId);
     }
     const entryOf = async () => {
       const data = await this.ctx.cloud.data<{ sessions?: Array<{ sessionId: string; background?: boolean; canInterrupt?: boolean; tasks?: Array<{ taskId?: unknown }> }> }>('GET', '/api/providers/sessions/running');
@@ -339,8 +341,10 @@ export class ChatHub {
    * Antigravity 对话的事件（网关自己产生，不经 CloudCLI）：照常走名额释放等处理，
    * 发给这把 Key 打开了这个对话的设备；列表变化（session_upserted）发给这把 Key 的全部设备。
    */
-  agyFrame(sessionId: string, keyId: string, frame: Frame) {
+  localFrame(sessionId: string, keyId: string, frame: Frame) {
     this.observe(frame);
+    const s = this.ctx.native?.get(sessionId) ?? this.ctx.agy?.get(sessionId);
+    if (!s || this.ctx.state.ownerOfProject(s.projectPath)?.id !== keyId) return;
     const all = frame.kind === 'session_upserted';
     for (const b of this.bridges) if (b.key.id === keyId && b.clientOpen() && (all || b.watches(sessionId))) b.notify(frame);
   }
@@ -563,16 +567,24 @@ class Bridge implements TunnelPeer {
       const permitted: Frame[] = [];
       for (const target of sessions) if (await this.owns(target?.sessionId)) permitted.push(target);
       for (const target of permitted) this.subscribed.add(target.sessionId as string);
-      // Antigravity 对话由网关自己答复：是否在运行，以及 lastSeq 之后的事件
-      const agy = ctx.agy;
-      const local = agy ? permitted.filter((t) => agy.has(t.sessionId as string)) : [];
-      for (const t of local) for (const f of agy!.subscribe(t.sessionId as string, Number(t.lastSeq ?? 0) || 0)) this.send(f);
-      if (local.length && local.length === permitted.length) return;
-      return this.forward({ type, sessions: local.length ? permitted.filter((t) => !local.includes(t)) : permitted });
+      const upstream: Frame[] = [];
+      for (const target of permitted) {
+        const id = target.sessionId as string;
+        const local = ctx.native?.has(id) ? ctx.native : ctx.agy;
+        if (local?.has(id)) {
+          for (const f of local.subscribe(id, Number(target.lastSeq ?? 0) || 0)) this.send(f);
+        } else upstream.push(target);
+      }
+      if (!upstream.length) return;
+      return this.forward({ type, sessions: upstream });
     }
 
     if (type === 'chat.permission-response') {
       const requestId = frame.requestId;
+      if (typeof requestId === 'string' && requestId.startsWith('cx-ask-')) {
+        if (!ctx.native?.answer(this.key.id, requestId, frame)) this.reject(frame, 'UNKNOWN_REQUEST', '该权限请求已失效或不属于当前对话');
+        return;
+      }
       const target = typeof requestId === 'string' ? this.permissions.get(requestId) : undefined;
       if (typeof requestId !== 'string' || !target || !(await this.owns(target)) || (frame.sessionId && frame.sessionId !== target)) return this.reject(frame, 'UNKNOWN_REQUEST', '该权限请求不存在或已处理');
       this.permissions.delete(requestId);
@@ -582,10 +594,16 @@ class Bridge implements TunnelPeer {
     if (!(await this.owns(frame.sessionId))) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
     const sessionId = frame.sessionId as string;
     this.subscribed.add(sessionId);
+    const native = ctx.native?.get(sessionId);
+    if (native && type !== 'chat.abort') {
+      if (!policyOf(this.key).native || native.archived) return this.reject(frame, 'NATIVE_DISABLED', '原生 Codex 已停用或会话已归档');
+      if (type === 'chat.edit-send' || type === 'chat.stop-task') return this.reject(frame, 'UNSUPPORTED', '原生 Codex 暂不支持此操作');
+    }
 
     if (type === 'chat.abort') {
       // 还在排队的消息直接取消，不必打扰 CloudCLI。
       if (ctx.admission.cancelQueued(sessionId)) return this.send({ kind: 'cf_canceled', sessionId });
+      if (native) { ctx.native!.cancel(sessionId); return; }
       if (ctx.agy?.has(sessionId)) {
         ctx.agy.cancel(sessionId);
         return;
@@ -630,6 +648,14 @@ class Bridge implements TunnelPeer {
       if (recent.has(clientMessageId)) return this.send({ kind: 'cf_interject_queued', sessionId, clientMessageId });
       recent.add(clientMessageId);
       this.send({ kind: 'cf_interject_queued', sessionId, clientMessageId });
+      if (native) {
+        // 不自动回退成新轮次。轮次刚结束时让用户决定是否重新发送。
+        void ctx.native!.steer(sessionId, this.key.id, content).then((ok) => {
+          if (ok) this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId] });
+          else this.reject(frame, 'STEER_FAILED', '本轮未接收插话，请确认当前状态再发送。');
+        });
+        return;
+      }
       // 真的空闲了（没有在跑的一轮，也没有后台任务）：直接请客户端作为普通消息发出。
       // 只剩后台任务时仍按插话处理：等后台任务结束、Claude 接着工作时送到，不会打断它们。
       if (!(ctx.busy ? ctx.busy(sessionId) : ctx.admission.isActive(sessionId))) {
@@ -660,16 +686,16 @@ class Bridge implements TunnelPeer {
     // 电脑上的项目必须先绑定本机文件夹（手机不需要）；说明有变化（或编辑重发）时附在这条消息后面
     const projectPath = await ctx.ownership.sessionPath(sessionId);
     const folder = projectPath ? ctx.state.folderOf(this.key.id, projectPath) : undefined;
-    if (!folder && !this.mobile && policyOf(this.key).host) return this.reject({ ...frame, clientMessageId }, 'FOLDER_REQUIRED', '请先为这个项目选择本机文件夹');
+    if (!native && !folder && !this.mobile && policyOf(this.key).host) return this.reject({ ...frame, clientMessageId }, 'FOLDER_REQUIRED', '请先为这个项目选择本机文件夹');
     const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
     const policy = policyOf(this.key);
-    const host = policy.host && !(provider === 'codex' && policy.codexWorkspaceOnly) ? this.key.host : undefined;
+    const host = !native && policy.host && !(provider === 'codex' && policy.codexWorkspaceOnly) ? this.key.host : undefined;
     let content = typeof frame.content === 'string' ? frame.content : '';
     const original = content;
     let signature: string | undefined;
     // 斜杠命令（/compact、/review 等）：命令后面的文字会被当成它的参数，不能附加说明
     const slashCommand = content.trimStart().startsWith('/');
-    if (!slashCommand) {
+    if (!native && !slashCommand) {
       let guidance: string;
       // 手机在绑定了文件夹的项目里发消息，且这把 Key 的电脑在线：同样让 Claude 去操作电脑（隔空指挥）
       if (host && folder && (!this.mobile || this.hub.hostOnline(this.key.id))) {
@@ -696,6 +722,7 @@ class Bridge implements TunnelPeer {
 
     const keyId = this.key.id;
 
+    if (native && ctx.native!.isRunning(sessionId)) return this.reject(frame, 'RUN_IN_PROGRESS', '请等当前任务结束，或使用插话');
     if (ctx.isForking?.(sessionId)) return this.reject(frame, 'SESSION_FORKING', '正在分叉，请稍后重新发送');
     const result = ctx.admission.admit({
       keyId,
@@ -706,6 +733,7 @@ class Bridge implements TunnelPeer {
         // 消息可能已经排队很久。实际派发前重新校验，不能携带已经失效的本机说明或权限。
         const current = ctx.state.byDigest(this.key.digest);
         if (!current || !projectPath || !current.projects.includes(projectPath) || providerDenied(current, provider) ||
+            (native && (!policyOf(current).native || native.archived)) ||
             (host && (!policyOf(current).host || (provider === 'codex' && policyOf(current).codexWorkspaceOnly))) ||
             (host && (folder !== ctx.state.folderOf(keyId, projectPath) || host !== current.host))) {
           queueMicrotask(() => ctx.admission.release(sessionId));
@@ -716,8 +744,15 @@ class Bridge implements TunnelPeer {
         if (signature) ctx.state.setContext(sessionId, signature);
         // 新的一轮开始：之前针对这个会话的停止复查作废
         ctx.stopGuard.cancel(sessionId);
+        if (native) {
+          if (!ctx.native!.send(sessionId, current, original, outbound.options as Frame)) {
+            return this.reject(frame, 'RUN_IN_PROGRESS', '原生会话正在运行');
+          }
+          this.send({ kind: 'cf_dispatched', sessionId, clientMessageId });
+          return;
+        }
         if (provider === 'agy' && ctx.agy) {
-          // Antigravity：网关直接交给 agy，事件由 agyFrame 推给这把 Key 打开了这个对话的设备
+          // Antigravity：网关直接交给 agy，事件由 localFrame 推给这把 Key 打开了这个对话的设备
           const target = this.clientOpen() ? this : (this.hub.liveBridge(keyId) ?? this);
           target.send({ kind: 'cf_dispatched', sessionId, clientMessageId });
           const files = (list: unknown) => (Array.isArray(list) ? (list as Frame[]).map((d) => ({ path: String(d.path), name: typeof d.name === 'string' ? d.name : undefined })) : []);
