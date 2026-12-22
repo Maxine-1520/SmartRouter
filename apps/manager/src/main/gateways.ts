@@ -131,6 +131,9 @@ export class GatewayService {
     const updated = await this.admin<GatewayKeyView>(id, { op: 'keys.update', id: keyId, ...patch });
     // 0.31.0 以前的网关不认识 providers，会直接忽略：不能让界面以为已经改好了
     if (patch.providers && !Array.isArray(updated?.providers)) throw new Error('这台服务器的网关版本过旧，不支持设置 Key 的可用类型，请先更新网关');
+    if (patch.policy && (!updated?.policy || Object.entries(patch.policy).some(([k, v]) => updated.policy?.[k as keyof NonNullable<KeyPatch['policy']>] !== v))) {
+      throw new Error('网关没有确认生效，请先更新到支持 Key 策略的版本');
+    }
     return updated;
   }
 

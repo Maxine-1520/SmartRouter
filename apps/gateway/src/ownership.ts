@@ -59,8 +59,11 @@ export class Ownership {
 
   /** 这把 Key 的项目，新建的在前（Key 按划归顺序记录项目路径：客户端新建即划归，管理端划过来的按划入时间算）。 */
   async ownedProjects(key: KeyRecord): Promise<CloudProject[]> {
-    const order = new Map(this.state.byId(key.id).projects.map((path, i) => [path, i]));
-    return (await this.allProjects()).filter((p) => order.has(p.path)).sort((a, b) => order.get(b.path)! - order.get(a.path)!);
+    const projects = await this.allProjects();
+    const current = this.state.byDigest(key.digest);
+    if (!current) throw new NotFound('项目');
+    const order = new Map(current.projects.map((path, i) => [path, i]));
+    return projects.filter((p) => order.has(p.path)).sort((a, b) => order.get(b.path)! - order.get(a.path)!);
   }
 
   async project(key: KeyRecord, projectId: string): Promise<CloudProject> {
@@ -76,8 +79,9 @@ export class Ownership {
   async createProject(key: KeyRecord, rawName: unknown): Promise<CloudProject> {
     const name = validProjectName(rawName);
     const dir = this.newProjectDir(key, name);
-    mkdirSync(dir, { recursive: true, mode: 0o755 });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const result = await this.cloud.request<{ project?: CloudProject }>('POST', '/api/projects/create-project', { path: dir, customName: name });
+    if (!this.state.byDigest(key.digest)) throw new NotFound('项目');
     this.state.assignProject(key.id, dir);
     this.invalidate();
     return result.project ?? (await this.ownedProjects(key)).find((p) => p.path === dir)!;
@@ -145,7 +149,7 @@ export class Ownership {
 
   async ownsSession(key: KeyRecord, sessionId: string): Promise<boolean> {
     const path = await this.sessionPath(sessionId);
-    return path !== null && this.state.byId(key.id).projects.includes(path);
+    return path !== null && Boolean(this.state.byDigest(key.digest)?.projects.includes(path));
   }
 
   async assertSession(key: KeyRecord, sessionId: string): Promise<void> {

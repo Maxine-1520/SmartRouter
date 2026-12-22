@@ -130,7 +130,9 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
-  const [prefs, setPrefs] = useState<SendOptions>(() => loadPrefs(provider, conn.keyId));
+  const [selected, setPrefs] = useState<SendOptions>(() => loadPrefs(provider, conn.keyId));
+  const restricted = codex && !!conn.policy?.codexWorkspaceOnly;
+  const prefs: SendOptions = restricted ? { ...selected, permissionMode: 'acceptEdits' } : selected;
   const [panel, setPanel] = useState<CodexPanel>();
   const localCommand = codexPanelFor(provider, draft);
   const [attachments, setAttachments] = useState<Pending[]>([]);
@@ -325,11 +327,11 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
 
   useEffect(() => {
     try {
-      localStorage.setItem(prefsKey(provider, conn.keyId), JSON.stringify(prefs));
+      localStorage.setItem(prefsKey(provider, conn.keyId), JSON.stringify(selected));
     } catch {
       /* 本地偏好保存失败不影响使用 */
     }
-  }, [prefs, provider, conn.keyId]);
+  }, [selected, provider, conn.keyId]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -355,10 +357,10 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     return () => observer.disconnect();
   }, []);
 
-  const folder = project?.localFolder ?? null;
+  const folder = conn.policy?.host === false ? null : project?.localFolder ?? null;
   /** 手机没有本机远程控制，不要求绑定文件夹 */
   const mobile = cf.platform === 'mobile';
-  const ready = mobile || Boolean(folder);
+  const ready = mobile || conn.policy?.host === false || Boolean(folder);
   const chooseFolder = async () => {
     if (!project) return;
     try {
@@ -526,7 +528,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   return (
     <>
       {codex && panel && (
-        <CodexSession sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
+        <CodexSession restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
           hasDraft={!!draft.trim() || !!attachments.length || uploading > 0} onClose={() => setPanel(undefined)}
           onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />
       )}

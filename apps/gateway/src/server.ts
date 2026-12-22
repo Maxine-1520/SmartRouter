@@ -8,7 +8,8 @@ import { extname, join, resolve as resolvePath } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { WebSocketServer } from 'ws';
 import { Admission, poolOf } from './admission.js';
-import { ChatHub, FORBIDDEN_OPTIONS } from './chat.js';
+import { ChatHub } from './chat.js';
+import { sessionOptions } from './session-policy.js';
 import { hostGuidance, serverGuidance } from './hostssh.js';
 import { Interjections } from './interject.js';
 import { StopGuard } from './stopguard.js';
@@ -18,10 +19,11 @@ import { Tunnels } from './tunnel.js';
 import { CodexUsageIndex, UsageIndex, summarize, type UsageRecord } from './usage.js';
 import { QuotaProbe, readCodexQuota, type QuotaView } from './quota.js';
 import { codexLauncher } from './codex-rpc.js';
+import { inspectFile } from './project-files.js';
 import { CodexSessions } from './codex-sessions.js';
 import { Ownership, NotFound, type CloudProject } from './ownership.js';
 import { AgyRuntime, type AgyOptions } from './agy.js';
-import { GatewayState, USD_CNY, digestOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
+import { GatewayState, USD_CNY, digestOf, policyOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
 
 import { adminSocketPath, Certificates, RETRY_MS, type TlsStatus } from './cert.js';
 import type { AcmeOptions, IssuedCert } from './acme.js';
@@ -251,6 +253,7 @@ export class Gateway {
   readonly tunnels: Tunnels;
   readonly usage: UsageIndex;
   readonly codexUsage: CodexUsageIndex;
+  private readonly readingFiles = new Set<symbol>();
   private readonly codexSessions: CodexSessions;
   /** Antigravity 对话：网关直接驱动 agy acp */
   readonly agy: AgyRuntime;
@@ -507,9 +510,9 @@ export class Gateway {
 
     if (method === 'GET' && path === '/v1/me') {
       const snap = this.admission.snapshot();
-      return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), limits: snap.limits, server: { active: snap.active, queued: snap.queued }, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
+      return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), limits: snap.limits, server: { active: snap.active, queued: snap.queued }, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
     }
-    const withFolder = <P extends { path: string }>(p: P) => ({ ...p, localFolder: this.state.folderOf(key.id, p.path) ?? null });
+    const withFolder = <P extends { path: string }>(p: P) => ({ ...p, localFolder: policyOf(key).host ? this.state.folderOf(key.id, p.path) ?? null : null });
     // 项目里的 Antigravity 对话（网关自己记录）与 CloudCLI 的对话合在一起，按最近活动排序
     const withAgy = (p: CloudProject): CloudProject => {
       const extra = this.agy.list(p.path);
@@ -520,6 +523,19 @@ export class Gateway {
       return { ...p, sessions: [...shown, ...extra].sort(byActivity).slice(0, size), sessionMeta: { total, hasMore: total > size } };
     };
     if (method === 'GET' && path === '/v1/projects') return json(res, 200, { projects: (await own.ownedProjects(key)).map(withAgy).map(withFolder) });
+    if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/files$/))) {
+      if (!policyOf(key).files) throw new UpstreamError(403, '管理员尚未开启 VPS 文件浏览', 'FILES_DISABLED');
+      if (this.readingFiles.size >= 8) throw new UpstreamError(429, '请稍后再试', 'FILES_BUSY');
+      const token = Symbol();
+      this.readingFiles.add(token);
+      try {
+        const project = await own.project(key, m[1]!);
+        const result = await inspectFile(this.config.workRoot, key.id, project.path, url.searchParams.get('path') ?? '');
+        const current = this.state.byDigest(key.digest);
+        if (!current?.projects.includes(project.path) || !policyOf(current).files) throw new NotFound('项目文件');
+        return json(res, 200, result);
+      } finally { this.readingFiles.delete(token); }
+    }
     if (method === 'GET' && path === '/v1/search') {
       // 按内容搜索对话：交给 CloudCLI 自带的全文搜索，只返回这把 Key 自己的项目
       const q = String(url.searchParams.get('q') ?? '').trim();
@@ -543,6 +559,7 @@ export class Gateway {
     }
     if (method === 'POST' && path === '/v1/projects') {
       const body = await readBody(req);
+      if (!policyOf(key).host && body.folder !== undefined) throw new UpstreamError(403, '本机回连未启用', 'HOST_DISABLED');
       const folder = body.folder === undefined ? undefined : validFolderOr400(body.folder);
       const project = await own.createProject(key, body.name);
       if (folder) this.state.setFolder(key.id, project.path, folder);
@@ -595,7 +612,7 @@ export class Gateway {
       const file = url.searchParams.get('path') ?? '';
       if (file.startsWith(HISTORY_IMAGE_PREFIX)) {
         // 对话记录里存出来的图片（见 slimHistory）
-        const img = this.historyImages.read(file);
+        const img = this.historyImages.read(key.id, file);
         if (!img) return fail(res, 404, 'NOT_FOUND', '图片不存在');
         return json(res, 200, { dataUrl: `data:${img.type};base64,${img.data.toString('base64')}` });
       }
@@ -615,6 +632,7 @@ export class Gateway {
     }
     if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/folder$/))) {
       const project = await own.project(key, m[1]!);
+      if (!policyOf(key).host) throw new UpstreamError(403, '本机回连未启用', 'HOST_DISABLED');
       const folder = validFolderOr400((await readBody(req)).folder);
       this.state.setFolder(key.id, project.path, folder);
       return json(res, 200, { project: withFolder(project) });
@@ -705,7 +723,8 @@ export class Gateway {
         if (!text || text.length > 100_000) throw new UpstreamError(400, '定时消息内容为空或过长', 'INVALID_CONTENT');
         const when = new Date(String(body.scheduledFor ?? ''));
         if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60_000) throw new UpstreamError(400, '发送时间无效或已经过去', 'INVALID_SCHEDULE_TIME');
-        const denied = providerDenied(key, poolOf(await own.sessionProvider(sessionId)));
+        const provider = poolOf(await own.sessionProvider(sessionId));
+        const denied = providerDenied(key, provider);
         if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
         // 定时发送由 CloudCLI 执行，它不认识 Antigravity 对话
         if (this.agy.has(sessionId)) throw new UpstreamError(400, 'Antigravity 对话暂不支持定时消息', 'UNSUPPORTED');
@@ -713,14 +732,15 @@ export class Gateway {
         const mobile = req.headers['x-smartrouter-client'] === 'mobile';
         const projectPath = await own.sessionPath(sessionId);
         const folder = projectPath ? this.state.folderOf(key.id, projectPath) : undefined;
-        if (!folder && !mobile) throw new UpstreamError(409, '请先为这个项目选择本机文件夹', 'FOLDER_REQUIRED');
+        if (!folder && !mobile && policyOf(key).host) throw new UpstreamError(409, '请先为这个项目选择本机文件夹', 'FOLDER_REQUIRED');
         let content = text;
-        const host = this.state.byId(key.id).host;
+        const policy = policyOf(key);
+        const host = policy.host && !(provider === 'codex' && policy.codexWorkspaceOnly) ? key.host : undefined;
         // 定时消息到点时电脑是否在线无法预知：电脑上定的、或手机定时电脑正在线，都附本机说明
         const useHost = host && folder && (!mobile || this.hub.hostOnline(key.id));
         if (!text.startsWith('/')) content = `${text}\n\n${useHost ? hostGuidance(host, folder, this.hostSsh.configPath(key.id), this.hostSsh.alias(key.id)) : serverGuidance(Boolean(folder) && mobile)}`;
-        const options = { ...((body.options && typeof body.options === 'object' ? body.options : {}) as Record<string, unknown>) };
-        for (const name of [...FORBIDDEN_OPTIONS, 'images', 'files', 'attachments']) delete options[name];
+        if (!projectPath || !this.state.byDigest(key.digest)?.projects.includes(projectPath)) throw new NotFound('会话');
+        const options = sessionOptions(key, provider, body.options);
         const created = await this.cloud.data<ScheduledMessage>('POST', '/api/scheduled-messages', { sessionId, content, options, scheduledFor: when.toISOString() });
         return json(res, 201, { scheduled: stripScheduled({ ...created, content: text }) });
       }
@@ -773,7 +793,7 @@ export class Gateway {
           const digest = imageDigest(base64);
           const upload = this.uploads.findImage(digest, key.id);
           if (upload) return upload;
-          const path = this.historyImages.stash(type, base64, digest);
+          const path = this.historyImages.stash(key.id, type, base64, digest);
           return path ? { path } : undefined;
         };
         const page = capContextWindow(slimHistory(await this.cloud.data('GET', `/api/providers/sessions/${sessionId}/messages?${qs}`), image), this.compactWindow());
@@ -844,8 +864,12 @@ export class Gateway {
         return this.state.keys();
       case 'keys.issue':
         return this.state.issue(String(request.digest ?? ''), String(request.note ?? ''));
-      case 'keys.update':
-        return this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers });
+      case 'keys.update': {
+        const before = policyOf(this.state.byId(id));
+        const key = this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers, policy: request.policy });
+        if (key.revokedAt || request.policy !== undefined || request.providers !== undefined) this.hub.policyChanged(key, before.host !== policyOf(key).host);
+        return key;
+      }
       case 'keys.resetUsage':
         return this.state.resetUsage(id);
       case 'keys.delete':

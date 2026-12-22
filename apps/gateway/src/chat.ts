@@ -8,7 +8,8 @@ import type { StopGuard } from './stopguard.js';
 import type { TunnelPeer, Tunnels } from './tunnel.js';
 import type { Ownership } from './ownership.js';
 import type { AgyRuntime } from './agy.js';
-import { providerDenied, type GatewayState, type KeyRecord } from './state.js';
+import { sessionOptions } from './session-policy.js';
+import { policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 type Frame = Record<string, unknown>;
 
@@ -16,8 +17,6 @@ type Frame = Record<string, unknown>;
 const GUIDANCE_VERSION = 'g4';
 
 const INBOUND = new Set(['chat.send', 'chat.edit-send', 'chat.abort', 'chat.stop-task', 'chat.subscribe', 'chat.permission-response', 'cf.host.register', 'cf.stopAll', 'cf.interject', 'cf.sendNow']);
-/** 客户端不能指定的运行参数：工作目录一律取会话所在项目，防止越权访问其他目录。 */
-export const FORBIDDEN_OPTIONS = ['cwd', 'projectPath', 'sessionId'];
 
 export interface ChatContext {
   cloud: CloudCli;
@@ -119,6 +118,19 @@ export class ChatHub {
     void bridge.start();
   }
 
+  /** 撤销时立即断掉所有终端。关闭本机控制时终止现有隧道并让客户端重取策略。 */
+  policyChanged(key: KeyRecord, hostChanged: boolean) {
+    if (key.revokedAt) this.stopKey(key.id, 'Key 已撤销');
+    for (const b of this.bridges) {
+      if (b.key.id !== key.id) continue;
+      if (key.revokedAt || hostChanged) {
+        this.ctx.tunnels.dropPeer(b);
+        b.close(key.revokedAt ? 4001 : 1012, key.revokedAt ? 'key revoked' : 'key policy changed');
+      } else b.notify({ kind: 'cf_policy', policy: policyOf(key) });
+    }
+    if (key.revokedAt || !policyOf(key).host) this.ctx.tunnels.scheduleStop(key.id, 0);
+  }
+
   /** 停止这把 Key 的全部任务：取消排队中的消息和未送达的插话，停止运行中的任务并复查确认。返回涉及的任务数。 */
   stopKey(keyId: string, reason = '停止全部任务'): number {
     const canceled = this.ctx.admission.cancelQueuedOf(keyId);
@@ -141,15 +153,11 @@ export class ChatHub {
     } catch (error) {
       return this.ctx.log(`读取运行列表失败，后台任务未停止（${reason}）：${(error as Error).message}`);
     }
-    let key;
-    try {
-      key = this.ctx.state.byId(keyId);
-    } catch {
-      return;
-    }
     let n = 0;
     for (const s of sessions) {
-      if (s.background !== true || skip.has(s.sessionId) || !(await this.ctx.ownership.ownsSession(key, s.sessionId))) continue;
+      if (s.background !== true || skip.has(s.sessionId)) continue;
+      const path = await this.ctx.ownership.sessionPath(s.sessionId);
+      if (!path || this.ctx.state.ownerOfProject(path)?.id !== keyId) continue;
       for (const t of s.tasks ?? []) {
         if (typeof t.taskId !== 'string') continue;
         n++;
@@ -368,10 +376,8 @@ export class ChatHub {
 class Bridge implements TunnelPeer {
   private upstream: WebSocket | undefined;
   private pending: string[] = [];
-  /** 已验证归属的会话 */
-  private readonly allowed = new Set<string>();
   /** 下发给此 Key 的权限请求，只有这些 requestId 能被答复 */
-  private readonly permissions = new Set<string>();
+  private readonly permissions = new Map<string, string>();
   /** 出站帧按顺序处理，避免异步归属校验打乱流式输出的顺序 */
   private outbound: Promise<void> = Promise.resolve();
   /** 入站消息排在上游连接建立之后处理，保证首条消息不会被误判为"发送者已掉线" */
@@ -422,7 +428,7 @@ class Bridge implements TunnelPeer {
   }
 
   private send(frame: Frame) {
-    if (this.client.readyState === WebSocket.OPEN) this.client.send(JSON.stringify(frame));
+    if (this.clientOpen() && this.hub.ctx.state.byDigest(this.key.digest)) this.client.send(JSON.stringify(frame));
   }
 
   // 本机远程控制的回连数据流经这条主连接传输（见 tunnel.ts）
@@ -498,11 +504,11 @@ class Bridge implements TunnelPeer {
     this.pending = [];
     let host: Frame | undefined;
     try {
-      host = { publicKey: ctx.hostSsh.ensureKey(this.key.id), alias: ctx.hostSsh.alias(this.key.id) };
+      if (policyOf(this.key).host && !this.mobile) host = { publicKey: ctx.hostSsh.ensureKey(this.key.id), alias: ctx.hostSsh.alias(this.key.id) };
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', keyId: this.key.id, limits: ctx.state.limits, host });
+    this.send({ kind: 'cf_hello', keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();
@@ -516,12 +522,8 @@ class Bridge implements TunnelPeer {
 
   private async owns(sessionId: unknown): Promise<boolean> {
     if (typeof sessionId !== 'string') return false;
-    if (this.allowed.has(sessionId)) return true;
-    if (await this.hub.ctx.ownership.ownsSession(this.key, sessionId)) {
-      this.allowed.add(sessionId);
-      return true;
-    }
-    return false;
+    // Ownership 只缓存会话路径。项目可以转移，Key 可以被撤销，每次用最新归属判断。
+    return this.hub.ctx.ownership.ownsSession(this.key, sessionId);
   }
 
   private reject(frame: Frame, code: string, error: string) {
@@ -545,7 +547,10 @@ class Bridge implements TunnelPeer {
     }
     ctx.state.touch(this.key.id);
 
-    if (type === 'cf.host.register') return this.registerHost(frame);
+    if (type === 'cf.host.register') {
+      if (this.mobile || !policyOf(this.key).host) return this.reject(frame, 'HOST_DISABLED', '该连接未启用本机远程控制');
+      return this.registerHost(frame);
+    }
     // 客户端即将退出、睡眠或关机：立即停止这把 Key 的全部任务
     if (type === 'cf.stopAll') {
       const stopped = this.hub.stopKey(this.key.id);
@@ -568,9 +573,10 @@ class Bridge implements TunnelPeer {
 
     if (type === 'chat.permission-response') {
       const requestId = frame.requestId;
-      if (typeof requestId !== 'string' || !this.permissions.has(requestId)) return this.reject(frame, 'UNKNOWN_REQUEST', '该权限请求不存在或已处理');
+      const target = typeof requestId === 'string' ? this.permissions.get(requestId) : undefined;
+      if (typeof requestId !== 'string' || !target || !(await this.owns(target)) || (frame.sessionId && frame.sessionId !== target)) return this.reject(frame, 'UNKNOWN_REQUEST', '该权限请求不存在或已处理');
       this.permissions.delete(requestId);
-      return this.forward(frame);
+      return this.forward({ ...frame, sessionId: target });
     }
 
     if (!(await this.owns(frame.sessionId))) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
@@ -654,8 +660,10 @@ class Bridge implements TunnelPeer {
     // 电脑上的项目必须先绑定本机文件夹（手机不需要）；说明有变化（或编辑重发）时附在这条消息后面
     const projectPath = await ctx.ownership.sessionPath(sessionId);
     const folder = projectPath ? ctx.state.folderOf(this.key.id, projectPath) : undefined;
-    if (!folder && !this.mobile) return this.reject({ ...frame, clientMessageId }, 'FOLDER_REQUIRED', '请先为这个项目选择本机文件夹');
-    const host = ctx.state.byId(this.key.id).host;
+    if (!folder && !this.mobile && policyOf(this.key).host) return this.reject({ ...frame, clientMessageId }, 'FOLDER_REQUIRED', '请先为这个项目选择本机文件夹');
+    const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
+    const policy = policyOf(this.key);
+    const host = policy.host && !(provider === 'codex' && policy.codexWorkspaceOnly) ? this.key.host : undefined;
     let content = typeof frame.content === 'string' ? frame.content : '';
     const original = content;
     let signature: string | undefined;
@@ -678,13 +686,7 @@ class Bridge implements TunnelPeer {
       else signature = undefined;
     }
 
-    const options = { ...((frame.options as Frame | undefined) ?? {}) };
-    for (const name of FORBIDDEN_OPTIONS) delete options[name];
-    // 附件只能引用这把 Key 自己上传的文件
-    for (const field of ['images', 'files', 'attachments']) {
-      if (!Array.isArray(options[field])) continue;
-      options[field] = (options[field] as Frame[]).filter((d) => typeof d?.path === 'string' && ctx.uploads.get(d.path as string)?.keyId === this.key.id);
-    }
+    const options = sessionOptions(this.key, provider, frame.options, ctx.uploads);
     const outbound: Frame = { ...frame, content, options };
     {
       const { images: _i, files: _f, attachments: _a, ...remembered } = options;
@@ -693,8 +695,7 @@ class Bridge implements TunnelPeer {
     delete outbound.clientMessageId;
 
     const keyId = this.key.id;
-    // Claude 与 Codex 的并发名额分开算
-    const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
+
     if (ctx.isForking?.(sessionId)) return this.reject(frame, 'SESSION_FORKING', '正在分叉，请稍后重新发送');
     const result = ctx.admission.admit({
       keyId,
@@ -702,6 +703,15 @@ class Bridge implements TunnelPeer {
       provider,
       enqueuedAt: Date.now(),
       dispatch: () => {
+        // 消息可能已经排队很久。实际派发前重新校验，不能携带已经失效的本机说明或权限。
+        const current = ctx.state.byDigest(this.key.digest);
+        if (!current || !projectPath || !current.projects.includes(projectPath) || providerDenied(current, provider) ||
+            (host && (!policyOf(current).host || (provider === 'codex' && policyOf(current).codexWorkspaceOnly))) ||
+            (host && (folder !== ctx.state.folderOf(keyId, projectPath) || host !== current.host))) {
+          queueMicrotask(() => ctx.admission.release(sessionId));
+          return this.reject(frame, 'ACCESS_CHANGED', '项目归属或权限已变更，请检查后重新发送');
+        }
+        outbound.options = sessionOptions(current, provider, options, ctx.uploads);
         // 真正发出后才记下"已注入"，被拒或排队取消的消息不影响下一条
         if (signature) ctx.state.setContext(sessionId, signature);
         // 新的一轮开始：之前针对这个会话的停止复查作废
@@ -778,9 +788,9 @@ class Bridge implements TunnelPeer {
         this.hub.lastDispatch.delete(sessionId as string);
       }
     }
-    if (frame.kind === 'permission_request' && typeof frame.requestId === 'string') this.permissions.add(frame.requestId);
+    if (frame.kind === 'permission_request' && typeof frame.requestId === 'string') this.permissions.set(frame.requestId, sessionId as string);
     if (frame.kind === 'chat_subscribed' && Array.isArray(frame.pendingPermissions)) {
-      for (const p of frame.pendingPermissions as Frame[]) if (typeof p?.requestId === 'string') this.permissions.add(p.requestId);
+      for (const p of frame.pendingPermissions as Frame[]) if (typeof p?.requestId === 'string') this.permissions.set(p.requestId, sessionId as string);
     }
     this.send(frame);
   }

@@ -171,6 +171,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
   const contentCount = contentMatches?.reduce((n, r) => n + r.sessions.length, 0) ?? 0;
   const [creating, setCreating] = useState(false);
   const [projectName, setProjectName] = useState('');
+  const serverOnly = mobile || conn.policy?.host === false;
   const [projectFolder, setProjectFolder] = useState('');
   const [projectProvider, setProjectProvider] = useState<Provider>('claude');
   const online = conn.status === 'connected';
@@ -221,7 +222,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
 
   const createProject = () =>
     act(async () => {
-      const project = await cf.api.createProject(projectName, mobile ? undefined : projectFolder);
+      const project = await cf.api.createProject(projectName, serverOnly ? undefined : projectFolder);
       setCreating(false);
       setProjectName('');
       setProjectFolder('');
@@ -236,7 +237,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
       ? { key: 'new', icon: <PlusOutlined />, label: '新对话', children: providerItems(p.projectId) }
       : { key: 'new', icon: <PlusOutlined />, label: '新对话', onClick: () => void newChat(p.projectId) },
     { key: 'rename', icon: <EditOutlined />, label: '重命名', onClick: () => rename('重命名项目', p.displayName, (v) => act(() => cf.api.renameProject(p.projectId, v), '已重命名')) },
-    mobile ? null : {
+    serverOnly ? null : {
       key: 'folder',
       icon: <FolderOpenOutlined />,
       label: p.localFolder ? '更换本机文件夹' : '选择本机文件夹',
@@ -406,7 +407,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
               <span className="text">{c.text}{conn.status === 'reconnecting' && conn.attempts ? `（第 ${conn.attempts} 次）` : ''}{conn.outbox ? ` · ${conn.outbox} 条待确认` : ''}</span>
             </span>
           </Tooltip>
-          {!mobile && (
+          {!serverOnly && (
             <Tooltip title={<>{h.text}{host.message ? <div>{host.message}</div> : host.state === 'ready' ? <div>服务器可以通过 SSH 操作这台电脑上的项目文件夹</div> : null}</>} placement="right">
               <span className="status-line">
                 <span className="status-dot" style={{ background: h.color }} />
@@ -416,7 +417,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
           )}
         </div>
         {conn.status === 'disconnected' && conn.error && <div className="status-sub">{conn.error}</div>}
-        {!mobile && host.state === 'needs-install' && <HostInstall message={host.message} />}
+        {!serverOnly && host.state === 'needs-install' && <HostInstall message={host.message} />}
         {mobile && <BackgroundHint />}
         {online && quota.q && <Quota q={quota.q} />}
         {online && <TodayUsage onOpen={onUsage} codex={providers.some((pv) => pv.id === 'codex')} agy={providers.some((pv) => pv.id === 'agy')} />}
@@ -439,11 +440,11 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
         </div>
       </div>
     </div>
-      <Modal open={creating} title="新建项目" okText="创建" onOk={() => void createProject()} onCancel={() => setCreating(false)} okButtonProps={{ disabled: !projectName.trim() || (!mobile && !projectFolder) }} destroyOnHidden>
+      <Modal open={creating} title="新建项目" okText="创建" onOk={() => void createProject()} onCancel={() => setCreating(false)} okButtonProps={{ disabled: !projectName.trim() || (!serverOnly && !projectFolder) }} destroyOnHidden>
         <Space direction="vertical" style={{ width: '100%' }}>
-          {!mobile && <Button icon={<FolderOpenOutlined />} onClick={() => void pick()}>{projectFolder ? '重新选择本机文件夹' : '选择本机文件夹'}</Button>}
-          {!mobile && projectFolder && <Typography.Text code>{projectFolder}</Typography.Text>}
-          <Input placeholder={mobile ? '项目名称' : '项目名称（默认取文件夹名）'} value={projectName} maxLength={64} onChange={(e) => setProjectName(e.target.value)} onPressEnter={() => void createProject()} />
+          {!serverOnly && <Button icon={<FolderOpenOutlined />} onClick={() => void pick()}>{projectFolder ? '重新选择本机文件夹' : '选择本机文件夹'}</Button>}
+          {!serverOnly && projectFolder && <Typography.Text code>{projectFolder}</Typography.Text>}
+          <Input placeholder={serverOnly ? '项目名称' : '项目名称（默认取文件夹名）'} value={projectName} maxLength={64} onChange={(e) => setProjectName(e.target.value)} onPressEnter={() => void createProject()} />
           {choose && (
             <div>
               <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>第一个对话使用</Typography.Text>
@@ -465,7 +466,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
           )}
         </Space>
         <Typography.Paragraph type="secondary" style={{ marginTop: 8 }}>
-          {mobile
+          {conn.policy?.host === false ? '本机回连已禁用。任务在服务器项目目录中运行。' : mobile
             ? '项目只有这把 Key 能看到。在电脑客户端上给它绑定本机文件夹后，也能操作你电脑上的文件。'
             : '服务器会把这个文件夹当作项目根目录，通过本机远程控制在你的电脑上读写文件、运行命令。项目只有这把 Key 能看到。'}
         </Typography.Paragraph>

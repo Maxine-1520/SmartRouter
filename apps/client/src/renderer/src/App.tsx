@@ -1,7 +1,7 @@
 import { MenuUnfoldOutlined } from '@ant-design/icons';
 import { App as AntApp, Button } from 'antd';
-import { useCallback, useEffect, useState } from 'react';
-import type { AppSettings, ConnState, Project } from '@shared/types';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AppSettings, ConnState, KeyPolicy, Project } from '@shared/types';
 import { ChatView } from './components/ChatView';
 import { KeyManager } from './components/KeyManager';
 import { ScheduledOverview } from './components/Schedule';
@@ -20,7 +20,26 @@ const cf = window.claudefans;
 
 export function App() {
   const { message } = AntApp.useApp();
-  const [conn, setConn] = useState<ConnState>({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0 });
+  const [connection, setConn] = useState<ConnState>({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0 });
+  const [access, setAccess] = useState<{ keyId: string; policy?: KeyPolicy }>();
+  const conn = { ...connection, policy: access?.keyId === connection.keyId ? access?.policy : undefined };
+  const generation = useRef(0);
+  useEffect(() => {
+    if (conn.status !== 'connected' || !conn.keyId) return;
+    let current = true;
+    let received = false;
+    const keyId = conn.keyId;
+    const off = cf.chat.onFrame((frame) => {
+      if (frame.kind === 'cf_policy' && frame.policy) {
+        received = true;
+        setAccess({ keyId, policy: frame.policy as KeyPolicy });
+      }
+    });
+    void cf.api.me().then((me) => {
+      if (current && !received && me.keyId === keyId) setAccess({ keyId, policy: me.policy });
+    }).catch(() => undefined);
+    return () => { current = false; off(); };
+  }, [conn.status, conn.keyId]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [active, setActive] = useState<{ projectId: string; sessionId: string } | null>(null);
   const [keysOpen, setKeysOpen] = useState(false);
@@ -64,8 +83,10 @@ export function App() {
   }, []);
 
   const refresh = useCallback(async () => {
+    const ticket = ++generation.current;
     try {
-      setProjects(await cf.api.projects());
+      const next = await cf.api.projects();
+      if (ticket === generation.current) setProjects(next);
     } catch (e) {
       message.error(cleanError(e));
     }
@@ -74,7 +95,8 @@ export function App() {
   // 换了一把 Key：清掉上一把 Key 的项目列表和打开的对话
   const [shownKey, setShownKey] = useState<string | null>(null);
   useEffect(() => {
-    if (!conn.keyId || conn.keyId === shownKey) return;
+    if (conn.keyId === shownKey) return;
+    generation.current++;
     if (shownKey) {
       setProjects([]);
       setActive(null);
@@ -127,7 +149,7 @@ export function App() {
       {!mobile && sidebarCollapsed && <Button className="sidebar-expand" type="text" aria-label="展开侧栏" title="展开侧栏" icon={<MenuUnfoldOutlined />} onClick={() => setSidebarCollapsed(false)} />}
       {!sidebarCollapsed && <Sidebar
         conn={conn}
-        projects={projects}
+        projects={conn.keyId === shownKey ? projects : []}
         active={active}
         onOpen={open}
         onRefresh={() => void refresh()}

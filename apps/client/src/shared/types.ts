@@ -18,7 +18,15 @@ export interface HostControlState {
   alias?: string;
 }
 
+export interface KeyPolicy {
+  codexWorkspaceOnly: boolean;
+  host: boolean;
+  files: boolean;
+  native: boolean;
+}
+
 export interface ConnState {
+  policy?: KeyPolicy;
   status: ConnStatus;
   keyId: string | null;
   error?: string;
@@ -87,6 +95,7 @@ export interface ModelOption {
 }
 
 export interface Me {
+  policy?: KeyPolicy;
   keyId: string;
   note: string;
   limits: { total: number; perKey: number; queue: number };

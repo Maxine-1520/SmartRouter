@@ -6,7 +6,7 @@ import { join } from 'node:path';
 export const HISTORY_IMAGE_PREFIX = 'cf-history/';
 const EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 const TYPE: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
-const NAME = /^cf-history\/([0-9a-f]{64})\.(png|jpg|gif|webp)$/;
+const NAME = /^cf-history\/([0-9a-f]{16})-([0-9a-f]{64})\.(png|jpg|gif|webp)$/;
 /** 多久没被看过就删（删了也不要紧：下次拉对话记录时会从记录里重新存出来） */
 export const HISTORY_IMAGE_TTL_MS = 7 * 86_400_000;
 /** 整个目录最多占多少磁盘，超出先删最久没看的 */
@@ -25,7 +25,7 @@ export function parseImageDataUrl(dataUrl: string): { type: string; base64: stri
 /**
  * Claude 对话记录里的图片是整张 Base64（CloudCLI 从会话文件原样读出），每拉一次记录就整张再传一遍，
  * 贴过截图的对话每轮结束都要重新下载几 MB。网关把它们存成文件，记录里只给路径，客户端按路径取一次、缓存起来。
- * 文件名是图片内容的 sha256：知道文件名就等于已经有这张图，不会泄露别人的图片。
+ * 缓存按 Key 分区。只有该 Key 从自己会话里拉过的图才允许读取，旧缓存到期后自然淘汰。
  */
 export class HistoryImages {
   constructor(
@@ -35,10 +35,10 @@ export class HistoryImages {
   ) {}
 
   /** 存下一张图（已存过就只刷新时间），返回给客户端的路径；不是认得的图片格式返回 undefined。 */
-  stash(type: string, base64: string, digest = imageDigest(base64)): string | undefined {
+  stash(keyId: string, type: string, base64: string, digest = imageDigest(base64)): string | undefined {
     const ext = EXT[type];
-    if (!ext) return undefined;
-    const name = `${digest}.${ext}`;
+    if (!ext || !/^[0-9a-f]{16}$/.test(keyId) || !/^[0-9a-f]{64}$/.test(digest)) return undefined;
+    const name = `${keyId}-${digest}.${ext}`;
     const file = join(this.dir, name);
     try {
       if (existsSync(file)) {
@@ -54,14 +54,14 @@ export class HistoryImages {
   }
 
   /** 按客户端给的路径读图；路径不合规或文件已删返回 undefined。 */
-  read(path: string): { type: string; data: Buffer } | undefined {
+  read(keyId: string, path: string): { type: string; data: Buffer } | undefined {
     const m = NAME.exec(path);
-    if (!m) return undefined;
-    const file = join(this.dir, `${m[1]}.${m[2]}`);
+    if (!m || m[1] !== keyId) return undefined;
+    const file = join(this.dir, `${m[1]}-${m[2]}.${m[3]}`);
     try {
       const data = readFileSync(file);
       touch(file);
-      return { type: TYPE[m[2]!]!, data };
+      return { type: TYPE[m[3]!]!, data };
     } catch {
       return undefined;
     }

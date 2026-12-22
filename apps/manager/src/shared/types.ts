@@ -99,10 +99,17 @@ export interface GatewayKeyView {
   saved?: boolean;
   /** 能用的对话类型（网关 0.31.0 起）；没有这一项 = 都能用 */
   providers?: KeyProvider[];
+  policy?: KeyPolicy;
 }
 
 export type KeyProvider = 'claude' | 'codex' | 'agy';
-export type KeyPatch = { note?: string; revoked?: boolean; providers?: KeyProvider[] };
+export interface KeyPolicy {
+  codexWorkspaceOnly: boolean;
+  host: boolean;
+  files: boolean;
+  native: boolean;
+}
+export type KeyPatch = { policy?: KeyPolicy; note?: string; revoked?: boolean; providers?: KeyProvider[] };
 
 /** 一把 Key 当前的运行情况 */
 export interface KeyRuntime {

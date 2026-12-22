@@ -4,6 +4,7 @@ import {
   App as AntApp,
   Button,
   Card,
+  Checkbox,
   Descriptions,
   Drawer,
   Empty,
@@ -22,7 +23,7 @@ import {
   Typography,
 } from 'antd';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
+import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPolicy, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
 import { ago } from '../format';
 
 const api = window.claudefans;
@@ -98,6 +99,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
   const [busy, setBusy] = useState(false);
   /** Key ID 太长，不放进表格（挤不下会错位），点"Key ID"按钮在弹窗里列出 */
   const [keyIdsOpen, setKeyIdsOpen] = useState(false);
+  const [editing, setEditing] = useState<{ id: string; policy: KeyPolicy }>();
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
     try {
@@ -212,6 +214,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
                 title: '操作',
                 render: (_, k) => (
                   <Space>
+                    {k.policy && <Button size="small" disabled={busy} onClick={() => setEditing({ id: k.id, policy: k.policy! })}>策略</Button>}
                     {k.saved ? (
                       <Button size="small" disabled={Boolean(k.revokedAt)} onClick={() => void run(() => api.gateway.copyKey(server.id, k.id), '已复制，可以粘贴到客户端')}>复制 Key</Button>
                     ) : (
@@ -236,6 +239,25 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
               },
             ]}
           />
+          <Modal title={`Key 策略 · ${editing?.id ?? ''}`} open={!!editing} onCancel={() => setEditing(undefined)}
+            okText="保存策略" cancelText="取消" confirmLoading={busy}
+            onOk={() => editing && void run(async () => {
+              await api.gateway.updateKey(server.id, editing.id, { policy: editing.policy });
+              setEditing(undefined);
+            }, 'Key 策略已保存')}>
+            {editing && <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+              <Alert type="warning" showIcon message="同一 Linux 账号只能用于互相信任的成员。工作区写入限制不隔离文件读取。"
+                description="更改本机控制将断开该 Key 的连接。收紧权限前请先停止运行、取消已有定时消息，并单独核对 Claude 和 Antigravity 开关。" />
+              {([
+                ['codexWorkspaceOnly', '强制 Codex 仅写工作区，禁止提权审批'],
+                ['host', '允许客户端登记本机 SSH 回连'],
+                ['files', '允许在 VS Code 只读浏览 VPS 项目文本'],
+                ['native', '允许创建并运行原生 Codex 对话（预览）'],
+              ] as const).map(([field, label]) => <Checkbox key={field} checked={editing.policy[field]}
+                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked } })}>{label}</Checkbox>)}
+              <Typography.Text type="secondary">关闭 SSH 不会抹去历史中的路径。原生对话在 VPS 执行，默认使用工作区写入。</Typography.Text>
+            </Space>}
+          </Modal>
           <Modal open={keyIdsOpen} title="Key ID" footer={null} onCancel={() => setKeyIdsOpen(false)} width={640}>
             <Table<GatewayKeyView>
               size="small"

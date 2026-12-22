@@ -178,7 +178,7 @@ function fakeCloudCli(): Promise<Server> {
         running.add(sid);
         // 和真实 CloudCLI 一样：新一轮的事件只推给发起它的连接，并记下来供订阅时补发
         runEvents.set(sid, [{ kind: 'stream_delta', sessionId: sid, content: 'hi', seq: 1 }]);
-        ws.send(JSON.stringify({ kind: 'stream_delta', sessionId: sid, content: 'hi', seq: 1, cwdSeen: (f.options as Frame)?.cwd ?? null, contentSeen: f.content, imagesSeen: (((f.options as Frame)?.images as Frame[]) ?? []).map((d) => d.path), filesSeen: (((f.options as Frame)?.files as Frame[]) ?? []).map((d) => d.name) }));
+        ws.send(JSON.stringify({ kind: 'stream_delta', sessionId: sid, content: 'hi', seq: 1, optionsSeen: f.options, cwdSeen: (f.options as Frame)?.cwd ?? null, contentSeen: f.content, imagesSeen: (((f.options as Frame)?.images as Frame[]) ?? []).map((d) => d.path), filesSeen: (((f.options as Frame)?.files as Frame[]) ?? []).map((d) => d.name) }));
         // 广播给所有连接（真实 CloudCLI 的 session_upserted 就是广播）
         for (const s of upstreamSockets) s.send(JSON.stringify({ kind: 'session_upserted', sessionId: sid }));
         if (String(f.content).startsWith('/compact')) {
@@ -685,6 +685,56 @@ describe('gateway', () => {
     } finally {
       gateway.manage({ op: 'keys.update', id: idA, providers: ['claude', 'codex'] });
     }
+  });
+
+  it('enforces a Key policy for Codex sends, scheduling and already open sockets', async () => {
+    const secret = 't'.repeat(43);
+    const { id } = gateway.state.issue(digestOf(secret), 'project member');
+    const policy = { codexWorkspaceOnly: true, host: false, files: false, native: false };
+    const set = (value: unknown) => gateway.manage({ op: 'keys.update', id, policy: value });
+    expect(() => set({ host: 1 })).toThrow('Key 策略');
+    set(policy);
+    const { projectId, path } = (await api(secret, 'POST', '/v1/projects', { name: 'independent' })).body.project;
+    const { sessionId } = (await api(secret, 'POST', '/v1/sessions', { projectId, provider: 'codex' })).body;
+    expect((await api(secret, 'GET', '/v1/me')).body.policy).toEqual(policy);
+    const files = '/v1/projects/' + projectId + '/files';
+    expect((await api(secret, 'GET', files)).status).toBe(403);
+    set({ ...policy, files: true });
+    writeFileSync(join(path, 'brief.md'), '仅供本项目');
+    expect((await api(secret, 'GET', files + '?path=brief.md')).body.content).toBe('仅供本项目');
+    expect((await api(secret, 'GET', '/v1/projects/' + projectA + '/files')).status).toBe(404);
+    set(policy);
+    const peer = await client(secret);
+    expect((await peer.next((f) => f.kind === 'cf_hello')).host).toBeUndefined();
+    peer.ws.send(JSON.stringify({ type: 'cf.host.register' }));
+    await peer.next((f) => f.code === 'HOST_DISABLED');
+    const options = { model: 'gpt-5.4', permissionMode: 'bypassPermissions', cwd: 'unused', sandbox: 'dummy' };
+    const expected = { model: 'gpt-5.4', permissionMode: 'acceptEdits' };
+    const send = (mid: string) => peer.ws.send(JSON.stringify({ type: 'chat.send', clientMessageId: mid, content: 'a', sessionId, options }));
+    send('p1');
+    expect((await peer.next((f) => f.kind === 'stream_delta')).optionsSeen).toEqual(expected);
+    await peer.next((f) => f.kind === 'complete');
+    const schedule = '/v1/sessions/' + sessionId + '/scheduled';
+    const task = (await api(secret, 'POST', schedule, { content: 'b', options, scheduledFor: new Date(Date.now() + 600_000).toISOString() })).body.scheduled;
+    expect(scheduled.find((s) => s.id === task.id)?.options).toEqual(expected);
+    await api(secret, 'DELETE', schedule + '/' + task.id);
+    // 在队列中撤销 Codex 的使用权，出队时不可继续放行之前的请求。
+    const blocker = 'policy-test-hold';
+    gateway.admission.markRunning(blocker, id, 'codex');
+    send('queued');
+    await peer.next((f) => f.kind === 'cf_queued');
+    gateway.manage({ op: 'keys.update', id, providers: [] });
+    gateway.admission.release(blocker);
+    expect((await peer.next((f) => f.code === 'ACCESS_CHANGED')).clientMessageId).toBe('queued');
+    expect(gateway.admission.isActive(sessionId)).toBe(false);
+    gateway.manage({ op: 'keys.unassignProject', id, path });
+    send('p2');
+    expect((await peer.next((f) => f.code === 'SESSION_NOT_OWNED')).clientMessageId).toBe('p2');
+    const closed = new Promise<number>((resolve) => peer.ws.once('close', resolve));
+    gateway.manage({ op: 'keys.update', id, revoked: true });
+    expect(await closed).toBe(4001);
+    expect((await api(secret, 'GET', '/v1/me')).status).toBe(401);
+    gateway.manage({ op: 'keys.delete', id });
   });
 
   it('registers the interjection hook for Codex next to the user\'s own hooks and trusts only its own', async () => {
@@ -1333,10 +1383,11 @@ describe('gateway', () => {
     expect(own).toEqual({ name: '截图.png', path: png });
     // 其余的图：网关存一份，只给路径
     expect(other!.data).toBeUndefined();
-    expect(other!.path).toMatch(/^cf-history\/[0-9a-f]{64}\.jpg$/);
+    expect(other!.path).toMatch(/^cf-history\/[0-9a-f]{16}-[0-9a-f]{64}\.jpg$/);
     // 不认得的格式照旧
     expect(svg).toEqual({ data: 'data:image/svg+xml;base64,PHN2Zy8+' });
     const get = (p: string) => fetch(base + '/v1/assets/image?path=' + encodeURIComponent(p), { headers: { authorization: 'Bearer ' + secretA } });
+    expect((await api(secretB, 'GET', '/v1/assets/image?path=' + encodeURIComponent(other!.path!))).status).toBe(404);
     const res = await get(other!.path!);
     expect(res.status).toBe(200);
     expect(((await res.json()) as { dataUrl: string }).dataUrl).toBe('data:image/jpeg;base64,' + Buffer.from('other-jpg').toString('base64'));
@@ -1345,7 +1396,7 @@ describe('gateway', () => {
     // 上传的文件清理掉之后，同一张图改由网关存一份
     unlinkSync(png);
     const again = (await api(secretA, 'GET', `/v1/sessions/${sessionA}/messages?limit=9`)).body as typeof page;
-    expect(again.messages[0]!.images[0]!.path).toMatch(/^cf-history\/[0-9a-f]{64}\.png$/);
+    expect(again.messages[0]!.images[0]!.path).toMatch(/^cf-history\/[0-9a-f]{16}-[0-9a-f]{64}\.png$/);
     expect(again.messages[0]!.images[0]!.name).toBe('图片');
   });
 

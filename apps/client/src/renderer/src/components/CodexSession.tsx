@@ -28,6 +28,7 @@ interface Props {
   section: CodexPanel;
   busy: boolean;
   online: boolean;
+  restricted: boolean;
   hasDraft: boolean;
   prefs: SendOptions;
   usage?: { used?: number; total?: number };
@@ -37,7 +38,7 @@ interface Props {
 }
 
 /** 由桌面、安卓及网页共用。只在用户查询时读取目标，不后台轮询。 */
-export function CodexSession({ sessionId, section, busy, online, hasDraft, prefs, usage, onAccess, onFork, onClose }: Props) {
+export function CodexSession({ sessionId, section, busy, online, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose }: Props) {
   const [goal, setGoal] = useState<CodexGoalResult>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState<'goal' | 'fork'>();
@@ -84,12 +85,12 @@ export function CodexSession({ sessionId, section, busy, online, hasDraft, prefs
         <section>
           <div className="codex-row">
             <strong>下次发送的权限</strong>
-            <Radio.Group size="small" value={access} optionType="button"
+            <Radio.Group disabled={restricted} size="small" value={access} optionType="button"
               options={[{ value: 'acceptEdits', label: '工作区写入' }, { value: 'bypassPermissions', label: '完全放行' }]}
               onChange={(e) => onAccess(codexAccess(e.target.value))} />
           </div>
           <p>{access === 'acceptEdits' ? '限制写入范围。联网和远程操作可能受限，越权操作不会弹窗申请。' : '不启用 Codex 文件沙箱，也不逐项询问。仅在信任的环境使用。'}</p>
-          <p>本机按 Key 保存。已发出、排队或定时的消息不变。</p>
+          <p>{restricted ? '管理员已限制这把 Key 的写入权限。' : '本机按 Key 保存。已发出、排队或定时的消息不变。'}</p>
         </section>
         <section>
           <div className="codex-row">
@@ -108,7 +109,7 @@ export function CodexSession({ sessionId, section, busy, online, hasDraft, prefs
             {busy ? '请等任务结束后再分叉' : hasDraft ? '请先处理草稿和附件' : '创建分支并打开'}
           </Button>
         </section>
-        {error && <Alert type="warning" showIcon title={error} description="目标与分叉需要网关 0.39.0 及配套的 CloudCLI 和 Codex。" />}
+        {error && <Alert type="warning" showIcon title={error} description="目标与分叉需要本分支网关 0.40.0 及配套的 CloudCLI 和 Codex。" />}
       </div>
     </Modal>
   );

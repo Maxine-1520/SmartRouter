@@ -21,6 +21,31 @@ export interface KeyRecord {
   usageResetAt?: number;
   /** 能用的对话类型（0.31.0 起由管理端设置）；没有这一项 = 全都能用（以前签发的 Key） */
   providers?: Provider[];
+  policy?: KeyPolicy;
+}
+
+/** 明确区分网关接口权限与 Linux 进程隔离。旧 Key 保持原行为，新增能力需手动开启。 */
+export interface KeyPolicy {
+  codexWorkspaceOnly: boolean;
+  host: boolean;
+  files: boolean;
+  native: boolean;
+}
+
+const LEGACY_POLICY: KeyPolicy = { codexWorkspaceOnly: false, host: true, files: false, native: false };
+
+export function policyOf(key: Pick<KeyRecord, 'policy'>): KeyPolicy {
+  return { ...(key.policy ?? LEGACY_POLICY) };
+}
+
+function parsePolicy(value: unknown): KeyPolicy {
+  const fields = Object.keys(LEGACY_POLICY);
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).length !== fields.length ||
+      fields.some((k) => typeof (value as Record<string, unknown>)[k] !== 'boolean')) {
+    throw new Error('Key 策略需要完整的布尔选项');
+  }
+  return { ...(value as KeyPolicy) };
 }
 
 export type Provider = 'claude' | 'codex' | 'agy';
@@ -152,7 +177,7 @@ export class GatewayState {
   }
 
   keys(): KeyRecord[] {
-    return this.data.keys.map((k) => ({ ...k, projects: [...k.projects], ...(k.providers ? { providers: [...k.providers] } : {}) }));
+    return this.data.keys.map((k) => ({ ...k, policy: policyOf(k), projects: [...k.projects], ...(k.providers ? { providers: [...k.providers] } : {}) }));
   }
 
   byDigest(digest: string): KeyRecord | undefined {
@@ -182,17 +207,21 @@ export class GatewayState {
     return { ...record };
   }
 
-  update(id: string, patch: { note?: string; revoked?: boolean; providers?: unknown }): KeyRecord {
+  update(id: string, patch: { note?: string; revoked?: boolean; providers?: unknown; policy?: unknown }): KeyRecord {
     const key = this.byId(id);
+    const policy = patch.policy === undefined ? undefined : parsePolicy(patch.policy);
+    if (patch.providers !== undefined && (!Array.isArray(patch.providers) || patch.providers.some((p) => !PROVIDERS.includes(p as Provider)))) {
+      throw new Error('对话类型无效');
+    }
     if (patch.note !== undefined) {
       if (patch.note.length > 120) throw new Error('备注最多 120 字');
       key.note = patch.note;
     }
     if (patch.providers !== undefined) {
-      const list = patch.providers;
-      if (!Array.isArray(list) || list.some((p) => !PROVIDERS.includes(p as Provider))) throw new Error('对话类型无效');
+      const list = patch.providers as Provider[];
       key.providers = PROVIDERS.filter((p) => list.includes(p));
     }
+    if (policy) key.policy = policy;
     if (patch.revoked !== undefined) key.revokedAt = patch.revoked ? (key.revokedAt ?? Date.now()) : null;
     this.save();
     return { ...key };
@@ -227,6 +256,7 @@ export class GatewayState {
   unassignProject(id: string, path: string): KeyRecord {
     const key = this.byId(id);
     key.projects = key.projects.filter((p) => p !== path);
+    if (key.folders) delete key.folders[path];
     this.save();
     return { ...key };
   }
