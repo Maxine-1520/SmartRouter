@@ -1,5 +1,5 @@
 import { BarChartOutlined, ClaudeFilled, ClockCircleOutlined, DesktopOutlined, EditOutlined, FolderOpenOutlined, GeminiFilled, KeyOutlined, LoadingOutlined, MenuFoldOutlined, MoonOutlined, MoreOutlined, OpenAIOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SettingOutlined, SunOutlined } from '@ant-design/icons';
-import { Alert, App as AntApp, Button, Dropdown, Input, Modal, Segmented, Select, Space, Tooltip, Typography, type MenuProps } from 'antd';
+import { Alert, App as AntApp, Button, Dropdown, Input, Modal, Select, Space, Tooltip, Typography, type MenuProps } from 'antd';
 import { IconTip } from './IconTip';
 import { useKeyList, useSwitchKey } from './KeyManager';
 import { useEffect, useRef, useState } from 'react';
@@ -173,7 +173,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
   const [projectName, setProjectName] = useState('');
   const serverOnly = mobile || conn.policy?.host === false;
   const [projectFolder, setProjectFolder] = useState('');
-  const [projectProvider, setProjectProvider] = useState<Provider>('claude');
+  const [projectProvider, setProjectProvider] = useState<Provider | 'native'>('claude');
   const online = conn.status === 'connected';
   const quota = useQuota(online);
   // 正在工作的项目（有对话在运行，或这一轮结束后还有后台任务）：项目名后面转圈。
@@ -204,10 +204,16 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
   // 新对话可选 Claude Code、Codex 或 Antigravity（旧网关只有 Claude，就不出选择）；类型在新建时定下，之后不能改
   const providers = useProviders(online);
   const canNative = !!conn.policy?.native && !!providers.find((p) => p.id === 'codex' && p.ready);
-  const choose = providers.length > 1 || canNative;
+  const nativeOnly = !!conn.policy?.nativeOnly;
+  const choose = providers.length > 1 || canNative || nativeOnly;
+  const firstChoices = [
+    ...(canNative || nativeOnly ? [{ value: 'native' as const, label: 'Codex 原生 · VPS', disabled: !canNative }] : []),
+    ...(nativeOnly ? [] : providers.map((p) => ({ value: p.id, label: p.label + (p.ready ? '' : '（不可用）'), disabled: !p.ready }))),
+  ];
+  const first = firstChoices.find((p) => p.value === projectProvider && !p.disabled) ?? firstChoices.find((p) => !p.disabled);
   const providerItems = (projectId: string): NonNullable<MenuProps['items']> =>
-    [...(canNative ? [{ key: 'new-native', icon: <ProviderIcon provider="codex" />, label: 'Codex 原生 · VPS', onClick: () => void newChat(projectId, 'codex', 'native') }] : []),
-    ...providers.map((pv) => ({
+    [...(canNative || nativeOnly ? [{ key: 'new-native', disabled: !canNative, icon: <ProviderIcon provider="codex" />, label: 'Codex 原生 · VPS', onClick: () => void newChat(projectId, 'codex', 'native') }] : []),
+    ...(nativeOnly ? [] : providers).map((pv) => ({
       key: `new-${pv.id}`,
       icon: <ProviderIcon provider={pv.id} />,
       label: pv.ready ? pv.label : <Tooltip title={pv.reason} placement="right">{pv.label}（不可用）</Tooltip>,
@@ -224,13 +230,14 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
 
   const createProject = () =>
     act(async () => {
+      if (!first) return void message.warning('当前没有可用的对话类型，请检查授权或服务器登录状态。');
       const project = await cf.api.createProject(projectName, serverOnly ? undefined : projectFolder);
       setCreating(false);
       setProjectName('');
       setProjectFolder('');
-      const provider = choose && providers.find((pv) => pv.id === projectProvider)?.ready ? projectProvider : 'claude';
+      const provider = first.value === 'native' ? 'codex' : first.value;
       setProjectProvider('claude');
-      const { sessionId } = await cf.api.createSession(project.projectId, provider === 'claude' ? undefined : provider);
+      const { sessionId } = await cf.api.createSession(project.projectId, provider === 'claude' ? undefined : provider, first.value === 'native' ? 'native' : undefined);
       onOpen({ projectId: project.projectId, sessionId });
     });
 
@@ -450,20 +457,8 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
           {choose && (
             <div>
               <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>第一个对话使用</Typography.Text>
-              <Segmented
-                block
-                value={projectProvider}
-                onChange={(v) => setProjectProvider(v as Provider)}
-                options={providers.map((pv) => ({
-                  value: pv.id,
-                  disabled: !pv.ready,
-                  label: (
-                    <Tooltip title={pv.ready ? undefined : pv.reason}>
-                      <span className="provider-option"><ProviderIcon provider={pv.id} /> {pv.label}{pv.ready ? '' : '（不可用）'}</span>
-                    </Tooltip>
-                  ),
-                }))}
-              />
+              <Select style={{ width: '100%' }} value={first?.value} onChange={setProjectProvider}
+                placeholder="当前没有可用的对话类型" options={firstChoices} />
             </div>
           )}
         </Space>

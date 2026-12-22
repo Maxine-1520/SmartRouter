@@ -30,22 +30,30 @@ export interface KeyPolicy {
   host: boolean;
   files: boolean;
   native: boolean;
+  /** 受限模式仅开放本 Key 的原生线程。 */
+  nativeOnly?: boolean;
 }
 
 const LEGACY_POLICY: KeyPolicy = { codexWorkspaceOnly: false, host: true, files: false, native: false };
 
 export function policyOf(key: Pick<KeyRecord, 'policy'>): KeyPolicy {
+  if (key.policy?.nativeOnly) return { nativeOnly: true, host: false, native: true, codexWorkspaceOnly: true, files: key.policy.files === true };
   return { ...(key.policy ?? LEGACY_POLICY) };
 }
 
 function parsePolicy(value: unknown): KeyPolicy {
   const fields = Object.keys(LEGACY_POLICY);
+  if (value && typeof value === 'object' && Object.hasOwn(value, 'nativeOnly')) fields.push('nativeOnly');
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       Object.keys(value).length !== fields.length ||
       fields.some((k) => typeof (value as Record<string, unknown>)[k] !== 'boolean')) {
     throw new Error('Key 策略需要完整的布尔选项');
   }
-  return { ...(value as KeyPolicy) };
+  const policy = value as KeyPolicy;
+  if (policy.nativeOnly && (!policy.native || policy.host || !policy.codexWorkspaceOnly)) {
+    throw new Error('仅原生模式要求开启原生 Codex、限制在工作区并关闭本机回连');
+  }
+  return { ...policy };
 }
 
 export type Provider = 'claude' | 'codex' | 'agy';
@@ -53,12 +61,13 @@ export const PROVIDERS: Provider[] = ['claude', 'codex', 'agy'];
 const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
 
 /** 这把 Key 能用的对话类型。 */
-export function providersOf(key: Pick<KeyRecord, 'providers'>): Provider[] {
-  return key.providers ? PROVIDERS.filter((p) => key.providers!.includes(p)) : [...PROVIDERS];
+export function providersOf(key: Pick<KeyRecord, 'providers' | 'policy'>): Provider[] {
+  const allowed = key.providers ? PROVIDERS.filter((p) => key.providers!.includes(p)) : [...PROVIDERS];
+  return policyOf(key).nativeOnly ? allowed.filter((p) => p === 'codex') : allowed;
 }
 
 /** 不允许时给出原因（客户端直接显示），允许时返回 undefined。 */
-export function providerDenied(key: Pick<KeyRecord, 'providers'>, provider: Provider): string | undefined {
+export function providerDenied(key: Pick<KeyRecord, 'providers' | 'policy'>, provider: Provider): string | undefined {
   return providersOf(key).includes(provider) ? undefined : `这把 Key 没有开通 ${PROVIDER_LABEL[provider]}，请联系管理员`;
 }
 

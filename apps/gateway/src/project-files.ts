@@ -1,8 +1,8 @@
 import { constants } from 'node:fs';
 import { lstat, open, opendir, realpath, type FileHandle } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { UpstreamError } from './cloudcli.js';
-import { NotFound } from './ownership.js';
+import { managedProjectPath, NotFound } from './ownership.js';
 
 const LIMIT = 256 * 1024;
 const MAX_ENTRIES = 500;
@@ -19,8 +19,7 @@ export async function managedRoot(workRoot: string, keyId: string, project: stri
     const base = resolve(workRoot);
     const parent = join(base, keyId);
     const root = resolve(project);
-    if (!/^[a-f0-9]{16}$/.test(keyId) || dirname(root) !== parent ||
-        !/^[a-zA-Z0-9-]{1,32}-[a-f0-9]{6}$/.test(basename(root))) throw missing();
+    if (!managedProjectPath(base, keyId, root)) throw missing();
     for (const dir of [base, parent, root]) {
       const stat = await lstat(dir);
       if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(dir) !== dir) throw missing();

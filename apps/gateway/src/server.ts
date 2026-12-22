@@ -255,6 +255,14 @@ export class Gateway {
   readonly usage: UsageIndex;
   readonly codexUsage: CodexUsageIndex;
   private readonly readingFiles = new Set<symbol>();
+  private readonly reads = new Map<string, Set<ServerResponse>>();
+
+  /** 项目被收回或策略收紧时，中止还在等 CloudCLI、磁盘或 gzip 的旧权限读取。 */
+  private invalidateReads(id: string) {
+    const pending = this.reads.get(id);
+    this.reads.delete(id);
+    if (pending) for (const res of pending) if (!res.writableEnded) res.destroy();
+  }
   private readonly codexSessions: CodexSessions;
   /** Antigravity 对话：网关直接驱动 agy acp */
   readonly agy: AgyRuntime;
@@ -517,7 +525,17 @@ export class Gateway {
     const key = this.authenticate(req);
     if (!key) return fail(res, 401, 'KEY_INVALID', 'Key 无效或已撤销');
     this.state.touch(key.id);
+    if (method === 'GET') {
+      const pending = this.reads.get(key.id) ?? new Set<ServerResponse>();
+      this.reads.set(key.id, pending);
+      pending.add(res);
+      res.once('close', () => {
+        pending.delete(res);
+        if (!pending.size && this.reads.get(key.id) === pending) this.reads.delete(key.id);
+      });
+    }
     const own = this.ownership;
+    const nativeOnly = () => !!policyOf(key).nativeOnly;
     let m: RegExpMatchArray | null;
 
     if (method === 'GET' && path === '/v1/me') {
@@ -526,9 +544,13 @@ export class Gateway {
     }
     const withFolder = <P extends { path: string }>(p: P) => ({ ...p, localFolder: policyOf(key).host ? this.state.folderOf(key.id, p.path) ?? null : null });
     // 项目里的 Antigravity 对话（网关自己记录）与 CloudCLI 的对话合在一起，按最近活动排序
-    const localSessions = (path: string) => [...this.agy.list(path), ...this.native.list(path, key.id)];
+    const localSessions = (path: string) => [...(nativeOnly() ? [] : this.agy.list(path)), ...this.native.list(path, key.id)];
     const withLocal = (p: CloudProject): CloudProject => {
       const extra = localSessions(p.path);
+      if (nativeOnly()) return {
+        projectId: p.projectId, displayName: p.displayName, path: p.path, isStarred: p.isStarred,
+        sessions: extra.slice(0, 20), sessionMeta: { total: extra.length, hasMore: extra.length > 20 },
+      };
       if (!extra.length) return p;
       const shown = Array.isArray(p.sessions) ? (p.sessions as SessionItem[]) : [];
       const total = (p.sessionMeta?.total ?? shown.length) + extra.length;
@@ -554,7 +576,7 @@ export class Gateway {
       const q = String(url.searchParams.get('q') ?? '').trim();
       if (q.length < 2 || q.length > 200) return json(res, 200, { results: [] });
       const owned = new Map((await own.ownedProjects(key)).map((p) => [resolvePath(p.path), p.projectId]));
-      const found = await this.cloud.searchSessions(q, 100);
+      const found = nativeOnly() ? [] : await this.cloud.searchSessions(q, 100);
       const results = found.flatMap((r) => {
         const projectId = r.projectName ? owned.get(resolvePath(r.projectName)) : undefined;
         if (!projectId) return [];
@@ -562,7 +584,7 @@ export class Gateway {
       });
       // Antigravity 对话的记录在网关这里，单独搜
       const paths = new Set(owned.keys());
-      for (const hit of [...await this.agy.search(paths, q), ...await this.native.search(key.id, paths, q)]) {
+      for (const hit of [...(nativeOnly() ? [] : await this.agy.search(paths, q)), ...await this.native.search(key.id, paths, q)]) {
         const projectId = owned.get(resolvePath(hit.projectPath));
         if (!projectId) continue;
         let entry = results.find((r) => r.projectId === projectId);
@@ -577,13 +599,14 @@ export class Gateway {
       const folder = body.folder === undefined ? undefined : validFolderOr400(body.folder);
       const project = await own.createProject(key, body.name);
       if (folder) this.state.setFolder(key.id, project.path, folder);
-      return json(res, 201, { project: withFolder(project) });
+      return json(res, 201, { project: withFolder(nativeOnly() ? withLocal(project) : project) });
     }
     if ((method === 'PUT' || method === 'DELETE') && (m = path.match(/^\/v1\/projects\/([\w-]+)$/))) {
       const project = await own.project(key, m[1]!);
       if (method === 'PUT') {
         const name = String((await readBody(req)).displayName ?? '').trim();
         if (!name || name.length > 64 || /[\r\n]/.test(name)) throw new UpstreamError(400, '项目名须为 1–64 个字符', 'INVALID_NAME');
+        await own.project(key, project.projectId);
         await this.cloud.request('PUT', `/api/projects/${project.projectId}/rename`, { displayName: name });
       } else {
         // 归档（CloudCLI 的删除）：从列表隐藏，不删除磁盘上的文件与对话记录
@@ -592,6 +615,7 @@ export class Gateway {
       own.invalidate();
       return json(res, 200, { ok: true });
     }
+    if (nativeOnly() && (path === '/v1/quota' || path === '/v1/quota/refresh')) return json(res, 200, NO_QUOTA);
     if (method === 'GET' && path === '/v1/quota') {
       // 只读缓存（旧客户端自动带的 refresh=1 也不触发查询）：查询只在有人手动点"查询额度"时进行
       return json(res, 200, this.quota.peek() ?? NO_QUOTA);
@@ -614,6 +638,7 @@ export class Gateway {
       }
       if (!size) throw new UpstreamError(400, '附件为空', 'EMPTY');
       const isImage = /^image\/(png|jpeg|gif|webp)$/.test(type) && size <= 5 * 1024 * 1024;
+      if (!this.state.byDigest(key.digest)) throw new NotFound('附件');
       const data = Buffer.concat(chunks);
       const [record] = await this.cloud.upload(isImage ? 'images' : 'files', name, type, data);
       if (!record) throw new UpstreamError(502, '上传没有返回结果', 'UPLOAD_FAILED');
@@ -656,6 +681,9 @@ export class Gateway {
       const limit = Math.min(100, Number(url.searchParams.get('limit') ?? 20) || 20);
       const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
       const extra = localSessions(project.path);
+      if (nativeOnly()) return json(res, 200, {
+        sessions: extra.slice(offset, offset + limit), total: extra.length, hasMore: offset + limit < extra.length,
+      });
       if (!extra.length) return json(res, 200, await this.cloud.request('GET', `/api/projects/${project.projectId}/sessions?limit=${limit}&offset=${offset}`));
       // 有 Antigravity 对话：和 CloudCLI 的从头合并排序后再取这一页（CloudCLI 一次最多给 200 条）
       const page = await this.cloud.request<{ sessions?: SessionItem[]; total?: number }>('GET', `/api/projects/${project.projectId}/sessions?limit=${Math.min(200, offset + limit)}&offset=0`);
@@ -672,6 +700,7 @@ export class Gateway {
       // 管理端给这把 Key 设定的可用类型（0.31.0 起）
       const denied = providerDenied(key, body.provider === 'codex' ? 'codex' : body.provider === 'agy' ? 'agy' : 'claude');
       if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
+      if (nativeOnly() && body.engine !== 'native') throw new UpstreamError(403, '这把 Key 仅开放原生 Codex', 'NATIVE_ONLY');
       if (body.engine !== undefined) {
         if (body.provider !== 'codex' || body.engine !== 'native') throw new UpstreamError(400, '不支持的对话引擎', 'INVALID_ENGINE');
         if (!policyOf(key).native || !this.native.available()) throw new UpstreamError(403, '尚未启用原生 Codex', 'NATIVE_DISABLED');
@@ -696,7 +725,7 @@ export class Gateway {
     }
     if (method === 'GET' && path === '/v1/running') {
       // 这把 Key 正在运行的对话，以及这一轮结束后仍在运行的后台任务（后台命令、子代理、工作流）
-      const data = await this.cloud.data<{ sessions?: Array<{ sessionId: string; background?: boolean; tasks?: Array<Record<string, unknown>> }> }>('GET', '/api/providers/sessions/running');
+      const data = nativeOnly() ? null : await this.cloud.data<{ sessions?: Array<{ sessionId: string; background?: boolean; tasks?: Array<Record<string, unknown>> }> }>('GET', '/api/providers/sessions/running');
       const out: Array<{ sessionId: string; projectId?: string; background: boolean; tasks: Array<{ taskId: string; taskType?: string; description?: string; workflowName?: string; startedAt?: number }> }> = [];
       // 所在项目（0.21.0 起）：客户端据此在左侧给正在工作的项目显示转圈。项目 ID 不会变，项目列表用较久的缓存
       let projects: Awaited<ReturnType<typeof own.allProjects>> | undefined;
@@ -729,6 +758,7 @@ export class Gateway {
       return json(res, 200, { running: out });
     }
     if (method === 'GET' && path === '/v1/scheduled') {
+      if (nativeOnly()) return json(res, 200, { scheduled: [] });
       // 全部待发送的定时消息，只保留这把 Key 自己的对话
       const list = (await this.cloud.data<ScheduledMessage[]>('GET', '/api/scheduled-messages')) ?? [];
       const mine: ScheduledMessage[] = [];
@@ -766,7 +796,7 @@ export class Gateway {
         // 定时消息到点时电脑是否在线无法预知：电脑上定的、或手机定时电脑正在线，都附本机说明
         const useHost = host && folder && (!mobile || this.hub.hostOnline(key.id));
         if (!text.startsWith('/')) content = `${text}\n\n${useHost ? hostGuidance(host, folder, this.hostSsh.configPath(key.id), this.hostSsh.alias(key.id)) : serverGuidance(Boolean(folder) && mobile)}`;
-        if (!projectPath || !this.state.byDigest(key.digest)?.projects.includes(projectPath)) throw new NotFound('会话');
+        if (nativeOnly() || !projectPath || !this.state.byDigest(key.digest)?.projects.includes(projectPath)) throw new NotFound('会话');
         const options = sessionOptions(key, provider, body.options);
         const created = await this.cloud.data<ScheduledMessage>('POST', '/api/scheduled-messages', { sessionId, content, options, scheduledFor: when.toISOString() });
         return json(res, 201, { scheduled: stripScheduled({ ...created, content: text }) });
@@ -774,6 +804,7 @@ export class Gateway {
       if (method === 'DELETE' && m[2]) {
         // 只能取消这个会话自己的定时消息
         if (!(await list()).some((x) => x.id === m![2])) throw new NotFound('定时消息');
+        await own.assertSession(key, sessionId);
         await this.cloud.data('DELETE', `/api/scheduled-messages/${encodeURIComponent(m[2])}`);
         return json(res, 200, { cancelled: true });
       }
@@ -856,12 +887,14 @@ export class Gateway {
       if (method === 'GET' && !sub) return json(res, 200, await this.cloud.data('GET', `/api/providers/sessions/${sessionId}`));
       if (method === 'PUT' && !sub) {
         const body = await readBody(req);
+        await own.assertSession(key, sessionId);
         return json(res, 200, await this.cloud.data('PUT', `/api/providers/sessions/${sessionId}`, { summary: String(body.summary ?? '').slice(0, 200) }));
       }
       // 只归档，不从磁盘删除对话记录。
       if (method === 'DELETE' && !sub) return json(res, 200, await this.cloud.data('DELETE', `/api/providers/sessions/${sessionId}`));
     }
     if (method === 'GET' && path === '/v1/models') {
+      if (nativeOnly() && url.searchParams.get('provider') !== 'codex') throw new NotFound('模型');
       if (url.searchParams.get('provider') === 'agy') return json(res, 200, { provider: 'agy', models: { OPTIONS: await this.agy.models() } });
       const provider = url.searchParams.get('provider') === 'codex' ? 'codex' : 'claude';
       return json(res, 200, await this.cloud.data('GET', `/api/providers/${provider}/models`));
@@ -921,7 +954,12 @@ export class Gateway {
         const before = policyOf(this.state.byId(id));
         const key = this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers, policy: request.policy });
         this.native.enforce(id);
-        if (key.revokedAt || request.policy !== undefined || request.providers !== undefined) this.hub.policyChanged(key, before.host !== policyOf(key).host);
+        if (key.revokedAt || request.policy !== undefined || request.providers !== undefined) {
+          this.invalidateReads(id);
+          const after = policyOf(key);
+          this.hub.policyChanged(key, before.host !== after.host || !!before.nativeOnly !== !!after.nativeOnly,
+            !before.nativeOnly && !!after.nativeOnly);
+        }
         return key;
       }
       case 'keys.resetUsage':
@@ -929,16 +967,20 @@ export class Gateway {
       case 'keys.delete':
         this.state.remove(id);
         return { id };
-      case 'keys.assignProject':
+      case 'keys.assignProject': {
         this.ownership.invalidate();
-        return this.state.assignProject(id, String(request.path ?? ''));
-      case 'keys.unassignProject':
+        const key = this.state.assignProject(id, String(request.path ?? ''));
+        this.hub.notifyAll(id, { kind: 'cf_projects_changed' });
+        return key;
+      }
+      case 'keys.unassignProject': {
         this.ownership.invalidate();
-        {
-          const key = this.state.unassignProject(id, String(request.path ?? ''));
-          this.native.enforce(id);
-          return key;
-        }
+        const key = this.state.unassignProject(id, String(request.path ?? ''));
+        this.invalidateReads(id);
+        this.native.enforce(id);
+        this.hub.notifyAll(id, { kind: 'cf_projects_changed', removed: true });
+        return key;
+      }
       case 'usage.summary': {
         const days = Math.min(90, Math.max(1, Number(request.days ?? 30) || 30));
         const tz = Number(request.tz ?? -480);

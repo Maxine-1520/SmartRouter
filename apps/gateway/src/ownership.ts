@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { UpstreamError, type CloudCli } from './cloudcli.js';
-import type { GatewayState, KeyRecord } from './state.js';
+import { policyOf, type GatewayState, type KeyRecord } from './state.js';
 
 export interface CloudProject {
   projectId: string;
@@ -11,6 +11,13 @@ export interface CloudProject {
   isStarred?: boolean;
   sessions?: unknown[];
   sessionMeta?: { hasMore: boolean; total: number };
+}
+
+/** 只认网关生成的本 Key 项目路径，物理目录和链接另由 managedRoot 检查。 */
+export function managedProjectPath(workRoot: string, keyId: string, project: string): boolean {
+  const root = resolve(project);
+  return /^[a-f0-9]{16}$/.test(keyId) && dirname(root) === join(resolve(workRoot), keyId) &&
+    /^[a-zA-Z0-9-]{1,32}-[a-f0-9]{6}$/.test(basename(root));
 }
 
 export class NotFound extends UpstreamError {
@@ -63,7 +70,8 @@ export class Ownership {
     const current = this.state.byDigest(key.digest);
     if (!current) throw new NotFound('项目');
     const order = new Map(current.projects.map((path, i) => [path, i]));
-    return projects.filter((p) => order.has(p.path)).sort((a, b) => order.get(b.path)! - order.get(a.path)!);
+    return projects.filter((p) => order.has(p.path) &&
+      (!policyOf(current).nativeOnly || managedProjectPath(this.workRoot, current.id, p.path))).sort((a, b) => order.get(b.path)! - order.get(a.path)!);
   }
 
   async project(key: KeyRecord, projectId: string): Promise<CloudProject> {
@@ -84,7 +92,9 @@ export class Ownership {
     if (!this.state.byDigest(key.digest)) throw new NotFound('项目');
     this.state.assignProject(key.id, dir);
     this.invalidate();
-    return result.project ?? (await this.ownedProjects(key)).find((p) => p.path === dir)!;
+    const created = result.project?.path === dir ? result.project : (await this.ownedProjects(key)).find((p) => p.path === dir);
+    if (!created) throw new NotFound('新建项目');
+    return created;
   }
 
   /**
@@ -150,8 +160,12 @@ export class Ownership {
   async ownsSession(key: KeyRecord, sessionId: string): Promise<boolean> {
     const local = this.local?.(sessionId);
     if (local?.keyId && local.keyId !== key.id) return false;
+    if (policyOf(key).nativeOnly && local?.keyId !== key.id) return false;
     const path = await this.sessionPath(sessionId);
-    return path !== null && Boolean(this.state.byDigest(key.digest)?.projects.includes(path));
+    const current = this.state.byDigest(key.digest);
+    if (!path || !current?.projects.includes(path)) return false;
+    if (!policyOf(current).nativeOnly) return true;
+    return local?.keyId === key.id && managedProjectPath(this.workRoot, key.id, path);
   }
 
   async assertSession(key: KeyRecord, sessionId: string): Promise<void> {

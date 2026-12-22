@@ -8,7 +8,7 @@ import { createServer, type Server } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connect, createServer as createTcpServer } from 'node:net';
 import { Gateway } from '../src/server.js';
@@ -784,6 +784,94 @@ describe('gateway', () => {
     expect((await api(secret, 'GET', '/v1/me')).status).toBe(401);
     gateway.manage({ op: 'keys.delete', id });
   });
+
+  it('discards an in-flight search when the project is removed and refreshes only the former Key', async () => {
+    const secret = 'x'.repeat(43);
+    const { id } = gateway.state.issue(digestOf(secret), 'slow');
+    const { path } = (await api(secret, 'POST', '/v1/projects', { name: 'slow' })).body.project;
+    const peer = await client(secret, 'vscode');
+    await peer.next((f) => f.kind === 'cf_hello');
+    let proceed!: () => void;
+    const waiting = new Promise<void>((ready) => { proceed = ready; });
+    const spy = vi.spyOn(gateway.cloud, 'searchSessions').mockImplementationOnce(async () => { await waiting; return []; });
+    try {
+      const result = api(secret, 'GET', '/v1/search?q=slow-request').then((r) => r.status, () => 'closed');
+      await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      gateway.manage({ op: 'keys.unassignProject', id, path });
+      expect((await peer.next((f) => f.kind === 'cf_projects_changed')).removed).toBe(true);
+      expect(await result).toBe('closed');
+      expect((await api(secret, 'GET', '/v1/projects')).body.projects).toEqual([]);
+    } finally {
+      proceed();
+      spy.mockRestore();
+      peer.ws.close();
+      gateway.manage({ op: 'keys.update', id, revoked: true });
+      gateway.manage({ op: 'keys.delete', id });
+    }
+  });
+
+  it('enforces native-only Keys on HTTP, WSS, search, manual imports, live changes and older IDs', async () => {
+    const secret = 'w'.repeat(43);
+    const idA = digestOf(secretA).slice(0, 16);
+    const { id } = gateway.state.issue(digestOf(secret), 'restricted');
+    const policy = { host: false, nativeOnly: true, native: true, codexWorkspaceOnly: true, files: true };
+    const update = (value: unknown) => gateway.manage({ op: 'keys.update', id, policy: value });
+    expect(() => update({ ...policy, host: true })).toThrow('仅原生');
+    expect(() => update({ ...policy, native: false })).toThrow('仅原生');
+    const project = (await api(secret, 'POST', '/v1/projects', { name: 'restricted-test' })).body.project;
+    const projectId = project.projectId;
+    const body = { provider: 'codex', projectId };
+    const legacy = (await api(secret, 'POST', '/v1/sessions', body)).body.sessionId;
+    const previous = await client(secret, 'vscode');
+    await previous.next((f) => f.kind === 'cf_hello');
+    const reconnect = new Promise<number>((done) => previous.ws.once('close', done));
+    update(policy);
+    expect(await reconnect).toBe(1012);
+    const peer = await client(secret, 'vscode');
+    try {
+      expect((await peer.next((f) => f.kind === 'cf_hello')).policy).toEqual(policy);
+      expect((await api(secret, 'GET', '/v1/me')).body.providers).toEqual(['codex']);
+      expect((await api(secret, 'GET', '/v1/projects')).body.projects[0].sessions).toHaveLength(0);
+      expect((await api(secret, 'GET', '/v1/sessions/' + legacy + '/messages')).status).toBe(404);
+      expect((await api(secret, 'POST', '/v1/sessions/' + legacy + '/codex/fork', {})).status).toBe(404);
+      expect((await api(secret, 'POST', '/v1/sessions', body)).status).toBe(403);
+      expect((await api(secret, 'POST', '/v1/sessions', { projectId, provider: 'claude' })).status).toBe(403);
+      expect((await api(secret, 'GET', '/v1/scheduled')).body.scheduled).toEqual([]);
+      peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId: legacy, content: 'no', clientMessageId: 'old' }));
+      await peer.next((f) => f.code === 'SESSION_NOT_OWNED' && f.clientMessageId === 'old');
+      const { sessionId } = (await api(secret, 'POST', '/v1/codex/sessions', body)).body;
+      expect(sessionId).toMatch(/^cx-/);
+      const send = (text: string) => peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content: text, clientMessageId: text }));
+      send('restricted-chat');
+      expect((await peer.next((f) => f.kind === 'cf_codex_access')).approval).toBe('never');
+      await peer.next((f) => f.kind === 'complete');
+      const list = (await api(secret, 'GET', '/v1/projects/' + projectId + '/sessions')).body;
+      expect(list.sessions.map((x: { id: string }) => x.id)).toEqual([sessionId]);
+      expect((await api(secret, 'GET', '/v1/search?q=restricted-chat')).body.results[0].sessions[0].sessionId).toBe(sessionId);
+      expect(peer.frames.some((f) => f.kind === 'cf_quota')).toBe(false);
+      peer.frames.length = 0;
+      send('approve');
+      await peer.next((f) => f.kind === 'complete');
+      expect(peer.frames.some((f) => f.kind === 'permission_request')).toBe(false);
+      expect(peer.frames.some((f) => f.content === 'decision:decline')).toBe(true);
+      peer.frames.length = 0;
+      send('hold');
+      await peer.next((f) => f.kind === 'cf_codex_turn');
+      gateway.manage({ op: 'keys.update', id, providers: [] });
+      expect((await peer.next((f) => f.kind === 'complete')).aborted).toBe(true);
+      expect(gateway.admission.isActive(sessionId)).toBe(false);
+      gateway.manage({ op: 'keys.unassignProject', id, path: project.path });
+      expect((await api(secret, 'GET', '/v1/sessions/' + sessionId)).status).toBe(404);
+      gateway.manage({ op: 'keys.assignProject', id: idA, path: project.path });
+      try {
+        expect((await api(secretA, 'GET', '/v1/sessions/' + sessionId)).status).toBe(404);
+      } finally { gateway.manage({ op: 'keys.unassignProject', id: idA, path: project.path }); }
+    } finally {
+      peer.ws.close();
+      gateway.manage({ op: 'keys.update', id, revoked: true });
+      gateway.manage({ op: 'keys.delete', id });
+    }
+  }, 20_000);
 
   it('drives native sessions without CloudCLI turns, bounds approvals and handles reconnect, steer, fork and stop', async () => {
     const secret = 'v'.repeat(43);

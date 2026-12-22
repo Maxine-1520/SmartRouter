@@ -65,6 +65,7 @@ export class CodexSessions {
       const current = state.byDigest(key.digest);
       if (!current || !current.projects.includes(project)) throw new NotFound('会话');
       const owned = this.ctx.native.get(id);
+      if (!owned && policyOf(current).nativeOnly) throw new NotFound('会话');
       if (owned && (owned.keyId !== key.id || !policyOf(current).native)) throw new NotFound('原生会话');
       const denied = providerDenied(current, 'codex');
       if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');

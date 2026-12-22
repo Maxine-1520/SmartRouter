@@ -108,6 +108,8 @@ export interface KeyPolicy {
   host: boolean;
   files: boolean;
   native: boolean;
+  /** 受限模式仅开放本 Key 的原生线程。 */
+  nativeOnly?: boolean;
 }
 export type KeyPatch = { policy?: KeyPolicy; note?: string; revoked?: boolean; providers?: KeyProvider[] };
 

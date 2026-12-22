@@ -212,8 +212,17 @@ export class NativeCodex extends NativeHistory {
     const turnId = (response.turn as Frame | undefined)?.id;
     if (!this.live(run)) return;
     if (typeof turnId !== 'string' || !turnId || (run.turnId && turnId !== run.turnId)) throw new NativeInputError('轮次 ID 未确认，已停止。');
+    this.beginTurn(run, turnId);
+  }
+
+  /** RPC 的回复与 turn/started 可能以任意顺序到达，每轮只通知一次。 */
+  private beginTurn(run: Run, turnId: string) {
+    if (run.turnId || !turnId || !this.live(run)) return;
+    clearTimeout(run.continuation);
+    run.continuation = undefined;
     run.turnId = turnId;
     run.ready();
+    this.emit(run, { kind: 'cf_codex_turn' }, false);
   }
 
   private event(run: Run, method: string, p: Frame, requestId?: string | number) {
@@ -233,13 +242,7 @@ export class NativeCodex extends NativeHistory {
     }
     if (method === 'turn/started') {
       const id = (p.turn as Frame)?.id;
-      if (typeof id === 'string' && !run.turnId) {
-        clearTimeout(run.continuation);
-        run.continuation = undefined;
-        run.turnId = id;
-        run.ready();
-        this.emit(run, { kind: 'cf_codex_turn' }, false);
-      }
+      if (typeof id === 'string') this.beginTurn(run, id);
       return;
     }
     if (requestId !== undefined) {

@@ -121,11 +121,11 @@ export class ChatHub {
   }
 
   /** 撤销时立即断掉所有终端。关闭本机控制时终止现有隧道并让客户端重取策略。 */
-  policyChanged(key: KeyRecord, hostChanged: boolean) {
-    if (key.revokedAt) this.stopKey(key.id, 'Key 已撤销');
+  policyChanged(key: KeyRecord, reconnect: boolean, restrict = false) {
+    if (key.revokedAt || restrict) this.stopKey(key.id, key.revokedAt ? 'Key 已撤销' : '切换到仅原生模式');
     for (const b of this.bridges) {
       if (b.key.id !== key.id) continue;
-      if (key.revokedAt || hostChanged) {
+      if (key.revokedAt || reconnect) {
         this.ctx.tunnels.dropPeer(b);
         b.close(key.revokedAt ? 4001 : 1012, key.revokedAt ? 'key revoked' : 'key policy changed');
       } else b.notify({ kind: 'cf_policy', policy: policyOf(key) });
@@ -260,7 +260,10 @@ export class ChatHub {
 
   /** 发给所有在线客户端（不分 Key，例如服务器的额度）。 */
   broadcast(frame: Frame): void {
-    for (const b of this.bridges) if (b.clientOpen()) b.notify(frame);
+    for (const b of this.bridges) {
+      if (frame.kind === 'cf_quota' && policyOf(b.key).nativeOnly) continue;
+      if (b.clientOpen()) b.notify(frame);
+    }
   }
 
   /** 是否有任何客户端在线。 */
@@ -344,7 +347,9 @@ export class ChatHub {
   localFrame(sessionId: string, keyId: string, frame: Frame) {
     this.observe(frame);
     const s = this.ctx.native?.get(sessionId) ?? this.ctx.agy?.get(sessionId);
-    if (!s || this.ctx.state.ownerOfProject(s.projectPath)?.id !== keyId) return;
+    if (!s) return;
+    const owner = this.ctx.state.ownerOfProject(s.projectPath);
+    if (!owner || owner.id !== keyId || owner.revokedAt || (policyOf(owner).nativeOnly && !this.ctx.native?.has(sessionId))) return;
     const all = frame.kind === 'session_upserted';
     for (const b of this.bridges) if (b.key.id === keyId && b.clientOpen() && (all || b.watches(sessionId))) b.notify(frame);
   }
@@ -491,6 +496,12 @@ class Bridge implements TunnelPeer {
       this.client.ping();
     }, 15_000);
 
+    // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
+    if (policyOf(this.key).nativeOnly) {
+      this.send({ kind: 'cf_hello', keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key) });
+      this.upstreamReady();
+      return;
+    }
     try {
       this.upstream = await ctx.cloud.openSocket();
     } catch (error) {
@@ -519,6 +530,7 @@ class Bridge implements TunnelPeer {
   }
 
   private forward(frame: Frame) {
+    if (policyOf(this.key).nativeOnly) return;
     const text = JSON.stringify(frame);
     if (this.upstreamOpen()) this.upstream!.send(text);
     else this.pending.push(text);
@@ -733,6 +745,7 @@ class Bridge implements TunnelPeer {
         // 消息可能已经排队很久。实际派发前重新校验，不能携带已经失效的本机说明或权限。
         const current = ctx.state.byDigest(this.key.digest);
         if (!current || !projectPath || !current.projects.includes(projectPath) || providerDenied(current, provider) ||
+            (!native && policyOf(current).nativeOnly) ||
             (native && (!policyOf(current).native || native.archived)) ||
             (host && (!policyOf(current).host || (provider === 'codex' && policyOf(current).codexWorkspaceOnly))) ||
             (host && (folder !== ctx.state.folderOf(keyId, projectPath) || host !== current.host))) {

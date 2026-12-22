@@ -74,6 +74,13 @@ export function activate(context: vscode.ExtensionContext) {
       if (f.kind === 'cf_policy' && f.policy) {
         policy = f.policy as KeyPolicy;
         if (!policy.files) docs.clear();
+        if (policy.nativeOnly) for (const panel of panels.values()) if (!panel.session.startsWith('cx-')) panel.dispose();
+        tree.refresh();
+      } else if (f.kind === 'cf_projects_changed') {
+        if (f.removed) {
+          docs.clear();
+          for (const panel of panels.values()) void panel.checkAccess();
+        }
         tree.refresh();
       }
     });
@@ -148,7 +155,7 @@ export function activate(context: vscode.ExtensionContext) {
     const target = entry?.kind === 'project' ? entry : (await vscode.window.showQuickPick((await tree.roots()).map((e) =>
       ({ label: String(e.label), entry: e })), { title: '选择 SmartRouter 项目' }))?.entry;
     if (!target || current !== client) return;
-    const choices = [{ label: 'Codex · CloudCLI', description: '兼容会话，发送时请求工作区写入', native: false }];
+    const choices = policy?.nativeOnly ? [] : [{ label: 'Codex · CloudCLI', description: '兼容会话，发送时请求工作区写入', native: false }];
     if (policy?.native) choices.unshift({ label: 'Codex 原生 · VPS', description: '计划、Goal、审阅、直接插话与审批', native: true });
     const choice = await vscode.window.showQuickPick(choices, { title: '选择执行方式 · ' + safeLabel(target.project.name) });
     if (!choice || current !== client) return;

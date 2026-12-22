@@ -86,7 +86,9 @@ export function App() {
     const ticket = ++generation.current;
     try {
       const next = await cf.api.projects();
-      if (ticket === generation.current) setProjects(next);
+      if (ticket !== generation.current) return;
+      setProjects(next);
+      return next;
     } catch (e) {
       message.error(cleanError(e));
     }
@@ -100,14 +102,34 @@ export function App() {
     if (shownKey) {
       setProjects([]);
       setActive(null);
+      setScheduledOpen(false);
+      setUsageOpen(false);
     }
     setShownKey(conn.keyId);
   }, [conn.keyId, shownKey]);
 
+  useEffect(() => cf.chat.onFrame((frame) => {
+    if (frame.kind !== 'cf_projects_changed') return;
+    if (frame.removed) {
+      setScheduledOpen(false);
+      void refresh().then((next) => {
+        if (next) setActive((old) => old && next.some((p) => p.projectId === old.projectId) ? old : null);
+      });
+    } else void refresh();
+  }), [refresh]);
+
+  useEffect(() => {
+    if (conn.policy?.nativeOnly && active && !active.sessionId.startsWith('cx-')) setActive(null);
+  }, [active, conn.policy?.nativeOnly]);
+
   // 连上（含重连）后刷新项目列表
   useEffect(() => {
     if (conn.status === 'connected') void refresh();
-    if (conn.status === 'disconnected' && !conn.keyId) {
+    if (conn.status === 'disconnected') {
+      generation.current++;
+      setAccess(undefined);
+      setScheduledOpen(false);
+      setUsageOpen(false);
       setProjects([]);
       setActive(null);
     }
@@ -147,7 +169,7 @@ export function App() {
     <div className="layout">
       {mobile && !sidebarCollapsed && <div className="sidebar-backdrop" onClick={() => setSidebarCollapsed(true)} />}
       {!mobile && sidebarCollapsed && <Button className="sidebar-expand" type="text" aria-label="展开侧栏" title="展开侧栏" icon={<MenuUnfoldOutlined />} onClick={() => setSidebarCollapsed(false)} />}
-      {!sidebarCollapsed && <Sidebar
+      {!sidebarCollapsed && <Sidebar key={(conn.keyId ?? '') + (conn.policy?.nativeOnly ? '-native' : '')}
         conn={conn}
         projects={conn.keyId === shownKey ? projects : []}
         active={active}
@@ -171,8 +193,8 @@ export function App() {
         )}
       </div>
       <KeyManager open={keysOpen} conn={conn} onClose={() => setKeysOpen(false)} />
-      <UsagePanel open={usageOpen} onClose={() => setUsageOpen(false)} />
-      <ScheduledOverview open={scheduledOpen} projects={projects} onClose={() => setScheduledOpen(false)} onOpenSession={open} />
+      <UsagePanel key={'usage-' + conn.keyId} open={usageOpen} onClose={() => setUsageOpen(false)} />
+      <ScheduledOverview key={'scheduled-' + conn.keyId} open={scheduledOpen} projects={projects} onClose={() => setScheduledOpen(false)} onOpenSession={open} />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} onSaved={(s) => setShortcuts(s.shortcuts)} />
     </div>
     </div>

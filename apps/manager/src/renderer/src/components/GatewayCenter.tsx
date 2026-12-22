@@ -199,7 +199,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
                 title: '可用',
                 render: (_, k) => (
                   <KeyProviders
-                    available={keyProviders}
+                    available={k.policy?.nativeOnly ? ['codex'] : keyProviders}
                     value={k.providers ?? keyProviders}
                     disabled={busy || !providersSupported}
                     hint={providersSupported ? undefined : '网关 0.31.0 起可以设置，请先更新网关'}
@@ -248,12 +248,20 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
             {editing && <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               <Alert type="warning" showIcon message="同一 Linux 账号只能用于互相信任的成员。工作区写入限制不隔离文件读取。"
                 description="更改本机控制将断开该 Key 的连接。收紧权限前请先停止运行、取消已有定时消息，并单独核对 Claude 和 Antigravity 开关。" />
+              <Checkbox checked={!!editing.policy.nativeOnly} onChange={(e) => setEditing({ id: editing.id,
+                policy: e.target.checked
+                  ? { nativeOnly: true, host: false, native: true, files: editing.policy.files, codexWorkspaceOnly: true }
+                  : { ...editing.policy, nativeOnly: false },
+              })}>仅限原生 Codex，隐藏兼容会话与服务器额度</Checkbox>
+              {editing.policy.nativeOnly && <Alert type="info" showIcon
+                message="仅显示本 Key 创建的托管项目和原生对话。请另外确保已开通 Codex。"
+                description="切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。" />}
               {([
                 ['codexWorkspaceOnly', '强制 Codex 仅写工作区，禁止提权审批'],
                 ['host', '允许客户端登记本机 SSH 回连'],
                 ['files', '允许在 VS Code 只读浏览 VPS 项目文本'],
                 ['native', '允许创建并运行原生 Codex 对话（预览）'],
-              ] as const).map(([field, label]) => <Checkbox key={field} checked={editing.policy[field]}
+              ] as const).map(([field, label]) => <Checkbox key={field} disabled={editing.policy.nativeOnly && field !== 'files'} checked={editing.policy[field]}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked } })}>{label}</Checkbox>)}
               <Typography.Text type="secondary">关闭 SSH 不会抹去历史中的路径。原生对话在 VPS 执行，默认使用工作区写入。</Typography.Text>
             </Space>}

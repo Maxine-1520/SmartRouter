@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { applyFrame, emptyChat, fromHistory, addUserMessage } from '../../client/src/shared/chat';
 import { codexPanelFor } from '../../client/src/shared/codex';
 import type { Frame, CodexGoalResult, HistoryPage, ModelOption, SendOptions } from '../../client/src/shared/types';
-import type { GatewayClient } from '../../client/src/main/gateway';
+import { GatewayHttpError, type GatewayClient } from '../../client/src/main/gateway';
 import { id, safeLabel } from './common';
 
 type Change = { kind: string; [key: string]: unknown };
@@ -147,6 +147,15 @@ export class ChatPanel implements vscode.Disposable {
       this.post({ kind: 'models', models: this.models });
     }).catch(() => undefined);
     await Promise.all([models, this.reload()]);
+  }
+
+  async checkAccess() {
+    try { await this.client.http('GET', this.route); }
+    catch (err) {
+      if (this.closed) return;
+      if (err instanceof GatewayHttpError && [401, 403, 404].includes(err.status)) this.dispose();
+      else this.warn(new Error('网关暂时无法核对当前项目，请刷新。'));
+    }
   }
 
   async goal() {
