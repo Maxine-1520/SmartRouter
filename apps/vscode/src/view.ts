@@ -95,6 +95,7 @@ interface Snapshot {
   permissions: PendingPermission[];
   streaming: string;
   hasMore: boolean;
+  changes: boolean;
   queuePosition?: number;
   access?: string;
   tokenUsage?: { used?: number; total?: number };
@@ -114,6 +115,7 @@ function draw(state: Snapshot) {
   el('stream').textContent = state.streaming;
   el('stream').hidden = !state.streaming;
   el('more').hidden = !state.hasMore;
+  el('changes').hidden = !state.changes;
   if (more) { scrollArea.scrollTop += scrollArea.scrollHeight - height; more = false; }
   else if (follow) scrollArea.scrollTop = scrollArea.scrollHeight;
   el('stop').hidden = !(running || state.queuePosition);
@@ -156,6 +158,7 @@ input.onkeydown = (e) => {
 submit.onclick = publish;
 el('reload').onclick = () => send('refresh');
 el('more').onclick = () => { more = true; send('more'); };
+el('changes').onclick = () => send('changes');
 el('goal').onclick = () => send('goal');
 el('fork').onclick = () => send('fork');
 el('stop').onclick = () => send('stop');

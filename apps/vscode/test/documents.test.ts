@@ -38,10 +38,14 @@ it('文件只由当前 Key 经随机文档地址读取，撤权后清空并丢�
     expect(mock.diff).toHaveBeenCalledWith('vscode.diff', uri, expect.objectContaining({ scheme: 'file' }), expect.any(String));
     expect(await docs.provideTextDocumentContent(uri, token)).toBe('original');
     expect(http).toHaveBeenCalledWith('GET', '/v1/projects/p1/files?path=draft%2Fchapter.tex');
+    await docs.showDiff('--- before');
+    const patch = mock.opened[1]!;
+    expect(await docs.provideTextDocumentContent(patch, token)).toBe('--- before');
     const pending = docs.provideTextDocumentContent(uri, token);
     docs.clear();
     expect(mock.changed.map(String)).toContain(String(uri));
     expect(await pending).toBe('');
+    expect(await docs.provideTextDocumentContent(patch, token)).toContain('断开');
     expect(await docs.provideTextDocumentContent(uri, token)).toContain('断开');
     expect(http).toHaveBeenCalledTimes(2);
   } finally { docs.dispose(); }

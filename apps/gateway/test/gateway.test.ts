@@ -293,6 +293,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     notice('item/agentMessage/delta',{threadId:uid(),delta:'foreign'});
     notice('item/agentMessage/delta',{delta:'hello'});
     notice('turn/plan/updated',{plan:[{step:'verify',status:'inProgress'}]});
+    notice('turn/diff/updated',{diff:'first-patch'});
+    notice('turn/diff/updated',{diff:'final-patch'});
     echo(m.params.collaborationMode.mode + ':' + text);
     if (text === '整理摘要') notice('thread/goal/updated', {goal:{threadId,status:'complete'}});
     return finish();
@@ -845,6 +847,11 @@ describe('gateway', () => {
       send('restricted-chat');
       expect((await peer.next((f) => f.kind === 'cf_codex_access')).approval).toBe('never');
       await peer.next((f) => f.kind === 'complete');
+      expect(peer.frames.filter((f) => f.kind === 'cf_codex_diff')).toEqual([
+        { kind: 'cf_codex_diff', sessionId, diff: 'final-patch', tooLarge: false },
+      ]);
+      const page = (await api(secret, 'GET', '/v1/sessions/' + sessionId + '/messages')).body;
+      expect(JSON.stringify(page)).not.toContain('final-patch');
       const list = (await api(secret, 'GET', '/v1/projects/' + projectId + '/sessions')).body;
       expect(list.sessions.map((x: { id: string }) => x.id)).toEqual([sessionId]);
       expect((await api(secret, 'GET', '/v1/search?q=restricted-chat')).body.results[0].sessions[0].sessionId).toBe(sessionId);
@@ -902,6 +909,7 @@ describe('gateway', () => {
       expect(peer.frames.find((f) => f.kind === 'cf_codex_access')?.access).toBe('readOnly');
       expect(peer.frames.some((f) => f.content === 'foreign')).toBe(false);
       expect(peer.frames.some((f) => f.content === 'plan:测试')).toBe(true);
+      expect(peer.frames.some((f) => f.kind === 'cf_codex_diff')).toBe(false);
       expect(peer.frames.some((f) => f.kind === 'cf_codex_plan')).toBe(true);
       expect((await api(secret, 'GET', path + '/codex/goal')).body.goal.status).toBe('complete');
       send('approve');

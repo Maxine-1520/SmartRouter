@@ -40,6 +40,7 @@ interface Run {
   replayBytes: number;
   model?: string;
   plan?: Frame;
+  diff?: string | false;
 }
 
 const trim = (x: unknown, n = 4000) => typeof x === 'string' ? x.slice(0, n) : '';
@@ -255,6 +256,12 @@ export class NativeCodex extends NativeHistory {
     if (method === 'turn/completed') {
       const turn = p.turn as Frame;
       if (!run.turnId || turn?.id !== run.turnId) return;
+      // App Server 反复发送本轮完整补丁。仅保留最新版本，只在本轮结束时交给已授权的在线终端。
+      const owner = this.cfg.state.byDigest(run.key.digest);
+      if (run.diff !== undefined && owner && this.authorized(run) && policyOf(owner).files) {
+        this.emit(run, { kind: 'cf_codex_diff', diff: run.diff || undefined, tooLarge: run.diff === false }, false);
+      }
+      run.diff = undefined;
       if (turn.status === 'interrupted') run.canceling = true;
       const failure = turn.status === 'failed' ? 'Codex 本轮执行失败。请检查模型可用性和登录状态。'
         : run.compact && !run.compacted ? '没有收到压缩完成事件。' : undefined;
@@ -269,7 +276,12 @@ export class NativeCodex extends NativeHistory {
       return this.finish(run, failure);
     }
     if (p.turnId !== run.turnId || !run.turnId || run.canceling) return;
-    if (method === 'item/agentMessage/delta' || method === 'item/plan/delta') {
+    if (method === 'turn/diff/updated') {
+      const current = this.cfg.state.byDigest(run.key.digest);
+      run.diff = current && policyOf(current).files && typeof p.diff === 'string' && p.diff
+        ? Buffer.byteLength(p.diff) <= 256 * 1024 ? p.diff : false
+        : undefined;
+    } else if (method === 'item/agentMessage/delta' || method === 'item/plan/delta') {
       if (typeof p.delta === 'string') this.emit(run, { kind: 'stream_delta', content: p.delta });
     } else if (method === 'turn/plan/updated') {
       const plan = items(p.plan).slice(0, 40).map((x) => ({ step: trim(x.step, 600), status: trim(x.status, 30) }));
@@ -344,8 +356,12 @@ export class NativeCodex extends NativeHistory {
 
   enforce(keyId: string) {
     for (const run of this.runs.values()) {
-      if (run.key.id === keyId && (!this.authorized(run) ||
-        (policyOf(run.key).codexWorkspaceOnly && run.session.approval !== 'never'))) this.cancel(run.session.id);
+      if (run.key.id !== keyId) continue;
+      const current = this.cfg.state.byDigest(run.key.digest);
+      if (!current || !policyOf(current).files) run.diff = undefined;
+      if (!current || !this.authorized(run) || (policyOf(current).codexWorkspaceOnly && run.session.approval !== 'never')) {
+        this.cancel(run.session.id);
+      }
     }
   }
 

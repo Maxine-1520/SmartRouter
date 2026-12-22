@@ -18,7 +18,7 @@ function markup(web: vscode.Webview, base: vscode.Uri) {
     <link rel="stylesheet" href="${local('media/chat.css')}">
     </head><body>
     <header><div><strong id="name">SmartRouter</strong><span id="place"></span></div>
-    <nav><button id="goal" title="查看已保存的 Goal">目标</button><button id="fork">分叉</button><button id="reload">刷新</button></nav></header>
+    <nav><button id="changes" title="在只读编辑器中查看最近一轮报告的补丁" hidden>差异</button><button id="goal" title="查看已保存的 Goal">目标</button><button id="fork">分叉</button><button id="reload">刷新</button></nav></header>
     <div id="notice" role="status" hidden></div>
     <main id="scroll"><button id="more" hidden>查看更多历史</button><section id="messages"></section><article id="stream" aria-live="polite"></article></main>
     <footer>
@@ -50,13 +50,15 @@ export class ChatPanel implements vscode.Disposable {
   private pending = '';
   private access = '';
   private plan: unknown = [];
+  private diff = '';
   private readonly selections: string[] = [];
   private readonly route: string;
   private readonly native: boolean;
 
   constructor(extension: vscode.Uri, private readonly client: GatewayClient, readonly session: string,
     private readonly project: string, title: string, private readonly refresh: () => void,
-    private readonly openFork: (id: string) => void, private readonly forget: () => void, focus: () => void) {
+    private readonly openFork: (id: string) => void, private readonly forget: () => void, focus: () => void,
+    private readonly showDiff: (diff: string) => Promise<void>) {
     this.route = '/v1/sessions/' + id(session);
     this.native = session.startsWith('cx-');
     this.panel = vscode.window.createWebviewPanel('smartrouter.chat', safeLabel(title) || 'Codex', vscode.ViewColumn.Beside, {
@@ -90,15 +92,26 @@ export class ChatPanel implements vscode.Disposable {
       this.timer = undefined;
       const { items, streaming, permissions, running, queuePosition, tokenUsage } = this.state;
       this.post({ kind: 'chat', items, streaming, permissions, running, queuePosition, tokenUsage, access: this.access,
-        plan: this.plan, hasMore: this.hasMore, online: this.online(), pending: !!this.pending });
+        plan: this.plan, changes: !!this.diff, hasMore: this.hasMore, online: this.online(), pending: !!this.pending });
     }, 65);
   };
 
   private online() { return !this.closed && this.client.state().status === 'connected'; }
 
   private onFrame = (frame: Frame) => {
-    if (frame.sessionId !== this.session || this.closed) return;
+    if (this.closed) return;
+    if ((frame.kind === 'cf_policy' && !(frame.policy as { files?: boolean })?.files) ||
+        (frame.kind === 'cf_projects_changed' && frame.removed)) {
+      this.diff = '';
+      this.draw();
+    }
+    if (frame.sessionId !== this.session) return;
+    if (frame.kind === 'cf_codex_diff' && this.native) {
+      this.diff = typeof frame.diff === 'string' ? frame.diff : '';
+      if (frame.tooLarge) this.warn(new Error('本轮差异超过 256 KiB，请查看项目文件。'));
+    }
     if (frame.kind === 'cf_codex_access') {
+      this.diff = '';
       this.access = frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批';
     }
     if (frame.kind === 'cf_codex_plan') this.plan = frame.plan;
@@ -202,6 +215,7 @@ export class ChatPanel implements vscode.Disposable {
     if (this.closed) return;
     switch (m.kind) {
       case 'ready': return this.init();
+      case 'changes': if (this.diff) await this.showDiff(this.diff); return;
       case 'goal': return this.goal();
       case 'fork': return this.fork();
       case 'refresh': this.client.watch(this.session); return this.reload();

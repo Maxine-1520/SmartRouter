@@ -1,5 +1,5 @@
 import { ArrowUpOutlined, BulbOutlined, CameraOutlined, CloseOutlined, CompressOutlined, ControlOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
-import { Alert, App as AntApp, Button, Input, Select, Spin } from 'antd';
+import { Alert, App as AntApp, Button, Input, Modal, Select, Spin } from 'antd';
 import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, type ChatItem, type ChatState, type UserAttachment } from '@shared/chat';
 import type { AppSettings, Attachment, ConnState, Frame, Interjection, ModelOption, Project, Provider, SendOptions } from '@shared/types';
@@ -124,6 +124,11 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const codex = provider === 'codex';
   const native = codex && sessionId.startsWith('cx-');
   const [access, setAccess] = useState('');
+  const [patch, setPatch] = useState('');
+  const [showPatch, setShowPatch] = useState(false);
+  useEffect(() => {
+    if (!conn.policy?.files) { setPatch(''); setShowPatch(false); }
+  }, [conn.policy?.files]);
   const [steps, setSteps] = useState<Array<{ step: string; status: string }>>([]);
   const agy = provider === 'agy';
   /** 不是 Claude：模型表来自对应的 CLI（/compact 只有 Codex 不支持） */
@@ -248,7 +253,14 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     const off = cf.chat.onFrame((frame) => {
       if (frame.sessionId === sessionId) {
         lastFrameAt.current = Date.now();
+        if (frame.kind === 'cf_codex_diff') {
+          if (frame.tooLarge) message.info('本轮差异超过 256 KiB，请查看项目文件。');
+          setPatch(typeof frame.diff === 'string' ? frame.diff : '');
+          setShowPatch(false);
+        }
         if (frame.kind === 'cf_codex_access') {
+          setPatch('');
+          setShowPatch(false);
           setAccess(frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批');
           setSteps([]);
         }
@@ -628,6 +640,13 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
             <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : '工作区沙箱'}</span>
             {!busy && !draft && ['/plan ', '/review', '/goal '].map((cmd) =>
               <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim()}</button>)}
+            {conn.policy?.files && !!patch && <>
+              <button type="button" onClick={() => setShowPatch(true)}>查看差异</button>
+              <Modal title="Codex 最近一轮报告的差异" open={showPatch} onCancel={() => setShowPatch(false)}
+                footer={null} width="min(94vw, 1100px)" destroyOnHidden>
+                <pre style={{ whiteSpace: 'pre', maxHeight: '65vh', overflow: 'auto', fontSize: 13 }} dir="ltr">{patch}</pre>
+              </Modal>
+            </>}
             {steps.length > 0 && <details><summary>计划 {steps.filter((s) => s.status === 'completed').length}/{steps.length}</summary>
               {steps.map((s, i) => <div key={i}>{s.status === 'completed' ? '✓' : s.status === 'inProgress' ? '→' : '○'} {s.step}</div>)}</details>}
           </div>}

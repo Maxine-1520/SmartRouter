@@ -259,7 +259,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
               {([
                 ['codexWorkspaceOnly', '强制 Codex 仅写工作区，禁止提权审批'],
                 ['host', '允许客户端登记本机 SSH 回连'],
-                ['files', '允许在 VS Code 只读浏览 VPS 项目文本'],
+                ['files', '允许只读浏览 VPS 项目文本及查看原生轮次差异'],
                 ['native', '允许创建并运行原生 Codex 对话（预览）'],
               ] as const).map(([field, label]) => <Checkbox key={field} disabled={editing.policy.nativeOnly && field !== 'files'} checked={editing.policy[field]}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked } })}>{label}</Checkbox>)}

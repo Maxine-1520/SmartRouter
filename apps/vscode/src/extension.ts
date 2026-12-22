@@ -114,7 +114,8 @@ export function activate(context: vscode.ExtensionContext) {
     const panel = new ChatPanel(context.extensionUri, client, sid, project, title, () => tree.refresh(),
       (next) => showChat(client, project, next, '分支 · ' + title),
       () => { panels.delete(sid); if (last === panel) last = undefined; },
-      () => { if (client === current) last = panel; });
+      () => { if (client === current) last = panel; },
+      async (diff) => { if (client === current && policy?.files) await docs.showDiff(diff); });
     panels.set(sid, panel);
     last = panel;
   };

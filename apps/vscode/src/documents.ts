@@ -7,13 +7,19 @@ import { type Inspection, pathFor } from './common';
 export class RemoteDocuments implements vscode.TextDocumentContentProvider, vscode.Disposable {
   static readonly scheme = 'smartrouter';
   private readonly entries = new Map<string, Entry>();
+  private readonly patches = new Map<string, string>();
   private readonly changed = new vscode.EventEmitter<vscode.Uri>();
   readonly onDidChange = this.changed.event;
-  private readonly cleanup = vscode.workspace.onDidCloseTextDocument((doc) => this.entries.delete(doc.uri.toString()));
+  private readonly cleanup = vscode.workspace.onDidCloseTextDocument((doc) => {
+    this.entries.delete(doc.uri.toString());
+    this.patches.delete(doc.uri.toString());
+  });
 
   constructor(private readonly allowed: (entry: Entry) => boolean) {}
 
   async provideTextDocumentContent(uri: vscode.Uri, token: vscode.CancellationToken) {
+    const patch = this.patches.get(uri.toString());
+    if (patch !== undefined) return patch;
     const entry = this.entries.get(uri.toString());
     if (!entry || !this.allowed(entry)) return '此文件已断开。请通过 SmartRouter 侧栏重新打开。';
     try {
@@ -44,9 +50,22 @@ export class RemoteDocuments implements vscode.TextDocumentContentProvider, vsco
     }
   }
 
+  async showDiff(diff: string) {
+    const uri = vscode.Uri.from({ scheme: RemoteDocuments.scheme, path: '/' + randomUUID() + '/Codex.diff' });
+    this.patches.set(uri.toString(), diff);
+    try {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      if (this.patches.has(uri.toString())) await vscode.window.showTextDocument(doc, { preview: true });
+    } catch (err) {
+      this.patches.delete(uri.toString());
+      throw err;
+    }
+  }
+
   refresh() { for (const uri of this.entries.keys()) this.changed.fire(vscode.Uri.parse(uri)); }
   clear() {
-    const old = [...this.entries.keys()];
+    const old = [...this.entries.keys(), ...this.patches.keys()];
+    this.patches.clear();
     this.entries.clear();
     for (const uri of old) this.changed.fire(vscode.Uri.parse(uri));
   }

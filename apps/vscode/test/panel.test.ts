@@ -30,13 +30,20 @@ it('webview never receives secrets or arbitrary HTTP access, sends selected sett
       { value: 'model-a', label: 'A', effort: { values: [{ value: 'high' }] } },
     ] } } : { messages: [], hasMore: false }),
   });
+  const changes = vi.fn(async (_diff: string) => {});
   const panel = new ChatPanel('extension' as unknown as vscode.Uri, client as unknown as GatewayClient,
-    'cx-example', '项目', '测试', vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    'cx-example', '项目', '测试', vi.fn(), vi.fn(), vi.fn(), vi.fn(), changes);
   try {
     web.receive({ kind: 'ready' });
     await vi.waitFor(() => expect(web.sent.some((x) => x.kind === 'chat')).toBe(true));
     expect(web.html).toContain("connect-src 'none'");
     expect(web.html).not.toContain('private-token');
+    client.emit('frame', { kind: 'cf_codex_diff', sessionId: 'cx-example', diff: 'private-diff' });
+    web.receive({ kind: 'changes' });
+    expect(changes).toHaveBeenCalledWith('private-diff');
+    client.emit('frame', { kind: 'cf_policy', policy: { files: false } });
+    web.receive({ kind: 'changes' });
+    expect(changes).toHaveBeenCalledTimes(1);
     panel.insert('选区 · 代码');
     expect(web.sent).toContainEqual({ kind: 'insert', text: '选区 · 代码' });
     web.receive({ kind: 'send', text: '/status' });
@@ -54,7 +61,7 @@ it('webview never receives secrets or arbitrary HTTP access, sends selected sett
     web.receive({ kind: 'send', text: '补充', steer: true });
     expect(client.interject).toHaveBeenCalledWith('cx-example', '补充');
     client.emit('frame', { kind: 'stream_delta', sessionId: 'unrelated', content: 'private-data' });
-    expect(JSON.stringify(web.sent)).not.toMatch(/private-token|private-data/);
+    expect(JSON.stringify(web.sent)).not.toMatch(/private-token|private-data|private-diff/);
   } finally { panel.dispose(); }
   expect(client.unwatch).toHaveBeenCalledWith('cx-example');
   expect(client.listenerCount('frame')).toBe(0);
