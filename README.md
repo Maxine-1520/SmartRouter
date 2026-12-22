@@ -1,6 +1,8 @@
 # SmartRouter
 
-**一键在 VPS 上部署 Claude Code 与 Codex 环境，经 CloudCLI 转接、由网关管控，电脑与手机双端协同的远程 AI 工作软件。**
+**本地研究工作台分支** · SmartRouter 2.5.0 · 网关 0.40.0 · VS Code 0.1.0
+
+新增可选的 Codex App Server 会话、VS Code 工作台和按 Key 生效的策略。建议先看[使用与验收手册](docs/CODEX.md)，在测试实例开启原生模式。构建出的桌面程序保留上游应用标识，发布页面中的旧安装包没有这些改动。
 
 Claude Code（以及可选的 Codex）跑在你自己的海外 VPS 上，你在 Windows 电脑、安卓手机或 iPhone 上和它对话：
 电脑上它能直接读写你本机的项目文件夹、运行命令；手机上随时查看进度、补充要求，甚至让它去操作你开着的电脑。
@@ -24,16 +26,17 @@ Claude Code（以及可选的 Codex）跑在你自己的海外 VPS 上，你在 
 | **SmartRouter Manager**（管理端） | `apps/manager`（Windows） | 添加并编号多台服务器；一键部署 Claude 环境；查看延迟、丢包、IP 纯净度、CPU、内存、网关运行/排队数、Claude 5 小时与本周额度（含重置时间）；维护（工作账户、远程桌面、打开 CloudCLI、出入口 IP）；在"全体网关管理"里安装网关、签发 Key、设置并发与排队、查看用量。签发过的 Key 加密保存在本机，随时可再复制。 |
 | **网关** | `apps/gateway`（每台 VPS） | 介于客户端和 CloudCLI 之间：Key 鉴权，按 Key 隔离项目与会话，每把 Key 可单独开通 Claude / Codex，两者的并发与排队分开算，断线补发，插话，停止兜底，定时消息，附件管理，用量与额度。 |
 | **SmartRouter Client**（电脑客户端） | `apps/client`（Windows） | 像 Claude Desktop 一样对话。每个项目绑定本机一个文件夹，服务器上的 Claude 通过"本机远程控制"在这个文件夹里干活。 |
+| **SmartRouter 研究工作台** | `apps/vscode` | [VS Code 插件](apps/vscode/README.md)，支持 Codex 对话、选区草稿、远程文本、文件对比和轮次差异。 |
 | **SmartRouter 安卓版** | `apps/mobile`（Android 8+） | 手机上对话：界面与电脑客户端相同，不需要绑定文件夹；可发文件、从相册选图、拍照。 |
 | **iPhone 网页版** | `apps/mobile/webapp`（由网关提供） | 同一套界面的网页版：Safari 打开网关地址、添加到主屏幕后像 App 一样使用。不用装证书，也不需要苹果开发者账号。 |
 
-服务器上的 CloudCLI 保持原样运行，SmartRouter 只是另一个前端：所有对话在 CloudCLI 网页里同样能看到、能续聊。
+上图展示兼容对话。CloudCLI 继续管理原有 Claude 和 Codex 会话。单独创建的“Codex 原生 · VPS”对话由网关通过标准输入输出连接 Codex App Server，记录保存在网关和 Codex 侧。Antigravity 也有独立的执行路径。
 
 ## 快速开始
 
 **准备**：一台 Ubuntu VPS（root 或免密 sudo 账户），你自己的 Claude 订阅账户（Pro / Max；想用 Codex 还需要 ChatGPT 订阅），Windows 10/11 电脑。
 
-安装包在本仓库的 Releases 页面下载。安装包没有代码签名证书，Windows 会提示"未知发布者"，点"更多信息 → 仍要运行"即可；下载后可以用 Release 里给出的 SHA-256 核对。
+本分支请从源码构建。Windows 安装包未签名，试用前请核对来源和 SHA-256。以下步骤介绍兼容模式的基础部署，原生模式的 Key 配置与插件安装见[研究工作台手册](docs/CODEX.md)。
 
 1. **部署服务器**：安装 SmartRouter Manager（管理端）→ 添加服务器 → 打开"部署模块"，依次完成：
    更新系统并设置工作用户 → 本土化设置 → 虚拟桌面 → Chrome → 中文输入法 → Claude Code → CloudCLI →（可选）Codex。
@@ -51,7 +54,9 @@ Claude Code（以及可选的 Codex）跑在你自己的海外 VPS 上，你在 
 ## 功能
 
 **Codex 会话工具（本地改进分支）**
-- 在 Codex 对话输入 `/goal` 查询原生目标，`/fork` 确认后分叉，`/status` 查看本机设置。也可以点击权限按钮切换工作区写入和完全放行。详见[使用说明与兼容范围](docs/CODEX.md)。
+- 两种会话都支持 `/goal` 查询、`/fork` 分叉和 `/status` 本地设置。兼容模式保留原有 CloudCLI 功能。
+- 新建“Codex 原生 · VPS”后可用 `/plan 任务`、`/goal --budget 30000 目标`、`/review`、`/compact`，也可以同轮插话、停止和答复审批。原生执行目录在 VPS，不会自动同步本机仓库。
+- 管理端的 Key 列表可以开启原生会话和只读文件查看，或启用“仅限原生 Codex”。默认沿用兼容模式。详见[使用说明与兼容范围](docs/CODEX.md)。
 
 **对话**
 - 流式输出、代码高亮、LaTeX 公式（会提示 Claude 放心使用 Markdown 和公式）、工具调用与思考过程、权限审批、计划确认、提问卡片、任务清单。
@@ -68,7 +73,7 @@ Claude Code（以及可选的 Codex）跑在你自己的海外 VPS 上，你在 
 **断线与设备**
 - 短暂断线自动重连并补上错过的内容。
 - 电脑睡眠、关机或客户端被关闭时，服务器上的任务会被停止（客户端主动通知；来不及通知的，网关在 45 秒后兜底）；唤醒后自动重新连上。
-- 手机锁屏、切后台导致断线时，任务照常进行，回来接着看。
+- 手机锁屏或 VS Code 扩展关闭时，服务器上的任务可能继续。要终止工作，请显式停止并再次核对任务状态。
 
 **其他**
 - 定时发送（对接 CloudCLI 的定时消息）；按名称、按内容搜索对话；收起侧栏；隐藏到托盘；完成通知；字号与快捷键设置；浅色 / 深色主题。
@@ -76,6 +81,7 @@ Claude Code（以及可选的 Codex）跑在你自己的海外 VPS 上，你在 
 
 ## 安全与隔离
 
+- Key 策略约束网关操作。请为互不信任的用户分开执行环境、授权和文件系统。兼容会话和项目文件可能随项目划拨转移。原生会话另外绑定其初始 Key。
 - 客户端与网关之间是标准 443 端口上的 HTTPS / WSS。证书由 Let's Encrypt 为网关 IP 免费签发（6 天短期证书，网关自动续期）；电脑与安卓客户端只信任 Let's Encrypt 的根证书并核对 IP，iPhone 上 Safari 直接信任。网关只保存 Key 的摘要。
 - 没带 Key 的访问只能看到 iPhone 网页版的页面和普通的 404，看不到接口、错误代码或产品信息；80 端口只用于证书验证，其余请求跳转到 https。
 - 本机远程控制的数据经客户端已有的那条连接传输，不另开连接；服务器上的 ssh 复用同一条连接执行多条命令。
@@ -103,6 +109,7 @@ pnpm test              # 全部测试（含断线、丢包、插话、停止兜�
 pnpm typecheck         # 全部类型检查
 pnpm dev:manager       # 启动管理端（开发模式）
 pnpm dev:client        # 启动客户端（开发模式）
+pnpm --filter smartrouter-workbench package   # 打包 VS Code 插件，输出到 apps/vscode/release
 pnpm dist:manager      # 打包管理端安装包（会先打包 iPhone 网页版和网关，二者随管理端分发）
 pnpm dist:client       # 打包客户端安装包
 pnpm dist:mobile       # 打包安卓安装包（首次会在 %USERPROFILE%\.smartrouter 生成发布签名，请妥善备份）

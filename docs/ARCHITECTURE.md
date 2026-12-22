@@ -1,11 +1,13 @@
 # SmartRouter 架构
 
-SmartRouter 是一个远程 AI 工作软件：在 VPS 上一键部署 Claude 环境，经 CloudCLI 转接、由网关管控，电脑与手机双端协同。
-它由四部分组成：Windows 上的**管理端**与**客户端**、安卓**手机客户端**，以及装在每台 VPS 上的**网关**。
-服务器上的 CloudCLI 与 Claude Code 保持原样，网关只是它们前面的一层。
+管理端负责部署和 Key 管理。Windows 客户端、手机端与 VS Code 共用网关。原有会话继续交给 CloudCLI。开启原生 Codex 后，网关也能独立管理新的 Codex 线程。
+
+协议、目录和上线检查见[研究工作台手册](CODEX.md)。
 
 ```
-电脑 / 手机客户端 ──HTTPS/WSS :443（Key）──> 网关 ──HTTP/WebSocket──> CloudCLI ──> Claude Code
+电脑 / 手机 / VS Code ──HTTPS/WSS :443（Key）──> 网关 ──HTTP/WebSocket──> CloudCLI ──> Claude / Codex
+                                                  ├──stdio──> Codex App Server（原生线程）
+                                                  └──本地进程──> Antigravity
    ▲                                  │
    └── 本机远程控制（服务器上的 ssh 经网关、走客户端那条 WSS 主连接，回连到客户端电脑上的 sshd） ─┘
 Let's Encrypt ──http-01 :80──> 网关（为公网 IP 签发 6 天证书，自动续期）
@@ -17,6 +19,7 @@ Let's Encrypt ──http-01 :80──> 网关（为公网 IP 签发 6 天证书�
 | 层 | 选择 |
 | --- | --- |
 | 桌面应用 | Electron 39 + TypeScript + React 19 + antd 6，electron-vite 构建，electron-builder 打 NSIS 安装包 |
+| VS Code | TypeScript 与 esbuild，扩展宿主处理凭证、网络与只读文档，Webview 显示会话 |
 | SSH | `ssh2`（纯 JS） |
 | 网关 | Node 22 + TypeScript，esbuild 打成单个 `.mjs`，由管理端经 SSH 安装为 systemd 服务 |
 | 服务器端脚本 | Python 3（Ubuntu 自带），部署端、探测脚本、插话钩子 |
@@ -28,6 +31,7 @@ Let's Encrypt ──http-01 :80──> 网关（为公网 IP 签发 6 天证书�
 apps/manager     管理端
 apps/client      客户端（含本机远程控制安装脚本、smarttree 移植的渲染与复制组件 src/renderer/src/rich）
 apps/mobile      手机客户端：web/ 复用 apps/client 的界面代码；android/ 是安卓原生外壳（Java + OkHttp）；webapp/ 是 iPhone 网页版入口（由网关提供）
+apps/vscode      VS Code 插件，复用桌面连接层和聊天状态处理
 apps/gateway     网关
 packages/core    管理端共用逻辑：SSH 连接守护、网络探测、远端命令、监控、部署任务、IP 策略
 vps/agent        部署端（agent.py、network.py）
@@ -35,6 +39,13 @@ vps/probes       只读探测脚本（资源、Claude 额度与重置时间、�
 vps/gateway      网关安装器、状态探测、运行/排队探测、插话钩子
 tools/           图标生成
 ```
+
+## Codex 执行路径
+
+- 兼容会话延续 CloudCLI 的应用会话与原生线程映射，`codex-sessions.ts` 只暴露当前 Key 可操作的 Goal 查询和空闲分叉。
+- 原生对话使用 `cx-` 应用 ID。`native-codex.ts` 持有活动轮次，`codex-channel.ts` 管理 stdio，`native-access.ts` 核对权限，`native-approvals.ts` 处理一次性请求。`native-history.ts` 单独保存用户可见记录。插话由 `turn/steer` 定向送达，停止由 `turn/interrupt` 处理。
+- `ownership.ts` 检查当前项目与会话归属。`session-policy.ts` 限制发送参数。`project-files.ts` 提供单目录浏览和小型 UTF-8 文本读取。`nativeOnly` 连接不订阅 CloudCLI 聊天，保留项目索引和模型等公共依赖。
+- VS Code 使用独立的伴随连接，不登记 SSH 主机。退出 VS Code 和手机断线一样，服务端运行可能继续。下文的插话钩子、定时消息和 Claude 进程停止兜底只描述兼容路径。
 
 ## 可靠性设计
 
@@ -112,6 +123,8 @@ CloudCLI 在运行中拒绝新消息，插话借助 Claude Code 的钩子送达�
 Claude 5 小时与本周额度由服务器上的 Claude Code `/usage` 读取（含重置时间）。`/usage` 会先显示上次缓存的数值并在后台刷新，所以查询脚本等刷新结束后再打开一次读取新数值；5 小时额度的重置时间若在 5 小时以后，说明是旧窗口，丢弃。1.6（网关 0.20.0）起**不再定时查询**：每次查询都要在服务器上启动一次 Claude Code，而且它会留下一条对话记录，CloudCLI 会把它当成一个项目（以前定时查询留下了几百个空项目）。现在只在管理端点"刷新 Claude 额度"时查一次：管理端经管理通道请网关查（`vps/gateway/gateway_quota.py`），网关在固定目录 `<状态目录>/usage-probe` 里运行查询脚本，查完约 3 秒后经 CloudCLI 的 `DELETE /api/projects/:id?force=true` 删掉这个项目（数据库记录与对话记录一并删除）。网关缓存最近一次结果，推送给所有在线客户端，客户端连上时也先推一次；客户端只读缓存，不会触发查询。管理端每 10 秒读网关状态时一并带回缓存，别处刷新过的数值会自动同步过来。没有网关的服务器，管理端直接运行查询脚本（临时目录）。查询失败时保留上次的数值但标记为过期；越过重置时间而还没拿到新数值时先按满额显示。管理通道另有 `quota.cleanupLegacy`，清理以前定时查询留下的 `/tmp/safe-code-usage-*` 项目。
 
 ## 数据位置
+
+- 网关状态目录的 `native-codex/sessions.json` 和 `native-codex/cx-*.jsonl` 保存原生会话索引及可见历史。Codex 保留自身线程记录。VS Code 的连接 Key 由扩展宿主使用 SecretStorage 保管。
 
 - 管理端：`%APPDATA%\SmartRouter Manager`（服务器登录信息用 Windows DPAPI 加密）；客户端：`%APPDATA%\SmartRouter Client`（Key 同样加密）。1.23 及以前软件名是中文，装过的电脑继续用原来的 `%APPDATA%\SmartRouter管理端`、`%APPDATA%\SmartRouter客户端`。改名前的 `claudefans` 目录在首次启动时自动复制过来，旧目录保留。
 - 本机远程控制：`C:\ProgramData\claudefans\hostbridge`（只监听 127.0.0.1、只允许公钥登录、只允许当前用户的 sshd）。
