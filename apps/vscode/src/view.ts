@@ -184,6 +184,22 @@ window.addEventListener('message', ({ data }) => {
     close.onclick = () => { el('notice').hidden = true; };
     el('notice').hidden = false;
     el('notice').replaceChildren(close, make('span', data.text));
+    if (Array.isArray(data.drafts) && !input.value.trim()) {
+      const actions = make('div', '填入草稿 ');
+      actions.className = 'goal-drafts';
+      for (const { label, command } of data.drafts) {
+        const button = make('button', label);
+        button.onclick = () => {
+          if (input.value.trim() || running) return;
+          input.value = command;
+          input.focus();
+          updateInput();
+          el('notice').hidden = true;
+        };
+        actions.append(button);
+      }
+      el('notice').append(actions);
+    }
   }
 });
 send('ready');

@@ -15,7 +15,7 @@ import { ScheduleBanner, SchedulePicker, useScheduled } from './Schedule';
 import { BackgroundBar, Checklist, PlanRecord, QuestionRecord } from './SpecialTools';
 import { UsageRing } from './UsageRing';
 import { CodexSession } from './CodexSession';
-import { codexAccess, codexPanelFor, type CodexPanel } from '@shared/codex';
+import { codexAccess, codexPanelFor, goalConfirmation, type CodexPanel } from '@shared/codex';
 
 const cf = window.claudefans;
 
@@ -120,7 +120,7 @@ export function ChatView(props: ChatProps) {
 }
 
 function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
-  const { message } = AntApp.useApp();
+  const { message, modal } = AntApp.useApp();
   const codex = provider === 'codex';
   const native = codex && sessionId.startsWith('cx-');
   const [access, setAccess] = useState('');
@@ -475,10 +475,16 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     }
   };
 
+  const confirmGoal = (text: string) => {
+    const content = native && goalConfirmation(text);
+    return !content || modal.confirm({ title: '确认 Goal 操作', content, okText: '确认发送', cancelText: '取消' });
+  };
+
   /** 立即发送：先停下 Claude 正在做的事（这一轮和后台任务），确认停了再发这条消息。 */
   const sendNow = async () => {
     const text = draft.trim();
     if ((!text && !attachments.length) || !ready || uploading) return;
+    if (native && !await confirmGoal(text)) return;
     const plain = ({ path, name, size, mimeType }: Pending) => ({ path, name, size, mimeType });
     const options: SendOptions = {
       ...prefs,
@@ -505,6 +511,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     if (state.running || state.queuePosition != null || state.background.length > 0) return interject();
     const text = draft.trim();
     if ((!text && !attachments.length) || !ready || uploading) return;
+    if (native && !await confirmGoal(text)) return;
     const plain = ({ path, name, size, mimeType }: Pending) => ({ path, name, size, mimeType });
     const options: SendOptions = {
       ...prefs,
@@ -557,6 +564,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       {codex && panel && (
         <CodexSession native={native} accessLabel={access} restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
           hasDraft={!!draft.trim() || !!attachments.length || uploading > 0} onClose={() => setPanel(undefined)}
+          onDraft={(text) => { setPanel(undefined); setDraft(text); }}
           onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />
       )}
       <div className="chat-body">
@@ -638,8 +646,8 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
         <div className="composer-box">
           {native && <div className="native-codex-strip">
             <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : '工作区沙箱'}</span>
-            {!busy && !draft && ['/plan ', '/review', '/goal '].map((cmd) =>
-              <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim()}</button>)}
+            {!busy && !draft && <div className="native-commands">{['/plan ', '/review', '/goal --budget 30000 '].map((cmd) =>
+              <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim().split(' ')[0]}</button>)}</div>}
             {conn.policy?.files && !!patch && <>
               <button type="button" onClick={() => setShowPatch(true)}>查看差异</button>
               <Modal title="Codex 最近一轮报告的差异" open={showPatch} onCancel={() => setShowPatch(false)}

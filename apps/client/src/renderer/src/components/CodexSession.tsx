@@ -2,17 +2,17 @@ import { BranchesOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Alert, Button, Modal, Radio, Tag } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import type { CodexGoalResult, CodexGoalStatus, SendOptions } from '@shared/types';
-import { codexAccess, type CodexAccess, type CodexPanel } from '@shared/codex';
+import { codexAccess, goalDrafts, type CodexAccess, type CodexPanel } from '@shared/codex';
 import { cleanError } from '../util';
 
 const statusLabel: Record<CodexGoalStatus, string> = {
   active: '进行中', paused: '已暂停', blocked: '受阻', usageLimited: '用量受限', budgetLimited: '预算已用完', complete: '已完成',
 };
 
-function GoalDetail({ result }: { result: CodexGoalResult }) {
+function GoalDetail({ result, native }: { result: CodexGoalResult; native: boolean }) {
   if (!result.ready) return <p>对话还没有生成 Codex 线程。请在第一轮消息保存后再查。</p>;
   const goal = result.goal;
-  if (!goal) return <p>当前对话未设置目标。可以发送“请创建 Goal，完成……”来指定目标。</p>;
+  if (!goal) return <p>当前对话未设置目标。{native ? '点下方按钮填写目标和预算。' : '可以发送“请创建 Goal，完成……”来指定目标。'}</p>;
   const { timeUsedSeconds: seconds, tokensUsed, tokenBudget } = goal;
   return (
     <div className="codex-goal">
@@ -34,13 +34,14 @@ interface Props {
   hasDraft: boolean;
   prefs: SendOptions;
   usage?: { used?: number; total?: number };
+  onDraft(command: string): void;
   onAccess(value: CodexAccess): void;
   onFork(id: string): void;
   onClose(): void;
 }
 
 /** 由桌面、安卓及网页共用。只在用户查询时读取目标，不后台轮询。 */
-export function CodexSession({ sessionId, section, busy, online, native, accessLabel, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose }: Props) {
+export function CodexSession({ sessionId, section, busy, online, native, accessLabel, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose, onDraft }: Props) {
   const [goal, setGoal] = useState<CodexGoalResult>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState<'goal' | 'fork'>();
@@ -88,7 +89,7 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
           <strong>原生 Codex · VPS 项目目录</strong>
           <p>{accessLabel ? (busy ? '本轮' : '上轮') + accessLabel + '。' : ''}普通任务请求工作区写入，计划和审阅请求只读。{restricted ? '管理员已禁止提权。' : '如需超出沙箱的操作，支持逐次命令审批。'}</p>
           <p><code>/plan 任务</code> 规划一轮，<code>/review</code> 审阅未提交改动，<code>/compact</code> 压缩。</p>
-          <p><code>/goal --budget 30000 目标</code> 设置并启动目标。Codex 可能自动续跑多轮，建议保留预算。空闲时用 <code>/goal pause</code>、<code>/goal resume</code> 或 <code>/goal clear</code>。运行时可点停止，随后查询目标状态。</p>
+          <p><code>/goal --budget 30000 目标</code> 会启动任务并可能自动续跑多轮。改写目标可能保留用量，开启独立目标前可先清除旧目标。运行中请先停止再操作。</p>
         </section> : <section>
           <div className="codex-row">
             <strong>下次发送的权限</strong>
@@ -106,7 +107,12 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
               {goal ? '刷新目标' : '查询目标'}
             </Button>
           </div>
-          {goal ? <GoalDetail result={goal} /> : <p>按需读取 Codex 已保存的目标，不发送聊天消息。</p>}
+          {goal ? <GoalDetail result={goal} native={native} /> : <p>按需读取 Codex 已保存的目标，不发送聊天消息。</p>}
+          {native && goal && !busy && !hasDraft && <div className="goal-drafts">
+            <span>填入草稿</span>
+            {goalDrafts(goal.goal?.status).map(({ label, command }) =>
+              <Button key={label} size="small" disabled={!online || !!pending} onClick={() => onDraft(command)}>{label}</Button>)}
+          </div>}
         </section>
         <section>
           <strong>分叉对话</strong>

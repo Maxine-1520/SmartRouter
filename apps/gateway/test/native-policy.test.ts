@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { accessRequest, verifiedAccess } from '../src/native-access.js';
 import { NativeApprovals } from '../src/native-approvals.js';
-import { parseCommand } from '../src/native-commands.js';
+import { goalCommand, parseCommand } from '../src/native-commands.js';
 import type { NativeFrame as Frame } from '../src/codex-channel.js';
 
 const root = resolve('test');
@@ -66,6 +66,14 @@ describe('Native session policy', () => {
       expect(rpc.reply).toHaveBeenCalledWith(5, { decision: 'decline' });
       expect(rpc.reply).toHaveBeenCalledTimes(2);
     } finally { approvals.clear(); vi.useRealTimers(); }
+  });
+
+  it('will not start when the server drops the user budget and requests a pause', async () => {
+    const { rpc } = harness();
+    rpc.request.mockResolvedValueOnce({ goal: { threadId: 'id', status: 'active', objective: '复现', tokenBudget: null } })
+      .mockResolvedValueOnce({});
+    await expect(goalCommand(rpc, 'id', parseCommand('/goal --budget 1000 复现'))).rejects.toThrow('预算');
+    expect(rpc.request).toHaveBeenLastCalledWith('thread/goal/set', { threadId: 'id', origin: 'user', status: 'paused' });
   });
 
   it('limits control commands to exact slash names and validated budgets', () => {

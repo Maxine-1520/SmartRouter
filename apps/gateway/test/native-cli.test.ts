@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
+import { checkEditorTransport } from './native-editor.js';
 import { NativeCodex } from '../src/native-codex.js';
 import { withCodexAppServer } from '../src/codex-rpc.js';
 import { CodexSessions } from '../src/codex-sessions.js';
@@ -18,18 +19,39 @@ const bin = process.env.SMARTROUTER_TEST_CODEX;
 describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
   it('原生启动、恢复、Goal、压缩、分叉和历史，模型请求只走本地', async () => {
     const requests: number[] = [];
+    let hold = false;
+    let ask = true;
+    let sawAnswer = false;
+    let responseText = '本地固定响应';
     const server = createServer((req, res) => {
-      req.resume();
+      const buffers: Buffer[] = [];
+      req.on('data', (buf: Buffer) => buffers.push(buf));
       req.once('end', () => {
-        if (req.url !== '/v1/responses' || requests.length > 8) { res.writeHead(404); return res.end(); }
+        if (req.url !== '/v1/responses' || requests.length > 14) { res.writeHead(404); return res.end(); }
         requests.push(Date.now());
+        const payload = Buffer.concat(buffers).toString('utf8');
+        if (payload.includes('function_call_output') && payload.includes('基线')) sawAnswer = true;
         const id = randomUUID();
-        const output = { id: 'msg' + id, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '本地固定响应' }] };
+        const output = { id: 'msg' + id, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: responseText }] };
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         const emit = (type: string, fields: NativeFrame) => res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, ...fields }) + '\n\n');
         emit('response.created', { response: { id, status: 'in_progress' } });
+        // 保持模型流打开，确保网关插话和停止到达同一个正在执行的真实轮次。
+        if (hold) return;
+        if (ask) {
+          ask = false;
+          const question = { header: '实验', id: 'experiment', question: '先复核哪个结果？', options: [
+            { label: '基线', description: '先复现基线' }, { label: '消融', description: '先复现消融' },
+          ] };
+          const call = { type: 'function_call', id: 'fc_' + id, call_id: 'call_' + id, name: 'request_user_input',
+            arguments: JSON.stringify({ questions: [question] }), status: 'completed' };
+          emit('response.output_item.added', { output_index: 0, item: { ...call, status: 'in_progress', arguments: '' } });
+          emit('response.output_item.done', { output_index: 0, item: call });
+          emit('response.completed', { response: { id, status: 'completed', output: [call], usage: { input_tokens: 4, output_tokens: 5, total_tokens: 9 } } });
+          return res.end();
+        }
         emit('response.output_item.added', { output_index: 0, item: { ...output, status: 'in_progress', content: [] } });
-        emit('response.output_text.delta', { output_index: 0, content_index: 0, item_id: output.id, delta: '本地固定响应' });
+        emit('response.output_text.delta', { output_index: 0, content_index: 0, item_id: output.id, delta: responseText });
         emit('response.output_item.done', { output_index: 0, item: output });
         emit('response.completed', { response: { id, status: 'completed', output: [output], usage: { input_tokens: 4, output_tokens: 5, total_tokens: 9 } } });
         res.end();
@@ -80,6 +102,9 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       expect(frames.filter((f) => f.kind === 'complete')).toHaveLength(1);
     };
     try {
+      await checkEditorTransport(lab, bin!, home, url);
+      expect(sawAnswer).toBe(true);
+      requests.length = 0;
       const session = native.create(id, project);
       await turn(session.id, '/plan 准备测试');
       expect(session.access).toBe('readOnly');
@@ -90,14 +115,21 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       expect(await tools.run(key, session.id, 'goal')).toMatchObject({ ready: true, goal: { objective: '联调', tokenBudget: 12, status: 'budgetLimited' } });
       expect(requests.length).toBeGreaterThanOrEqual(3);
       expect(requests.length).toBeLessThan(8);
+      // 改写目标文本仍会沿用原计数。先清掉达到预算的旧目标，再开始新的独立目标。
+      await turn(session.id, '/goal clear');
       // 在未加载的同一测试线程设置一个 active 目标，再用网关暂停。不能为控制指令恢复线程。
       await withCodexAppServer([bin!], home, true, (call) => call('thread/goal/set',
-        { threadId: saved, origin: 'user', objective: '待暂停的测试目标', tokenBudget: 1250, status: 'active' }));
+        { threadId: saved, origin: 'user', objective: '待暂停的测试目标', tokenBudget: 12, status: 'active' }));
       const before = requests.length;
       await turn(session.id, '/goal pause');
       expect(await tools.run(key, session.id, 'goal')).toMatchObject({ goal: { status: 'paused' } });
-      await turn(session.id, '/goal clear');
       expect(requests.length).toBe(before);
+      await turn(session.id, '/goal resume');
+      expect(requests.length).toBeGreaterThan(before);
+      expect(await tools.run(key, session.id, 'goal')).toMatchObject({ goal: { objective: '待暂停的测试目标', status: 'budgetLimited' } });
+      const resumed = requests.length;
+      await turn(session.id, '/goal clear');
+      expect(requests.length).toBe(resumed);
       expect(await tools.run(key, session.id, 'goal')).toMatchObject({ goal: null });
       await turn(session.id, '/compact');
       expect(frames.some((f) => (f.compact as NativeFrame)?.phase === 'done')).toBe(true);
@@ -107,8 +139,26 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       await turn(branch.sessionId, '分支消息');
       expect((await native.history(session, 100, 0)).total).toBe(n);
       expect((await native.history(native.get(branch.sessionId)!, 100, 0)).total).toBeGreaterThan(n);
+      responseText = JSON.stringify({ findings: [], overall_correctness: 'patch is correct',
+        overall_explanation: '离线审阅成功', overall_confidence_score: 0.9 });
+      await turn(branch.sessionId, '/review 复核本项目的实验记录');
+      expect(native.get(branch.sessionId)?.access).toBe('readOnly');
+      expect(frames.some((f) => f.role === 'assistant' && String(f.content).includes('离线审阅成功')), JSON.stringify(frames)).toBe(true);
+      hold = true;
+      const prev = requests.length;
+      const pending = turn(branch.sessionId, '等待补充');
+      await vi.waitFor(() => expect(requests.length).toBeGreaterThan(prev), { timeout: 8000 });
+      expect(await native.steer(branch.sessionId, 'foreign', '不是我的会话')).toBe(false);
+      expect(await native.steer(branch.sessionId, id, '同轮补充')).toBe(true);
+      expect(native.cancel(branch.sessionId)).toBe(true);
+      await pending;
+      expect(frames.some((f) => f.kind === 'complete' && f.aborted)).toBe(true);
+      const end = await native.history(native.get(branch.sessionId)!, 100, 0);
+      expect(end.messages.some((f) => f.content === '同轮补充')).toBe(true);
+      expect(end.messages.some((f) => f.content === '不是我的会话')).toBe(false);
     } finally {
       native.close();
+      server.closeAllConnections();
       server.close();
       vi.unstubAllEnvs();
       // Windows 需要等子进程完成退出，否则工作目录仍被占用。

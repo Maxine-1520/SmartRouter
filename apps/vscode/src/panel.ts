@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { applyFrame, emptyChat, fromHistory, addUserMessage } from '../../client/src/shared/chat';
-import { codexPanelFor } from '../../client/src/shared/codex';
+import { codexPanelFor, goalDrafts, goalConfirmation } from '../../client/src/shared/codex';
 import type { Frame, CodexGoalResult, HistoryPage, ModelOption, SendOptions } from '../../client/src/shared/types';
 import { GatewayHttpError, type GatewayClient } from '../../client/src/main/gateway';
 import { id, safeLabel } from './common';
@@ -175,7 +175,7 @@ export class ChatPanel implements vscode.Disposable {
     const { ready, goal } = await this.client.http<CodexGoalResult>('GET', this.route + '/codex/goal', undefined, 30_000);
     const text = !ready ? '还未生成 Codex 线程。' : !goal ? '还未设置 Goal。'
       : goal.status + ' · ' + goal.tokensUsed + (goal.tokenBudget ? ' / ' + goal.tokenBudget : '') + ' tokens · ' + goal.timeUsedSeconds + ' 秒\n' + goal.objective;
-    this.post({ kind: 'notice', text });
+    this.post({ kind: 'notice', text, drafts: this.native && !this.state.running && !this.pending && !this.state.queuePosition ? goalDrafts(goal?.status) : undefined });
   }
 
   async fork() {
@@ -237,8 +237,9 @@ export class ChatPanel implements vscode.Disposable {
         const model = this.models.find((x) => x.value === m.model);
         const effort = model?.effort?.values?.find((x) => x.value === m.effort)?.value;
         const options: SendOptions = { model: model?.value, effort, permissionMode: 'acceptEdits' };
-        if (this.native && /^\/goal\s+/.test(text) && !/^\/goal\s+pause$/.test(text)) {
-          const ok = await vscode.window.showWarningMessage(text === '/goal clear' ? '清除这个会话的目标？' : '这会设置或恢复目标，Codex 可能自动运行多轮。未指定预算时建议先添加 --budget。', { modal: true }, '确认');
+        const confirmation = this.native && goalConfirmation(text);
+        if (confirmation) {
+          const ok = await vscode.window.showWarningMessage(confirmation, { modal: true }, '确认');
           if (!ok || !this.online() || this.pending || this.state.running !== isSteer) return;
         }
         const mid = isSteer ? this.client.interject(this.session, text) : this.client.send(this.session, text, options);

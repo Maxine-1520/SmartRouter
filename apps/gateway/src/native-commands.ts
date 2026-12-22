@@ -41,7 +41,13 @@ export async function goalCommand(rpc: NativeChannel, threadId: string, command:
     const { objective, tokenBudget } = command;
     const reply = await rpc.request('thread/goal/set', { ...params, objective, tokenBudget: tokenBudget ?? null, status: 'active' });
     const g = reply.goal as Frame;
-    if (g?.threadId !== threadId || g.objective !== objective || g.status !== 'active') throw new NativeInputError('未能确认目标，未启动任务。');
+    if (g?.threadId !== threadId || g.objective !== objective || g.status !== 'active' ||
+        (tokenBudget !== undefined && g.tokenBudget !== tokenBudget)) {
+      if (g?.threadId === threadId && g.status === 'active') {
+        await rpc.request('thread/goal/set', { ...params, status: 'paused' }).catch(() => undefined);
+      }
+      throw new NativeInputError('目标或预算与请求不符，未发起新轮次。请用 /goal 核对保存状态。');
+    }
     return { text: objective };
   }
   const g = (await rpc.request('thread/goal/get', { threadId })).goal as Frame;
@@ -53,7 +59,13 @@ export async function goalCommand(rpc: NativeChannel, threadId: string, command:
   if (g.status === 'complete') return { message: '目标已完成。如需继续，请设置新目标。' };
   const status = command.kind === 'pause' ? 'paused' : 'active';
   const reply = (await rpc.request('thread/goal/set', { ...params, status })).goal as Frame;
-  if (reply?.threadId !== threadId || reply.status !== status) throw new NativeInputError('目标状态未确认，请重新查询。');
+  if (reply?.threadId !== threadId || reply.status !== status || (status === 'active' &&
+      (reply.objective !== g.objective || reply.tokenBudget !== g.tokenBudget))) {
+    if (reply?.threadId === threadId && reply.status === 'active') {
+      await rpc.request('thread/goal/set', { ...params, status: 'paused' }).catch(() => undefined);
+    }
+    throw new NativeInputError('目标、状态或预算未确认，请重新查询。');
+  }
   return status === 'paused' ? { message: '目标已暂停。' } : { text: '请继续完成当前已保存的 Goal。\n\n' + g.objective };
 }
 

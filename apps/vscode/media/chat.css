@@ -19,7 +19,8 @@ button:disabled { cursor: default; opacity: .5; }
 select { background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); max-width: 42%; }
 #notice, #requests, #plan { background: var(--vscode-textBlockQuote-background); border-left: 2px solid var(--accent); max-height: 25vh; overflow: auto; padding: 8px 12px; overflow-wrap: anywhere; }
 #notice { white-space: pre-wrap; }
-#notice button { float: right; }
+#notice > button { float: right; }
+.goal-drafts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 #requests:empty { display: none; }
 #requests button + button { margin-left: 8px; }
 main { overflow-y: auto; flex: 1; min-height: 0; padding: 6px clamp(12px, 3vw, 36px) 18px; }
