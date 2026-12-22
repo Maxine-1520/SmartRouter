@@ -5,7 +5,7 @@ import { connect, type Socket } from 'node:net';
 import { gunzip } from 'node:zlib';
 import WebSocket from 'ws';
 import type { ConnState, Frame, SendOptions } from '../shared/types';
-import { ConnectionPolicy, POLICY_MISMATCH } from '../shared/key-policy';
+import { ConnectionPolicy, executionChanged, interruptedSend, POLICY_MISMATCH } from '../shared/key-policy';
 import { LETSENCRYPT_ROOTS } from './roots';
 import type { Ticket } from './ticket';
 
@@ -320,7 +320,13 @@ export class GatewayClient extends EventEmitter {
 
   private onFrame(frame: Frame) {
     if (frame.kind === 'cf_hello' || frame.kind === 'cf_policy') {
+      const previous = this.permissions.current;
       if (!this.permissions.accept(frame, this.ticket.id, this.surface === 'vscode')) return this.stop(POLICY_MISMATCH);
+      if (executionChanged(previous, this.permissions.current)) {
+        const pending = [...this.outbox.values()];
+        this.outbox.clear();
+        for (const item of pending) this.emit('frame', interruptedSend(item.frame));
+      }
       if (frame.kind === 'cf_hello' || !this.permissions.current?.host) {
         this.hostPort = undefined;
         this.hostHello = undefined;

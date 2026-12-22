@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConnectionPolicy, validKeyPolicy } from '../src/shared/key-policy';
+import { ConnectionPolicy, executionChanged, validKeyPolicy } from '../src/shared/key-policy';
 import { codexAccess, codexPanelFor, goalConfirmation, goalDrafts } from '../src/shared/codex';
 
 describe('Codex 会话入口', () => {
@@ -16,6 +16,11 @@ describe('Codex 会话入口', () => {
     for (const patch of [{ files: '1' }, { host: true }, { native: false }, { codexWorkspaceOnly: false }]) {
       expect(validKeyPolicy({ ...policy, ...patch })).toBe(false);
     }
+    expect(validKeyPolicy({ ...policy, restrictReads: true })).toBe(true);
+    expect(validKeyPolicy({ ...policy, restrictReads: true, nativeOnly: false })).toBe(false);
+    expect(validKeyPolicy({ ...policy, restrictReads: 'yes' })).toBe(false);
+    expect(executionChanged({ ...policy, restrictReads: true }, policy)).toBe(true);
+    expect(executionChanged({ ...policy, files: false }, policy)).toBe(false);
     expect(gate.current).toEqual(policy);
   });
   it('只对完整的 Codex 查询和分叉命令打开本地界面', () => {

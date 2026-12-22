@@ -32,18 +32,25 @@ export interface KeyPolicy {
   native: boolean;
   /** 受限模式仅开放本 Key 的原生线程。 */
   nativeOnly?: boolean;
+  /** 为沙箱命令请求最小系统读取和单个项目访问。依赖 Codex 命名权限配置。 */
+  restrictReads?: boolean;
 }
 
 const LEGACY_POLICY: KeyPolicy = { codexWorkspaceOnly: false, host: true, files: false, native: false };
 
 export function policyOf(key: Pick<KeyRecord, 'policy'>): KeyPolicy {
-  if (key.policy?.nativeOnly) return { nativeOnly: true, host: false, native: true, codexWorkspaceOnly: true, files: key.policy.files === true };
+  if (key.policy?.nativeOnly || key.policy?.restrictReads) return {
+    nativeOnly: true, host: false, native: true, codexWorkspaceOnly: true, files: key.policy.files === true,
+    ...(key.policy.restrictReads ? { restrictReads: true } : {}),
+  };
   return { ...(key.policy ?? LEGACY_POLICY) };
 }
 
 function parsePolicy(value: unknown): KeyPolicy {
   const fields = Object.keys(LEGACY_POLICY);
-  if (value && typeof value === 'object' && Object.hasOwn(value, 'nativeOnly')) fields.push('nativeOnly');
+  if (value && typeof value === 'object') {
+    for (const k of ['nativeOnly', 'restrictReads']) if (Object.hasOwn(value, k)) fields.push(k);
+  }
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       Object.keys(value).length !== fields.length ||
       fields.some((k) => typeof (value as Record<string, unknown>)[k] !== 'boolean')) {
@@ -53,6 +60,7 @@ function parsePolicy(value: unknown): KeyPolicy {
   if (policy.nativeOnly && (!policy.native || policy.host || !policy.codexWorkspaceOnly)) {
     throw new Error('仅原生模式要求开启原生 Codex、限制在工作区并关闭本机回连');
   }
+  if (policy.restrictReads && !policy.nativeOnly) throw new Error('限制项目外读取需要启用仅原生模式');
   return { ...policy };
 }
 

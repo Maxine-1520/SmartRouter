@@ -113,17 +113,21 @@ export class CodexSessions {
       const threadId = source.threadId;
       if (!launcher || !threadId) throw new UpstreamError(409, '尚无可复制的原生对话', 'FORK_UNAVAILABLE');
       const root = await managedRoot(config.workRoot, source.keyId, project);
+      const restricted = () => !!policyOf(this.ctx.state.byId(source.keyId)).restrictReads;
+      const restrictReads = restricted();
       try {
         const next = await withCodexAppServer(launcher, config.codexHome ?? join(homedir(), '.codex'), !!config.codexHome, async (call) => {
           await checkThread(call, threadId, root);
           verify();
-          const request = accessRequest(root, true, true);
+          if (restricted() !== restrictReads) throw new NotFound('项目');
+          const request = accessRequest(root, true, true, restrictReads);
           const result = await call('thread/fork', { ...request, threadId, excludeTurns: true, deferGoalContinuation: true }) as { thread?: { id?: string; cwd?: string } };
           const nextId = result?.thread?.id;
           if (!nextId || nextId === threadId || result.thread?.cwd !== root || !verifiedAccess(request, result)) throw new Error('invalid fork');
           return nextId;
         }, 16_000, true);
         verify();
+        if (restricted() !== restrictReads) throw new NotFound('项目');
         return { sessionId: native.create(source.keyId, project, { source, threadId: next }).id };
       } catch {
         throw new UpstreamError(502, '原生分叉未确认，请检查会话列表。', 'FORK_UNCONFIRMED');

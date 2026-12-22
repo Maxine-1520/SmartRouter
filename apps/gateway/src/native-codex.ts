@@ -25,6 +25,7 @@ interface Run {
   rpc?: NativeChannel;
   approvals?: NativeApprovals;
   started: boolean;
+  restrictReads: boolean;
   firstTurn: Promise<void>;
   ready(): void;
   turnId?: string;
@@ -60,7 +61,7 @@ export class NativeCodex extends NativeHistory {
   private authorized(run: Run): boolean {
     const key = this.cfg.state.byDigest(run.key.digest);
     return !!key && key.id === run.session.keyId && key.projects.includes(run.session.projectPath) &&
-      policyOf(key).native && !providerDenied(key, 'codex') && !run.session.archived;
+      policyOf(key).native && !!policyOf(key).restrictReads === run.restrictReads && !providerDenied(key, 'codex') && !run.session.archived;
   }
 
   private live(run: Run) { return this.runs.get(run.session.id) === run; }
@@ -103,11 +104,13 @@ export class NativeCodex extends NativeHistory {
     if (!session || session.keyId !== key.id || this.runs.has(id)) return false;
     let ready!: () => void;
     const firstTurn = new Promise<void>((resolve) => { ready = resolve; });
-    const run: Run = { key, session, ready, firstTurn, started: false, canceling: false, compact: false, compacted: false,
+    const run: Run = { key, session, ready, firstTurn, restrictReads: !!policyOf(key).restrictReads, started: false, canceling: false, compact: false, compacted: false,
       nextSeq: 0, dropped: 0, replay: [], replayBytes: 0 };
     this.runs.set(id, run);
     void this.start(run, display, options).catch((err) => {
-      this.finish(run, err instanceof NativeInputError ? err.message : 'Codex 原生操作失败，请检查服务器版本、登录状态与项目目录。');
+      this.finish(run, err instanceof NativeInputError ? err.message :
+        run.restrictReads && !run.started ? '受限线程未能启动，请检查 Codex 版本、登录和系统沙箱对命名权限配置的支持。'
+          : 'Codex 原生操作失败，请检查服务器版本、登录状态与项目目录。');
     });
     return true;
   }
@@ -119,8 +122,9 @@ export class NativeCodex extends NativeHistory {
   private async start(run: Run, display: string, options: Frame) {
     const { session: s } = run;
     const command = parseCommand(display);
-    if (command.kind !== 'turn' && command.kind !== 'plan' &&
-        ['images', 'files', 'attachments'].some((k) => items(options[k]).length)) throw new NativeInputError('此指令不接受附件，请分开发送。');
+    if ((run.restrictReads || (command.kind !== 'turn' && command.kind !== 'plan')) &&
+        ['images', 'files', 'attachments'].some((k) => items(options[k]).length)) throw new NativeInputError(
+      run.restrictReads ? '限制项目外读取时不接受附件，请使用文本或选区。' : '此指令不接受附件，请分开发送。');
     if (['compact', 'pause', 'resume', 'clear', 'status'].includes(command.kind) && !s.threadId) {
       throw new NativeInputError('该对话尚未建立原生线程。');
     }
@@ -160,7 +164,7 @@ export class NativeCodex extends NativeHistory {
       }
     }
     this.requireLive(run);
-    const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly);
+    const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads);
     const model = typeof options.model === 'string' ? options.model : undefined;
     const settings = { ...request, model, developerInstructions: serverGuidance() };
     const result = original
@@ -178,7 +182,7 @@ export class NativeCodex extends NativeHistory {
     run.model = trim(result.model) || model;
     if (!s.title) s.title = display.replace(/\s+/g, ' ').trim().slice(0, 64) || '原生 Codex';
     this.save(s);
-    this.emit(run, { kind: 'cf_codex_access', access, approval: policy, model: run.model });
+    this.emit(run, { kind: 'cf_codex_access', access, approval: policy, model: run.model, restrictReads: run.restrictReads });
     this.entry(run, { kind: 'text', role: 'user', content: display, images: options.images, files: options.files });
     this.emit(run, { kind: 'session_upserted' }, false);
     run.started = true;

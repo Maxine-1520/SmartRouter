@@ -32,6 +32,35 @@ describe('Native session policy', () => {
     expect(verifiedAccess(accessRequest(root, false, true), res)).toBeUndefined();
   });
 
+  it('checks the requested permission profile on every restricted turn, without a legacy fallback', () => {
+    for (const readOnly of [true, false]) {
+      const request = accessRequest(root, readOnly, false, true);
+      if (!('permissions' in request)) throw new Error('未构造命名权限配置');
+      const name = request.permissions;
+      const parent = readOnly ? ':read-only' : ':workspace';
+      expect(name).toMatch(/^sr-[0-9a-f-]+$/);
+      expect(accessRequest(root, readOnly, true, true)).not.toHaveProperty('permissions', name);
+      expect(request).not.toHaveProperty('sandbox');
+      expect(request.config.sandbox_workspace_write).toBeUndefined();
+      expect(request.config.permissions?.[name]).toMatchObject({
+        extends: parent, filesystem: { ':root': 'deny', ':minimal': 'read', ':tmpdir': 'deny', ':slash_tmp': 'deny' },
+        network: { enabled: false },
+      });
+      if (readOnly) expect(request.config.permissions?.[name]?.filesystem).toMatchObject({ ':workspace_roots': { '.': 'read' } });
+      expect(request.approvalPolicy).toBe('never');
+      const activePermissionProfile = { id: name, extends: parent };
+      const write = { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true };
+      const res = { ...request, activePermissionProfile, sandbox: { type: 'readOnly', networkAccess: false } };
+      expect(verifiedAccess(request, res)?.access).toBe('readOnly');
+      expect(verifiedAccess(request, { ...res, sandbox: write })?.access).toBe(readOnly ? undefined : 'workspaceWrite');
+      for (const patch of [{ activePermissionProfile: null }, { activePermissionProfile: { id: 'other', extends: parent } },
+        { activePermissionProfile: { id: name, extends: ':danger-full-access' } }, { approvalPolicy: 'on-request' },
+        { sandbox: { type: 'externalSandbox', networkAccess: false } }]) {
+        expect(verifiedAccess(request, { ...res, ...patch })).toBeUndefined();
+      }
+    }
+  });
+
   it('declines opaque changes, secret questions, unsupported command scopes and misleading or oversized content', () => {
     const { rpc, approvals } = harness();
     const base = { command: 'echo sample', cwd: root };

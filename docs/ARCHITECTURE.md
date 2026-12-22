@@ -44,7 +44,7 @@ tools/           图标生成
 
 - 兼容会话延续 CloudCLI 的应用会话与原生线程映射，`codex-sessions.ts` 只暴露当前 Key 可操作的 Goal 查询和空闲分叉。
 - 原生对话使用 `cx-` 应用 ID。`native-codex.ts` 持有活动轮次，`codex-channel.ts` 管理 stdio，`native-access.ts` 核对权限，`native-approvals.ts` 处理一次性请求。`native-history.ts` 单独保存用户可见记录。插话由 `turn/steer` 定向送达，停止由 `turn/interrupt` 处理。
-- `ownership.ts` 检查当前项目与会话归属。`session-policy.ts` 限制发送参数。`project-files.ts` 提供单目录浏览和小型 UTF-8 文本读取。`nativeOnly` 连接不订阅 CloudCLI 聊天，保留项目索引和模型等公共依赖。
+- `ownership.ts` 检查当前项目与会话归属。`session-policy.ts` 限制发送参数。`project-files.ts` 提供单目录浏览和小型 UTF-8 文本读取。`nativeOnly` 连接不订阅 CloudCLI 聊天，保留项目索引和模型等公共依赖。可再选 `restrictReads` 让 `native-access.ts` 请求和检查独立命名权限配置，只为命令开放当前工作区及必要系统读取。没有确认时停止。
 - VS Code 使用独立的伴随连接，不登记 SSH 主机。退出 VS Code 和手机断线一样，服务端运行可能继续。下文的插话钩子、定时消息和 Claude 进程停止兜底只描述兼容路径。
 
 ## 可靠性设计

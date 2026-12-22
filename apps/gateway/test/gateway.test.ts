@@ -271,9 +271,12 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     cwd = m.params.cwd;
     threadId = m.method === 'thread/resume' ? m.params.threadId : uid();
     fs.writeFileSync(path.join(home,threadId),cwd);
-    return send({id:m.id,result:{thread:{id:threadId,cwd},cwd,model:'mock',approvalPolicy:m.params.approvalPolicy,
+    const named = m.params.permissions;
+    const profile = named && m.params.config?.permissions?.[named];
+    const activePermissionProfile = profile ? {id:named,extends:profile.extends} : null;
+    return send({id:m.id,result:{thread:{id:threadId,cwd},cwd,activePermissionProfile,model:'mock',approvalPolicy:m.params.approvalPolicy,
       approvalsReviewer:m.params.approvalsReviewer,runtimeWorkspaceRoots:m.params.runtimeWorkspaceRoots,
-      sandbox:{type:m.params.sandbox==='read-only'?'readOnly':'workspaceWrite',networkAccess:false,
+      sandbox:{type:m.params.sandbox==='read-only'||profile?.extends===':read-only'?'readOnly':'workspaceWrite',networkAccess:false,
         writableRoots:[],excludeTmpdirEnvVar:true,excludeSlashTmp:true}}});
   }
   if (m.method === 'turn/start' || m.method === 'review/start' || m.method === 'thread/compact/start') {
@@ -806,6 +809,44 @@ describe('gateway', () => {
     } finally {
       proceed();
       spy.mockRestore();
+      peer.ws.close();
+      gateway.manage({ op: 'keys.update', id, revoked: true });
+      gateway.manage({ op: 'keys.delete', id });
+    }
+  });
+
+  it('requires the named permission profile on new turns, resume and fork, and rejects shared uploads', async () => {
+    const secret = 'J'.repeat(43);
+    const { id } = gateway.state.issue(digestOf(secret), 'named');
+    const policy = { host: false, nativeOnly: true, native: true, codexWorkspaceOnly: true, files: false, restrictReads: true };
+    const update = (value: unknown) => gateway.manage({ op: 'keys.update', id, policy: value });
+    expect(() => update({ ...policy, nativeOnly: false })).toThrow('仅原生');
+    expect(() => update({ ...policy, restrictReads: 1 })).toThrow('布尔');
+    update(policy);
+    const project = (await api(secret, 'POST', '/v1/projects', { name: 'profile-test' })).body.project;
+    const { sessionId } = (await api(secret, 'POST', '/v1/codex/sessions', { projectId: project.projectId })).body;
+    const peer = await client(secret, 'vscode');
+    try {
+      expect((await peer.next((f) => f.kind === 'cf_hello')).policy).toEqual(policy);
+      expect((await api(secret, 'POST', '/v1/assets?name=test', { example: true })).status).toBe(403);
+      const send = (text: string, options = {}) => peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content: text, options, clientMessageId: text }));
+      send('asset', { images: [{ path: 'other' }] });
+      await peer.next((f) => f.code === 'ASSETS_DISABLED');
+      for (const [text, access] of [['/plan plan', 'readOnly'], ['experiment', 'workspaceWrite']] as const) {
+        peer.frames.length = 0;
+        send(text, { permissionMode: 'bypassPermissions' });
+        expect(await peer.next((f) => f.kind === 'cf_codex_access')).toMatchObject({ access, restrictReads: true, approval: 'never' });
+        await peer.next((f) => f.kind === 'complete');
+      }
+      expect((await api(secret, 'POST', '/v1/sessions/' + sessionId + '/codex/fork', {})).body.sessionId).toMatch(/^cx-/);
+      peer.frames.length = 0;
+      send('hold');
+      await peer.next((f) => f.kind === 'cf_codex_turn');
+      const closed = new Promise<number>((done) => peer.ws.once('close', done));
+      update({ ...policy, restrictReads: false });
+      expect(await closed).toBe(1012);
+      await vi.waitFor(() => expect(gateway.admission.isActive(sessionId)).toBe(false));
+    } finally {
       peer.ws.close();
       gateway.manage({ op: 'keys.update', id, revoked: true });
       gateway.manage({ op: 'keys.delete', id });

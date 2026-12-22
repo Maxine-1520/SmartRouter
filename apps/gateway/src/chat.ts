@@ -122,7 +122,7 @@ export class ChatHub {
 
   /** 撤销时立即断掉所有终端。关闭本机控制时终止现有隧道并让客户端重取策略。 */
   policyChanged(key: KeyRecord, reconnect: boolean, restrict = false) {
-    if (key.revokedAt || restrict) this.stopKey(key.id, key.revokedAt ? 'Key 已撤销' : '切换到仅原生模式');
+    if (key.revokedAt || restrict) this.stopKey(key.id, key.revokedAt ? 'Key 已撤销' : '原生会话访问策略已变化');
     for (const b of this.bridges) {
       if (b.key.id !== key.id) continue;
       if (key.revokedAt || reconnect) {
@@ -724,6 +724,10 @@ class Bridge implements TunnelPeer {
       else signature = undefined;
     }
 
+    if (policy.restrictReads && ['files', 'attachments', 'images'].some((k) => {
+      const items = (frame.options as Frame | null)?.[k];
+      return Array.isArray(items) && items.length > 0;
+    })) return this.reject(frame, 'ASSETS_DISABLED', '此 Key 已限制项目外读取，请移除附件后重发。');
     const options = sessionOptions(this.key, provider, frame.options, ctx.uploads);
     const outbound: Frame = { ...frame, content, options };
     {
@@ -746,7 +750,7 @@ class Bridge implements TunnelPeer {
         const current = ctx.state.byDigest(this.key.digest);
         if (!current || !projectPath || !current.projects.includes(projectPath) || providerDenied(current, provider) ||
             (!native && policyOf(current).nativeOnly) ||
-            (native && (!policyOf(current).native || native.archived)) ||
+            (native && (!policyOf(current).native || native.archived || !!policy.restrictReads !== !!policyOf(current).restrictReads)) ||
             (host && (!policyOf(current).host || (provider === 'codex' && policyOf(current).codexWorkspaceOnly))) ||
             (host && (folder !== ctx.state.folderOf(keyId, projectPath) || host !== current.host))) {
           queueMicrotask(() => ctx.admission.release(sessionId));

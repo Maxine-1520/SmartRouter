@@ -251,11 +251,17 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
               <Checkbox checked={!!editing.policy.nativeOnly} onChange={(e) => setEditing({ id: editing.id,
                 policy: e.target.checked
                   ? { nativeOnly: true, host: false, native: true, files: editing.policy.files, codexWorkspaceOnly: true }
-                  : { ...editing.policy, nativeOnly: false },
+                  : { ...editing.policy, nativeOnly: false, restrictReads: undefined },
               })}>仅限原生 Codex，隐藏兼容会话与服务器额度</Checkbox>
               {editing.policy.nativeOnly && <Alert type="info" showIcon
                 message="仅显示本 Key 创建的托管项目和原生对话。请另外确保已开通 Codex。"
                 description="切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。" />}
+              {editing.policy.nativeOnly && <Checkbox checked={!!editing.policy.restrictReads}
+                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined } })}>
+                限制命令读取项目外文件（实验性）
+              </Checkbox>}
+              {editing.policy.restrictReads && <Alert type="info" showIcon message="仅请求项目和必要系统文件，禁用上传附件。"
+                description="依赖 Codex 命名权限配置和系统沙箱。无法确认时拒绝执行。切换将停止任务并断开连接。此项不隔离模型、插件或服务账号。" />}
               {([
                 ['codexWorkspaceOnly', '强制 Codex 仅写工作区，禁止提权审批'],
                 ['host', '允许客户端登记本机 SSH 回连'],

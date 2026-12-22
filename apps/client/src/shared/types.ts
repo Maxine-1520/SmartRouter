@@ -25,6 +25,8 @@ export interface KeyPolicy {
   native: boolean;
   /** 受限模式仅开放本 Key 的原生线程。 */
   nativeOnly?: boolean;
+  /** 为沙箱命令请求最小系统读取和单个项目访问。依赖 Codex 命名权限配置。 */
+  restrictReads?: boolean;
 }
 
 export interface ConnState {

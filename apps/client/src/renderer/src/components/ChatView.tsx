@@ -261,7 +261,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
         if (frame.kind === 'cf_codex_access') {
           setPatch('');
           setShowPatch(false);
-          setAccess(frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批');
+          setAccess((frame.restrictReads ? '限制读取 · ' : '') + (frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批'));
           setSteps([]);
         }
         if (frame.kind === 'cf_codex_plan' && Array.isArray(frame.plan)) setSteps(frame.plan);
@@ -397,8 +397,10 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     }
   };
 
+  const outsideFilesDisabled = !!conn.policy?.restrictReads;
   /** 上传一组本机文件（粘贴或拖入）。图片在本地生成预览。 */
   const uploadFiles = async (files: File[]) => {
+    if (outsideFilesDisabled) { message.warning('已限制项目外读取，请粘贴文本。'); return; }
     for (const file of files.slice(0, 10)) {
       if (file.size > 10 * 1024 * 1024) {
         message.warning(`${file.name || '附件'} 超过 10 MB，无法上传`);
@@ -421,6 +423,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
    * 在相册或文件选择里直接返回不会留下一个一直转圈的"上传中"。电脑版选文件的对话框本身是模态的，照旧一开始就显示。
    */
   const upload = async (pick: (onUpload: () => void) => Promise<Array<Attachment & { preview?: string }>>) => {
+    if (outsideFilesDisabled) { message.warning('已限制项目外读取，请粘贴文本。'); return; }
     let counted = false;
     const begin = () => {
       if (counted) return;
@@ -645,7 +648,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       <div className="composer">
         <div className="composer-box">
           {native && <div className="native-codex-strip">
-            <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : '工作区沙箱'}</span>
+            <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : outsideFilesDisabled ? '限制读取 · 仅文本' : '工作区沙箱'}</span>
             {!busy && !draft && <div className="native-commands">{['/plan ', '/review', '/goal --budget 30000 '].map((cmd) =>
               <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim().split(' ')[0]}</button>)}</div>}
             {conn.policy?.files && !!patch && <>
@@ -741,19 +744,21 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
             )}
             {mobile && <div className="composer-selects">{selects}</div>}
             <div className="composer-tools">
-              <IconTip title={cf.api.pickImages ? '发送文件' : '添加图片或文件（也可以直接粘贴或拖进来）'}>
-                <Button size="small" type="text" icon={<PaperClipOutlined />} disabled={!ready} onClick={() => void pickFiles()} />
-              </IconTip>
-              {cf.api.pickImages && (
-                <IconTip title="从相册选图片">
-                  <Button size="small" type="text" icon={<PictureOutlined />} disabled={!ready} onClick={() => void addPhotos(cf.api.pickImages)} />
+              {outsideFilesDisabled ? <IconTip title="已限制项目外读取，附件上传已关闭"><span>限文本</span></IconTip> : <>
+                <IconTip title={cf.api.pickImages ? '发送文件' : '添加图片或文件（也可以直接粘贴或拖进来）'}>
+                  <Button size="small" type="text" icon={<PaperClipOutlined />} disabled={!ready} onClick={() => void pickFiles()} />
                 </IconTip>
-              )}
-              {cf.api.capturePhoto && (
-                <IconTip title="拍照">
-                  <Button size="small" type="text" icon={<CameraOutlined />} disabled={!ready} onClick={() => void addPhotos(cf.api.capturePhoto)} />
-                </IconTip>
-              )}
+                {cf.api.pickImages && (
+                  <IconTip title="从相册选图片">
+                    <Button size="small" type="text" icon={<PictureOutlined />} disabled={!ready} onClick={() => void addPhotos(cf.api.pickImages)} />
+                  </IconTip>
+                )}
+                {cf.api.capturePhoto && (
+                  <IconTip title="拍照">
+                    <Button size="small" type="text" icon={<CameraOutlined />} disabled={!ready} onClick={() => void addPhotos(cf.api.capturePhoto)} />
+                  </IconTip>
+                )}
+              </>}
               {/* Antigravity 对话由网关直接驱动，暂不支持定时消息 */}
               {!agy && !native && (
                 <SchedulePicker

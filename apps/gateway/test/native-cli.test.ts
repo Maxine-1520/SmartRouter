@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
 import { checkEditorTransport } from './native-editor.js';
 import { NativeCodex } from '../src/native-codex.js';
-import { withCodexAppServer } from '../src/codex-rpc.js';
+import { CodexRpcError, withCodexAppServer } from '../src/codex-rpc.js';
+import { accessRequest, verifiedAccess } from '../src/native-access.js';
 import { CodexSessions } from '../src/codex-sessions.js';
 import { GatewayState, digestOf } from '../src/state.js';
 import { Ownership } from '../src/ownership.js';
@@ -102,6 +103,21 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       expect(frames.filter((f) => f.kind === 'complete')).toHaveLength(1);
     };
     try {
+      // 不请求模型。支持精细读取限制时必须回报匹配的配置。Windows 非特权沙箱应明确拒绝，不能回退。
+      for (const readOnly of [true, false]) {
+        const requested = accessRequest(project, readOnly, true, true);
+        try {
+          const response = await withCodexAppServer([bin!], home, true, (call) =>
+            call('thread/start', { ...requested, ephemeral: true }), 16_000, true);
+          const confirmed = verifiedAccess(requested, response as NativeFrame);
+          expect(confirmed?.approval).toBe('never');
+          if (readOnly) expect(confirmed?.access).toBe('readOnly');
+        } catch (err) {
+          if (process.platform !== 'win32' || !(err instanceof CodexRpcError)) throw err;
+          expect(err.rpcMessage).toMatch(/windows.*cannot enforce split filesystem read restrictions/i);
+        }
+      }
+      expect(requests).toHaveLength(0);
       await checkEditorTransport(lab, bin!, home, url);
       expect(sawAnswer).toBe(true);
       requests.length = 0;

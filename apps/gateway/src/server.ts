@@ -626,6 +626,7 @@ export class Gateway {
       return json(res, 200, await this.quota.refresh());
     }
     if (method === 'POST' && path === '/v1/assets') {
+      if (policyOf(key).restrictReads) throw new UpstreamError(403, '此 Key 已限制项目外读取，请直接发送文本或选区。', 'ASSETS_DISABLED');
       // 原始字节上传：文件名与类型放在查询参数里，单个文件最多 10 MB（与 CloudCLI 一致）
       const name = (url.searchParams.get('name') ?? 'file').slice(0, 200) || 'file';
       const type = (url.searchParams.get('type') ?? 'application/octet-stream').slice(0, 100);
@@ -639,6 +640,7 @@ export class Gateway {
       if (!size) throw new UpstreamError(400, '附件为空', 'EMPTY');
       const isImage = /^image\/(png|jpeg|gif|webp)$/.test(type) && size <= 5 * 1024 * 1024;
       if (!this.state.byDigest(key.digest)) throw new NotFound('附件');
+      if (policyOf(key).restrictReads) throw new UpstreamError(403, '此 Key 已限制项目外读取，请直接发送文本或选区。', 'ASSETS_DISABLED');
       const data = Buffer.concat(chunks);
       const [record] = await this.cloud.upload(isImage ? 'images' : 'files', name, type, data);
       if (!record) throw new UpstreamError(502, '上传没有返回结果', 'UPLOAD_FAILED');
@@ -957,8 +959,9 @@ export class Gateway {
         if (key.revokedAt || request.policy !== undefined || request.providers !== undefined) {
           this.invalidateReads(id);
           const after = policyOf(key);
-          this.hub.policyChanged(key, before.host !== after.host || !!before.nativeOnly !== !!after.nativeOnly,
-            !before.nativeOnly && !!after.nativeOnly);
+          const changeReads = !!before.restrictReads !== !!after.restrictReads;
+          this.hub.policyChanged(key, changeReads || before.host !== after.host || !!before.nativeOnly !== !!after.nativeOnly,
+            changeReads || (!before.nativeOnly && !!after.nativeOnly));
         }
         return key;
       }

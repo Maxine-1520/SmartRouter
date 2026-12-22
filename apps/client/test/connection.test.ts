@@ -98,6 +98,33 @@ describe('trusting the gateway', () => {
     }
   }, 15_000);
 
+  it('restores an unconfirmed send when the new policy widens access', async () => {
+    const sent: string[] = [];
+    let handshakes = 0;
+    const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {
+      wss.on('connection', (ws) => {
+        const first = ++handshakes === 1;
+        ws.on('message', (raw) => sent.push(String(raw)));
+        ws.send(JSON.stringify({ kind: 'cf_hello', keyId, policy: { ...policy, host: false, nativeOnly: true, restrictReads: first } }));
+        if (first) ws.close();
+      });
+    });
+    const c = new GatewayClient(parseTicket(ticket('https://127.0.0.1:' + port)), [ROOT], 'vscode');
+    let mid = '';
+    try {
+      const restored = new Promise<Frame>((done) => c.on('frame', (f) => { if (f.code === 'ACCESS_CHANGED') done(f); }));
+      c.on('state', (s) => {
+        if (s.status === 'reconnecting' && !mid && !s.outbox) mid = c.send('test-session', '等待核对', {});
+      });
+      c.start();
+      expect(await restored).toMatchObject({ kind: 'protocol_error', clientMessageId: mid, sessionId: 'test-session' });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(c.state().outbox).toBe(0);
+      expect(c.state().status).toBe('connected');
+      expect(sent.map((s) => JSON.parse(s).type)).toEqual(['chat.subscribe']);
+    } finally { c.stop(); }
+  });
+
   it('does not register SSH after the gateway disables host control', async () => {
     const sent: string[] = [];
     const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {

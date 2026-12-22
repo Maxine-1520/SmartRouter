@@ -112,7 +112,7 @@ export class ChatPanel implements vscode.Disposable {
     }
     if (frame.kind === 'cf_codex_access') {
       this.diff = '';
-      this.access = frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批';
+      this.access = (frame.restrictReads ? '限制读取 · ' : '') + (frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批');
     }
     if (frame.kind === 'cf_codex_plan') this.plan = frame.plan;
     if (frame.kind === 'complete') this.plan = [];
