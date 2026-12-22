@@ -33,6 +33,34 @@ const me = (port: number, roots?: string[]) =>
   );
 
 describe('trusting the gateway', () => {
+  it('connects the editor as a companion and never registers a local SSH host', async () => {
+    const messages: string[] = [];
+    let url = '';
+    const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {
+      wss.on('connection', (ws, req) => {
+        url = req.url ?? '';
+        ws.on('message', (raw) => messages.push(JSON.parse(String(raw)).type));
+        ws.send(JSON.stringify({ kind: 'cf_hello', host: { publicKey: 'placeholder' }, policy: { files: false, host: true } }));
+      });
+    });
+    const c = new GatewayClient(parseTicket(ticket('https://127.0.0.1:' + port)), [ROOT], 'vscode');
+    let host = false;
+    const policies: unknown[] = [];
+    c.on('frame', (f) => { if (f.kind === 'cf_policy') policies.push(f.policy); });
+    c.on('host-hello', () => { host = true; });
+    try {
+      const connected = new Promise<void>((done) => c.on('state', (s) => { if (s.status === 'connected') done(); }));
+      c.start();
+      await connected;
+      c.registerHost({ port: 0, username: 'local', hostname: 'test', hostKey: 'test' });
+      c.watch('test-session');
+      await new Promise((r) => setTimeout(r, 100));
+      expect(url).toBe('/v1/ws?client=vscode');
+      expect(host).toBe(false);
+      expect(policies).toEqual([{ files: false, host: true }]);
+      expect(messages).toEqual(['chat.subscribe']);
+    } finally { c.stop(); }
+  });
   it('accepts a certificate from the trusted root issued for the key\'s IP', async () => {
     const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'));
     expect(await me(port, [ROOT])).toBe('ok');

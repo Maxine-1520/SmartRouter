@@ -223,9 +223,9 @@ async function api(secret: string, method: string, path: string, body?: unknown)
   return { status: res.status, body: (await res.json()) as Record<string, any> };
 }
 
-function client(secret: string, mobile = false): Promise<{ ws: WebSocket; frames: Frame[]; next(pred: (f: Frame) => boolean, ms?: number): Promise<Frame> }> {
+function client(secret: string, mobile: boolean | 'vscode' = false): Promise<{ ws: WebSocket; frames: Frame[]; next(pred: (f: Frame) => boolean, ms?: number): Promise<Frame> }> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(base.replace('https', 'wss') + '/v1/ws' + (mobile ? '?client=mobile' : ''), { headers: { authorization: 'Bearer ' + secret } });
+    const ws = new WebSocket(base.replace('https', 'wss') + '/v1/ws' + (mobile === 'vscode' ? '?client=vscode' : mobile ? '?client=mobile' : ''), { headers: { authorization: 'Bearer ' + secret } });
     const frames: Frame[] = [];
     const waiters: Array<{ pred: (f: Frame) => boolean; resolve: (f: Frame) => void }> = [];
     ws.on('message', (raw, isBinary) => {
@@ -1247,7 +1247,7 @@ describe('gateway', () => {
     expect(JSON.parse(plain.body).messages).toHaveLength(3);
   });
 
-  it('allows one computer per key (the newest wins) while phones are unlimited', async () => {
+  it('allows a single desktop and concurrent phone and VS Code connections without sharing host registration', async () => {
     const first = await client(secretA);
     await first.next((f) => f.kind === 'cf_hello');
     const kicked = new Promise<number>((r) => first.ws.once('close', (code) => r(code)));
@@ -1257,8 +1257,13 @@ describe('gateway', () => {
     const phone = await client(secretA, true);
     await phone.next((f) => f.kind === 'cf_hello');
     await new Promise((r) => setTimeout(r, 200));
+    const editor = await client(secretA, 'vscode');
+    expect((await editor.next((f) => f.kind === 'cf_hello')).host).toBeUndefined();
+    editor.ws.send(JSON.stringify({ type: 'cf.host.register', username: 'test', hostname: 'PC', hostKey: 'test' }));
+    await editor.next((f) => f.code === 'HOST_DISABLED');
     expect(second.ws.readyState).toBe(WebSocket.OPEN);
     expect(phone.ws.readyState).toBe(WebSocket.OPEN);
+    editor.ws.close();
     second.ws.close();
     phone.ws.close();
   });

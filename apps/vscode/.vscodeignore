@@ -1,0 +1,7 @@
+**/*
+!dist/**
+dist/LICENSE.txt
+!media/**
+!package.json
+!README.md
+!LICENSE.txt

@@ -1,0 +1,215 @@
+{
+  "name": "smartrouter-workbench",
+  "displayName": "SmartRouter 研究工作台",
+  "description": "在 VS Code 中访问 SmartRouter 项目、Codex 对话与远程文本文件。",
+  "publisher": "smartrouter-local",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "categories": [
+    "Other"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "main": "./dist/extension.cjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node scripts/build.mjs",
+    "vscode:prepublish": "node scripts/build.mjs",
+    "package": "pnpm dlx @vscode/vsce@3.6.2 package --no-dependencies --no-yarn --allow-missing-repository --out release/smartrouter-workbench.vsix"
+  },
+  "dependencies": {
+    "ws": "^8.18.3",
+    "markdown-it": "^14.1.1",
+    "katex": "^0.16.45"
+  },
+  "devDependencies": {
+    "@types/vscode": "1.96.0",
+    "@types/ws": "^8.18.1",
+    "@types/node": "^22.20.7",
+    "@types/markdown-it": "^14.1.2",
+    "esbuild": "^0.25.12",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "smartrouter.connect",
+        "category": "SmartRouter",
+        "title": "连接或切换 Key",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "smartrouter.disconnect",
+        "category": "SmartRouter",
+        "title": "断开并忘记 Key",
+        "icon": "$(sign-out)"
+      },
+      {
+        "command": "smartrouter.refresh",
+        "category": "SmartRouter",
+        "title": "刷新项目",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "smartrouter.project",
+        "category": "SmartRouter",
+        "title": "新建 VPS 项目",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "smartrouter.start",
+        "category": "SmartRouter",
+        "title": "新建 Codex 对话",
+        "icon": "$(add)"
+      },
+      {
+        "command": "smartrouter.chat",
+        "category": "SmartRouter",
+        "title": "打开 Codex 对话",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "smartrouter.inspect",
+        "category": "SmartRouter",
+        "title": "查看 VPS 文件",
+        "icon": "$(file-text)"
+      },
+      {
+        "command": "smartrouter.compare",
+        "category": "SmartRouter",
+        "title": "对比 VPS 文件与本机文件",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "smartrouter.selection",
+        "category": "SmartRouter",
+        "title": "将选区添加到对话草稿",
+        "icon": "$(quote)"
+      },
+      {
+        "command": "smartrouter.more",
+        "category": "SmartRouter",
+        "title": "加载更早的会话",
+        "icon": "$(ellipsis)"
+      },
+      {
+        "command": "smartrouter.goal",
+        "category": "SmartRouter",
+        "title": "查询当前 Goal",
+        "icon": "$(target)"
+      },
+      {
+        "command": "smartrouter.fork",
+        "category": "SmartRouter",
+        "title": "分叉当前对话",
+        "icon": "$(git-branch)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "smartrouter",
+          "title": "SmartRouter",
+          "icon": "media/mark.svg"
+        }
+      ]
+    },
+    "views": {
+      "smartrouter": [
+        {
+          "id": "smartrouter.projects",
+          "name": "项目与 Codex",
+          "contextualTitle": "SmartRouter"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "smartrouter.projects",
+        "contents": "连接网关，查看项目与对话。\n[使用 SmartRouter Key 连接](command:smartrouter.connect)",
+        "when": "!smartrouter.connected"
+      },
+      {
+        "view": "smartrouter.projects",
+        "contents": "当前 Key 还没有项目。\n[新建 VPS 项目](command:smartrouter.project)",
+        "when": "smartrouter.connected"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "smartrouter.connect",
+          "when": "view == smartrouter.projects",
+          "group": "navigation@1"
+        },
+        {
+          "command": "smartrouter.project",
+          "when": "view == smartrouter.projects && smartrouter.connected",
+          "group": "navigation@2"
+        },
+        {
+          "command": "smartrouter.refresh",
+          "when": "view == smartrouter.projects && smartrouter.connected",
+          "group": "navigation@3"
+        },
+        {
+          "command": "smartrouter.disconnect",
+          "when": "view == smartrouter.projects && smartrouter.connected",
+          "group": "account"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "smartrouter.start",
+          "when": "view == smartrouter.projects && viewItem == project",
+          "group": "inline@1"
+        },
+        {
+          "command": "smartrouter.compare",
+          "when": "view == smartrouter.projects && viewItem == file",
+          "group": "inline@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "smartrouter.selection",
+          "when": "editorHasSelection && smartrouter.connected && isWorkspaceTrusted",
+          "group": "navigation@99"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "smartrouter.chat",
+          "when": "false"
+        },
+        {
+          "command": "smartrouter.inspect",
+          "when": "false"
+        },
+        {
+          "command": "smartrouter.compare",
+          "when": "false"
+        },
+        {
+          "command": "smartrouter.more",
+          "when": "false"
+        }
+      ]
+    }
+  }
+}

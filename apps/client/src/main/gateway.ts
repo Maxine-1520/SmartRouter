@@ -56,6 +56,7 @@ export class GatewayClient extends EventEmitter {
     readonly ticket: Ticket,
     /** 受信根证书（测试时换成测试根证书） */
     private readonly roots: string[] = LETSENCRYPT_ROOTS,
+    private readonly surface: 'desktop' | 'vscode' = 'desktop',
   ) {
     super();
   }
@@ -249,7 +250,7 @@ export class GatewayClient extends EventEmitter {
     this.setStatus(this.attempts === 0 && this.status !== 'reconnecting' ? 'connecting' : 'reconnecting', this.lastError);
     clearTimeout(this.retryTimer);
     this.dropSocket(); // 任何时候本机只保留一条连接
-    const ws = new WebSocket(this.ticket.origin.replace(/^https/, 'wss') + '/v1/ws', {
+    const ws = new WebSocket(this.ticket.origin.replace(/^https/, 'wss') + (this.surface === 'vscode' ? '/v1/ws?client=vscode' : '/v1/ws'), {
       headers: { authorization: 'Bearer ' + this.ticket.secret },
       handshakeTimeout: 15_000,
       ...this.tls(),
@@ -317,13 +318,16 @@ export class GatewayClient extends EventEmitter {
   private onFrame(frame: Frame) {
     if (frame.kind === 'cf_hello') {
       this.attempts = 0;
+      // 重连后也应立即收回已撤销的文件浏览和本机控制权限。
+      if (frame.policy) this.emit('frame', { kind: 'cf_policy', policy: frame.policy });
       this.setStatus('connected');
       this.resubscribe();
       for (const item of this.outbox.values()) this.raw(item.frame);
       // 每次（重）连都重新登记本机远程控制：由主进程确认 sshd 就绪后调用 registerHost
-      this.emit('host-hello', frame.host);
+      if (this.surface === 'desktop' && (frame.policy as { host?: boolean } | undefined)?.host !== false) this.emit('host-hello', frame.host);
       return;
     }
+    if (this.surface === 'vscode' && frame.kind?.startsWith('cf_tunnel_')) return;
     if (frame.kind === 'cf_tunnel_open' && typeof frame.streamId === 'string') return this.openStream(frame.streamId);
     if (frame.kind === 'cf_tunnel_close' && typeof frame.streamId === 'string') return void this.streams.get(frame.streamId)?.end();
     if (frame.kind === 'cf_host_ready') this.emit('host-ready', frame);
@@ -348,6 +352,7 @@ export class GatewayClient extends EventEmitter {
   }
 
   registerHost(host: { port: number; username: string; hostname: string; hostKey: string }) {
+    if (this.surface !== 'desktop') return;
     this.hostPort = host.port;
     this.raw({ type: 'cf.host.register', username: host.username, hostname: host.hostname, hostKey: host.hostKey });
   }
