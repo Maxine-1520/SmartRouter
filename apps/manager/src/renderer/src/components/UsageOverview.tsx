@@ -1,4 +1,4 @@
-import { ClaudeFilled, GeminiFilled, OpenAIOutlined } from '@ant-design/icons';
+import { OpenAIOutlined } from '@ant-design/icons';
 import { Alert, Card, Empty, Modal, Segmented, Space, Spin, Tag, Tooltip, Typography } from 'antd';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { GatewayUsageView, ServerView, UsageTotals } from '@shared/types';
@@ -13,7 +13,6 @@ const pct = (v: number) => (v >= 0.995 ? '100%' : v > 0 && v < 0.001 ? '<0.1%' :
 const SERIES = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17'];
 const OTHER = '#bfbfbf';
 
-type Provider = 'claude' | 'codex' | 'agy';
 type ModelRow = UsageTotals & { model: string; priced: boolean };
 type Basis = 'cost' | 'tokens';
 
@@ -23,13 +22,13 @@ interface Row {
   error?: string;
 }
 
-const models = (data: GatewayUsageView | undefined, p: Provider): ModelRow[] => (p === 'claude' ? data?.byModel : p === 'codex' ? data?.codex?.byModel : data?.agy?.byModel) ?? [];
+const models = (data: GatewayUsageView | undefined): ModelRow[] => data?.codex?.byModel ?? [];
 
-/** 每个服务商下，按全部服务器的总费用（同价再按 token）给模型排序，前几个分到固定颜色。 */
-function colorMap(rows: Row[], p: Provider): Map<string, string> {
+/** 各服务器使用统一的模型配色。 */
+function colorMap(rows: Row[]): Map<string, string> {
   const sum = new Map<string, { cost: number; tokens: number }>();
   for (const r of rows)
-    for (const m of models(r.data, p)) {
+    for (const m of models(r.data)) {
       const s = sum.get(m.model) ?? { cost: 0, tokens: 0 };
       s.cost += m.costCny;
       s.tokens += all(m);
@@ -39,7 +38,7 @@ function colorMap(rows: Row[], p: Provider): Map<string, string> {
   return new Map(order.slice(0, SERIES.length).map((m, i) => [m, SERIES[i]!]));
 }
 
-/** 全部服务器的用量构成：每台服务器分 Claude Code、Codex 和 Antigravity，看各模型的占比和缓存命中（按官方 API 标准价，1 美元 = 7 元）。 */
+/** 所有服务器的 Codex 用量与缓存命中率。 */
 export function UsageOverview({ open, servers, onClose }: { open: boolean; servers: ServerView[]; onClose(): void }) {
   const [days, setDays] = useState(30);
   const [basis, setBasis] = useState<Basis>('cost');
@@ -58,11 +57,11 @@ export function UsageOverview({ open, servers, onClose }: { open: boolean; serve
       );
     }
   }, [open, days]);
-  const cost = (d?: GatewayUsageView) => (d ? d.totals.costCny + (d.codex?.totals.costCny ?? 0) + (d.agy?.totals.costCny ?? 0) : 0);
-  const todayCost = (d?: GatewayUsageView) => (d ? d.today.costCny + (d.codex?.today.costCny ?? 0) + (d.agy?.today.costCny ?? 0) : 0);
+  const cost = (d?: GatewayUsageView) => d?.codex?.totals.costCny ?? 0;
+  const todayCost = (d?: GatewayUsageView) => d?.codex?.today.costCny ?? 0;
   const total = rows.reduce((s, r) => s + cost(r.data), 0);
   const today = rows.reduce((s, r) => s + todayCost(r.data), 0);
-  const colors = { claude: colorMap(rows, 'claude'), codex: colorMap(rows, 'codex'), agy: colorMap(rows, 'agy') };
+  const colors = colorMap(rows);
   return (
     <Modal open={open} title="用量统计（全部服务器）" onCancel={onClose} footer={null} width={1120} destroyOnHidden>
       <Space style={{ marginBottom: 12 }} size="large" wrap>
@@ -85,21 +84,12 @@ export function UsageOverview({ open, servers, onClose }: { open: boolean; serve
               <Spin size="small" />
             ) : (
               <div className="uo-providers">
-                <ProviderBlock name="Claude Code" icon={<ClaudeFilled style={{ color: '#d97757' }} />} totals={r.data.totals} byModel={r.data.byModel} colors={colors.claude} basis={basis} />
                 {r.data.codex ? (
-                  <ProviderBlock name="Codex" icon={<OpenAIOutlined />} totals={r.data.codex.totals} byModel={r.data.codex.byModel ?? []} colors={colors.codex} basis={basis} />
+                  <ProviderBlock name="Codex" icon={<OpenAIOutlined />} totals={r.data.codex.totals} byModel={r.data.codex.byModel ?? []} colors={colors} basis={basis} />
                 ) : (
                   <div className="uo-provider">
                     <div className="uo-head"><OpenAIOutlined /> <b>Codex</b></div>
                     <Typography.Text type="secondary">网关更新后才能统计 Codex</Typography.Text>
-                  </div>
-                )}
-                {r.data.agy ? (
-                  <ProviderBlock name="Antigravity" icon={<GeminiFilled style={{ color: '#4a8af4' }} />} totals={r.data.agy.totals} byModel={r.data.agy.byModel ?? []} colors={colors.agy} basis={basis} />
-                ) : (
-                  <div className="uo-provider">
-                    <div className="uo-head"><GeminiFilled style={{ color: '#4a8af4' }} /> <b>Antigravity</b></div>
-                    <Typography.Text type="secondary">网关更新到 0.35.0 后才能统计 Antigravity</Typography.Text>
                   </div>
                 )}
               </div>
@@ -112,13 +102,13 @@ export function UsageOverview({ open, servers, onClose }: { open: boolean; serve
         style={{ marginTop: 12 }}
         type="info"
         showIcon
-        message="Claude 按 Anthropic、Codex 按 OpenAI 的官方 API 标准价折算，Antigravity 里的 Gemini 模型按 Google、Claude 模型按 Anthropic 的价格，汇率固定 1 美元 = 7 元。只统计划给各 Key 的项目；实际用的是订阅，并不按此计费。缓存命中率 = 缓存读 ÷ 全部输入（输入 + 缓存读 + 缓存写）。联网搜索、图片生成按次计费、没有 token，只在按费用占比时出现。"
+        message="按 OpenAI API 标准价估算，汇率固定为 1 美元兑 7 元。仅统计分配给各 Key 的项目。订阅实际费用以账单为准。缓存命中率为缓存读取量占全部输入的比例。"
       />
     </Modal>
   );
 }
 
-/** 一个服务商（Claude Code、Codex 或 Antigravity）在一台服务器上的用量：总数、缓存命中率、各模型占比。 */
+/** 单台服务器的 Codex 用量。 */
 function ProviderBlock({ name, icon, totals, byModel, colors, basis }: { name: string; icon: ReactNode; totals: UsageTotals; byModel: ModelRow[]; colors: Map<string, string>; basis: Basis }) {
   const head = (
     <div className="uo-head">

@@ -19,22 +19,23 @@ export interface KeyRecord {
   host?: HostRecord;
   /** 已用额度归零的时间：用量统计只算这之后的记录（对话记录本身不删） */
   usageResetAt?: number;
-  /** 能用的对话类型（0.31.0 起由管理端设置）；没有这一项 = 全都能用（以前签发的 Key） */
+  /** 未指定表示兼容旧版不受限的 Key；空数组表示管理员尚未开放 Codex。 */
   providers?: Provider[];
+  /** 显式选择仅在 VPS 上工作的项目；未绑定文件夹的旧记录不会被自动转换。 */
+  serverOnlyProjects?: string[];
 }
 
-export type Provider = 'claude' | 'codex' | 'agy';
-export const PROVIDERS: Provider[] = ['claude', 'codex', 'agy'];
-const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' };
+export type Provider = 'codex';
+const PROVIDERS: Provider[] = ['codex'];
 
 /** 这把 Key 能用的对话类型。 */
 export function providersOf(key: Pick<KeyRecord, 'providers'>): Provider[] {
-  return key.providers ? PROVIDERS.filter((p) => key.providers!.includes(p)) : [...PROVIDERS];
+  return key.providers === undefined || (Array.isArray(key.providers) && key.providers.includes('codex')) ? ['codex'] : [];
 }
 
 /** 不允许时给出原因（客户端直接显示），允许时返回 undefined。 */
-export function providerDenied(key: Pick<KeyRecord, 'providers'>, provider: Provider): string | undefined {
-  return providersOf(key).includes(provider) ? undefined : `这把 Key 没有开通 ${PROVIDER_LABEL[provider]}，请联系管理员`;
+export function providerDenied(key: Pick<KeyRecord, 'providers'>): string | undefined {
+  return providersOf(key).length ? undefined : '这把 Key 没有开通 Codex，请联系管理员';
 }
 
 export interface HostRecord {
@@ -52,18 +53,13 @@ const HOST_PORT_MAX = 47999;
 const MAX_CONTEXTS = 5000;
 
 export interface Limits {
-  /** 整台服务器同时运行的 Claude 对话数（字段名沿用 0.27.0 以前的整机并发） */
+  /** 兼容旧管理端的总量字段，与下面的 Codex 限额始终一致。 */
   total: number;
-  /** 单个 Key 同时运行的 Claude 对话数 */
   perKey: number;
-  /** 整台服务器同时运行的 Codex 对话数（0.28.0 起与 Claude 分开算） */
+  /** 整台服务器同时运行的 Codex 对话数 */
   codexTotal: number;
   /** 单个 Key 同时运行的 Codex 对话数 */
   codexPerKey: number;
-  /** 整台服务器同时运行的 Antigravity 对话数（0.35.0 起） */
-  agyTotal: number;
-  /** 单个 Key 同时运行的 Antigravity 对话数 */
-  agyPerKey: number;
   /** 排队上限 */
   queue: number;
 }
@@ -72,6 +68,8 @@ interface StateFile {
   version: 1;
   keys: KeyRecord[];
   limits: Limits;
+  /** 独立聊天目录归属于项目本身。移交给另一把 Key 后仍不能改绑本机。 */
+  standaloneProjects?: Record<string, string | null>;
   /** 会话 → 最近一次注入的本机说明签名；签名变化时下一条消息重新注入 */
   contexts?: Record<string, string>;
 }
@@ -89,7 +87,7 @@ export function validFolder(value: unknown): string {
   return folder;
 }
 
-export const DEFAULT_LIMITS: Limits = { total: 4, perKey: 1, codexTotal: 4, codexPerKey: 1, agyTotal: 4, agyPerKey: 1, queue: 12 };
+export const DEFAULT_LIMITS: Limits = { total: 4, perKey: 1, codexTotal: 4, codexPerKey: 1, queue: 12 };
 
 export function digestOf(secret: string): string {
   return createHash('sha256').update(secret).digest('hex');
@@ -122,11 +120,12 @@ export class GatewayState {
     this.data = existsSync(this.path)
       ? (JSON.parse(readFileSync(this.path, 'utf8')) as StateFile)
       : { version: 1, keys: [], limits: { ...DEFAULT_LIMITS } };
-    // 0.27.0 以前只有一组并发数（Claude、Codex 合算）：升级后 Codex 先沿用同样的数值；0.35.0 新增的 Antigravity 也一样
+    // 老网关可能存有多组独立并发数、授权列表。优先沿用原 Codex 限额，绝不扩大一把 Key 的权限。
     const stored: Partial<Limits> = this.data.limits ?? {};
-    const total = stored.total ?? DEFAULT_LIMITS.total;
-    const perKey = stored.perKey ?? DEFAULT_LIMITS.perKey;
-    this.data.limits = { ...DEFAULT_LIMITS, codexTotal: total, codexPerKey: perKey, agyTotal: total, agyPerKey: perKey, ...stored };
+    const total = stored.codexTotal ?? stored.total ?? DEFAULT_LIMITS.codexTotal;
+    const perKey = stored.codexPerKey ?? stored.perKey ?? DEFAULT_LIMITS.codexPerKey;
+    this.data.limits = { total, perKey, codexTotal: total, codexPerKey: perKey, queue: stored.queue ?? DEFAULT_LIMITS.queue };
+    for (const k of this.data.keys) k.providers = providersOf(k);
   }
 
   private save() {
@@ -138,11 +137,9 @@ export class GatewayState {
   }
 
   setLimits(next: Partial<Limits>): Limits {
-    const merged = { ...this.data.limits };
-    for (const name of Object.keys(DEFAULT_LIMITS) as Array<keyof Limits>) {
-      const value = next[name];
-      if (value !== undefined) merged[name] = value;
-    }
+    const total = next.codexTotal ?? next.total ?? this.data.limits.codexTotal;
+    const perKey = next.codexPerKey ?? next.perKey ?? this.data.limits.codexPerKey;
+    const merged = { total, perKey, codexTotal: total, codexPerKey: perKey, queue: next.queue ?? this.data.limits.queue };
     for (const [name, value] of Object.entries(merged)) {
       if (!Number.isInteger(value) || value < (name === 'queue' ? 0 : 1) || value > 1000) throw new Error(`限额 ${name} 无效`);
     }
@@ -176,7 +173,7 @@ export class GatewayState {
     const existing = this.data.keys.find((k) => k.digest === digest);
     if (existing) return { ...existing };
     if (this.data.keys.length >= 500) throw new Error('Key 数量已达上限');
-    const record: KeyRecord = { id: digest.slice(0, 16), digest, note, createdAt: Date.now(), revokedAt: null, lastUsedAt: null, projects: [] };
+    const record: KeyRecord = { id: digest.slice(0, 16), digest, note, createdAt: Date.now(), revokedAt: null, lastUsedAt: null, projects: [], providers: ['codex'] };
     this.data.keys.push(record);
     this.save();
     return { ...record };
@@ -184,15 +181,13 @@ export class GatewayState {
 
   update(id: string, patch: { note?: string; revoked?: boolean; providers?: unknown }): KeyRecord {
     const key = this.byId(id);
-    if (patch.note !== undefined) {
-      if (patch.note.length > 120) throw new Error('备注最多 120 字');
-      key.note = patch.note;
-    }
+    if (patch.note !== undefined && patch.note.length > 120) throw new Error('备注最多 120 字');
     if (patch.providers !== undefined) {
       const list = patch.providers;
-      if (!Array.isArray(list) || list.some((p) => !PROVIDERS.includes(p as Provider))) throw new Error('对话类型无效');
+      if (!Array.isArray(list) || list.some((p) => !PROVIDERS.includes(p as Provider))) throw new Error('仅支持 Codex');
       key.providers = PROVIDERS.filter((p) => list.includes(p));
     }
+    if (patch.note !== undefined) key.note = patch.note;
     if (patch.revoked !== undefined) key.revokedAt = patch.revoked ? (key.revokedAt ?? Date.now()) : null;
     this.save();
     return { ...key };
@@ -215,11 +210,14 @@ export class GatewayState {
   }
 
   /** 把项目划归某把 Key。一个项目同一时间只属于一把 Key。 */
-  assignProject(id: string, path: string): KeyRecord {
+  assignProject(id: string, path: string, mode?: 'serverOnly' | 'standalone'): KeyRecord {
     const key = this.byId(id);
     const owner = this.ownerOfProject(path);
     if (owner && owner.id !== id) throw new Error(`该项目已属于 Key ${owner.id}`);
+    if (mode && owner) throw new Error('不能将已有项目改为新项目');
     if (!key.projects.includes(path)) key.projects.push(path);
+    if (mode === 'standalone') (this.data.standaloneProjects ??= {})[path] = null;
+    if (mode === 'serverOnly') key.serverOnlyProjects = [...new Set([...(key.serverOnlyProjects ?? []), path])];
     this.save();
     return { ...key };
   }
@@ -227,6 +225,8 @@ export class GatewayState {
   unassignProject(id: string, path: string): KeyRecord {
     const key = this.byId(id);
     key.projects = key.projects.filter((p) => p !== path);
+    delete key.folders?.[path];
+    key.serverOnlyProjects = key.serverOnlyProjects?.filter((p) => p !== path);
     this.save();
     return { ...key };
   }
@@ -234,12 +234,35 @@ export class GatewayState {
   setFolder(id: string, projectPath: string, folder: string): KeyRecord {
     const key = this.byId(id);
     if (!key.projects.includes(projectPath)) throw new Error('项目不属于此 Key');
+    if (this.isStandalone(projectPath)) throw new Error('独立聊天不能绑定本机文件夹');
     key.folders = { ...(key.folders ?? {}), [projectPath]: validFolder(folder) };
+    key.serverOnlyProjects = key.serverOnlyProjects?.filter((p) => p !== projectPath);
     this.save();
     return { ...key };
   }
 
+  isStandalone(projectPath: string): boolean {
+    return Object.hasOwn(this.data.standaloneProjects ?? {}, projectPath);
+  }
+
+  standaloneSession(projectPath: string): string | null | undefined {
+    return this.data.standaloneProjects?.[projectPath];
+  }
+
+  startStandalone(projectPath: string, sessionId: string): void {
+    if (this.data.standaloneProjects?.[projectPath] !== null) throw new Error('独立聊天已建立或目录无效');
+    this.data.standaloneProjects[projectPath] = sessionId;
+    this.save();
+  }
+
+  isServerOnly(id: string, projectPath: string): boolean {
+    const key = this.byId(id);
+    return key.projects.includes(projectPath) && (this.isStandalone(projectPath)
+      || (!key.folders?.[projectPath] && key.serverOnlyProjects?.includes(projectPath) === true));
+  }
+
   folderOf(id: string, projectPath: string): string | undefined {
+    if (this.isStandalone(projectPath)) return undefined;
     return this.data.keys.find((k) => k.id === id)?.folders?.[projectPath];
   }
 

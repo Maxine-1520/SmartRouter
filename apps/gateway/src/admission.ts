@@ -1,15 +1,11 @@
 import type { Limits } from './state.js';
 
-/** 并发名额按对话类型分开算：Claude、Codex、Antigravity 各有各的整机上限和单 Key 上限 */
-export type Pool = 'claude' | 'codex' | 'agy';
-export const poolOf = (provider: unknown): Pool => (provider === 'codex' ? 'codex' : provider === 'agy' ? 'agy' : 'claude');
 
 export interface Job {
   keyId: string;
   sessionId: string;
-  /** 对话类型，缺省按 Claude 算 */
-  provider?: Pool;
   enqueuedAt: number;
+  projectPath?: string;
   /** 获准运行时调用：把消息真正发给 CloudCLI */
   dispatch(): void;
   /** 排队位置变化时通知客户端 */
@@ -20,14 +16,13 @@ export type AdmitResult = { status: 'started' } | { status: 'queued'; position: 
 
 interface Active {
   keyId: string;
-  provider: Pool;
   startedAt: number;
+  projectPath?: string;
+  cancelExclusive?: () => void;
 }
 
 /**
- * 并发与排队：Claude 对话整机最多 total 个、每把 Key 最多 perKey 个同时运行；Codex 对话分开算，
- * 整机最多 codexTotal 个、每把 Key 最多 codexPerKey 个。两类共用一个等待队列（最多 queue 个）。
- * 队列先进先出；某类或某把 Key 已到上限时，它的排队项让给后面能跑的项先跑（Claude 满了不挡 Codex）。
+ * 只调度 Codex。全局、单 Key 两级限额，先来先服务；单 Key 已满时允许其他 Key 继续。
  *
  * 运行中的会话以 CloudCLI 的"正在运行"列表为准定期校正（reconcile），
  * 即使客户端掉线、漏掉 complete 事件，名额也不会永久泄漏。
@@ -40,49 +35,78 @@ export class Admission {
 
   snapshot() {
     const perKey: Record<string, { active: number; queued: number }> = {};
-    const byProvider: Record<Pool, { active: number; queued: number }> = { claude: { active: 0, queued: 0 }, codex: { active: 0, queued: 0 }, agy: { active: 0, queued: 0 } };
     for (const a of this.active.values()) {
       (perKey[a.keyId] ??= { active: 0, queued: 0 }).active++;
-      byProvider[a.provider].active++;
     }
     for (const j of this.queue) {
       (perKey[j.keyId] ??= { active: 0, queued: 0 }).queued++;
-      byProvider[poolOf(j.provider)].queued++;
     }
-    return { active: this.active.size, queued: this.queue.length, limits: this.limits(), byProvider, perKey };
+    const active = this.active.size;
+    const queued = this.queue.length;
+    return { active, queued, limits: this.limits(), byProvider: { codex: { active, queued } }, perKey };
+  }
+
+  isQueued(sessionId: string): boolean {
+    return this.queue.some(job => job.sessionId === sessionId);
   }
 
   isActive(sessionId: string): boolean {
     return this.active.has(sessionId);
   }
 
-  private capOf(pool: Pool): { total: number; perKey: number } {
-    const l = this.limits();
-    if (pool === 'codex') return { total: l.codexTotal ?? l.total, perKey: l.codexPerKey ?? l.perKey };
-    if (pool === 'agy') return { total: l.agyTotal ?? l.total, perKey: l.agyPerKey ?? l.perKey };
-    return { total: l.total, perKey: l.perKey };
+  /** Keep the original owner while a transferred project is stopping. */
+  ownerOf(sessionId: string) {
+    return this.active.get(sessionId)?.keyId;
   }
 
-  private countFor(pool: Pool, keyId?: string): number {
-    let n = 0;
-    for (const a of this.active.values()) if (a.provider === pool && (keyId === undefined || a.keyId === keyId)) n++;
-    return n;
+  activeInProject(keyId: string, projectPath: string) {
+    return [...this.active].filter(([, a]) => a.keyId === keyId && a.projectPath === projectPath)
+      .map(([sessionId]) => sessionId);
   }
 
-  private canStart(job: Job): boolean {
-    const pool = poolOf(job.provider);
-    const cap = this.capOf(pool);
-    return this.countFor(pool) < cap.total && this.countFor(pool, job.keyId) < cap.perKey;
+  // An App Server operation owns a writer lock outside CloudCLI. Neither a late
+  // completion frame nor a CloudCLI reconciliation can release its slot.
+  exclusive(sessionId: string): boolean {
+    return !!this.active.get(sessionId)?.cancelExclusive;
+  }
+
+  cancelExclusive(sessionId: string): boolean {
+    const cancel = this.active.get(sessionId)?.cancelExclusive;
+    cancel?.();
+    return !!cancel;
+  }
+
+  reserveExclusive(keyId: string, sessionId: string, cancelExclusive: () => void): (() => void) | undefined {
+    if (this.active.has(sessionId) || this.isQueued(sessionId) || !this.canStart({ keyId })) return;
+    const holder: Active = { keyId, startedAt: Date.now(), cancelExclusive };
+    this.active.set(sessionId, holder);
+    return () => {
+      if (this.active.get(sessionId) !== holder) return;
+      this.active.delete(sessionId);
+      this.pump();
+    };
+  }
+
+  private canStart(job: Pick<Job,'keyId'>): boolean {
+    const cap = this.limits();
+    if (this.active.size >= cap.codexTotal) return false;
+    let used = 0;
+    for (const active of this.active.values()) {
+      if (active.keyId === job.keyId && ++used >= cap.codexPerKey) return false;
+    }
+    return true;
   }
 
   admit(job: Job): AdmitResult {
+    if (this.exclusive(job.sessionId)) return { status: 'rejected', reason: '正在压缩这段对话的上下文，请稍后再试' };
     if (this.queue.some((j) => j.sessionId === job.sessionId)) return { status: 'rejected', reason: '该会话已有一条消息在排队' };
     // 同一会话已在运行：交给 CloudCLI 处理（它会回 RUN_IN_PROGRESS），不占新名额。
     if (this.active.has(job.sessionId)) {
+      if (this.ownerOf(job.sessionId) !== job.keyId) return { status:'rejected', reason:'项目移交中，请等待原任务结束' };
       job.dispatch();
       return { status: 'started' };
     }
-    if (!this.queue.some((j) => poolOf(j.provider) === poolOf(job.provider)) && this.canStart(job)) {
+    if (this.canStart(job)) {
       this.start(job);
       return { status: 'started' };
     }
@@ -93,13 +117,13 @@ export class Admission {
   }
 
   private start(job: Job) {
-    this.active.set(job.sessionId, { keyId: job.keyId, provider: poolOf(job.provider), startedAt: Date.now() });
+    this.active.set(job.sessionId, { keyId: job.keyId, startedAt: Date.now(), projectPath: job.projectPath });
     job.dispatch();
   }
 
   /** 会话结束（complete/abort/错误）时释放名额并尝试启动排队项。 */
   release(sessionId: string): void {
-    if (this.active.delete(sessionId)) this.pump();
+    if (!this.exclusive(sessionId) && this.active.delete(sessionId)) this.pump();
   }
 
   /** 取消排队（例如用户点了停止）。 */
@@ -119,18 +143,19 @@ export class Admission {
   }
 
   /** 取消这把 Key 全部排队中的消息，返回被取消的会话。 */
-  cancelQueuedOf(keyId: string): string[] {
-    const canceled = this.queue.filter((j) => j.keyId === keyId).map((j) => j.sessionId);
+  cancelQueuedOf(keyId: string, projectPath?: string): string[] {
+    const matches = (j:Job) => j.keyId === keyId && (projectPath === undefined || j.projectPath === projectPath);
+    const canceled = this.queue.filter(matches).map((j) => j.sessionId);
     if (canceled.length) {
-      this.queue = this.queue.filter((j) => j.keyId !== keyId);
+      this.queue = this.queue.filter((j) => !matches(j));
       this.notifyPositions();
     }
     return canceled;
   }
 
   /** 把 CloudCLI 之外启动的运行（例如网页端）也计入名额，保证上限真实有效。 */
-  markRunning(sessionId: string, keyId: string, provider: Pool = 'claude'): void {
-    if (!this.active.has(sessionId)) this.active.set(sessionId, { keyId, provider, startedAt: Date.now() });
+  markRunning(sessionId: string, keyId: string, projectPath?: string): void {
+    if (!this.active.has(sessionId)) this.active.set(sessionId, { keyId, startedAt: Date.now(), projectPath });
   }
 
   /**
@@ -140,7 +165,7 @@ export class Admission {
     const now = Date.now();
     let changed = false;
     for (const [sessionId, a] of this.active) {
-      if (!runningSessionIds.has(sessionId) && now - a.startedAt >= graceMs) {
+      if (!a.cancelExclusive && !runningSessionIds.has(sessionId) && now - a.startedAt >= graceMs) {
         this.active.delete(sessionId);
         changed = true;
       }
@@ -161,15 +186,13 @@ export class Admission {
     if (started) this.notifyPositions();
   }
 
-  /** 排队位置只数同一类对话：Codex 的消息不用等排在前面的 Claude 消息 */
+  /** 调整限额后立即检查队列，不必等正在运行的会话结束。 */
+  limitsChanged(): void {
+    this.pump();
+  }
+
   private positionOf(job: Job): number {
-    const pool = poolOf(job.provider);
-    let n = 0;
-    for (const j of this.queue) {
-      if (poolOf(j.provider) === pool) n++;
-      if (j === job) break;
-    }
-    return n;
+    return this.queue.indexOf(job) + 1;
   }
 
   private notifyPositions() {

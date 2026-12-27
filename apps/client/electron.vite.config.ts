@@ -19,6 +19,6 @@ export default defineConfig({
     plugins: [react()],
     resolve: { alias: { '@shared': resolve(__dirname, 'src/shared') } },
     // 侧栏"关于"里显示的版本号
-    define: { __APP_VERSION__: JSON.stringify(version) },
+    define: { __WINDOWS_EDITOR__: true, __APP_VERSION__: JSON.stringify(version) },
   },
 });

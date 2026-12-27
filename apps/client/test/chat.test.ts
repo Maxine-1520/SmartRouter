@@ -2,6 +2,27 @@ import { describe, expect, it } from 'vitest';
 import { addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder } from '../src/shared/chat';
 
 describe('chat reducer', () => {
+  it('matches native steer receipts once per history row without forging a prompt or resurrecting truncated pages', () => {
+    const list = [
+      { native:true, id:'one', text:'继续', deliveredAt:2100 },
+      { native:true, id:'two', text:'继续', deliveredAt:2400 },
+    ];
+    const history = [
+      { type:'user' as const, id:'original', anchorId:'turn-1', text:'继续', at:2000 },
+      { type:'user' as const, id:'input-a', text:'继续', at:2101 },
+      { type:'user' as const, id:'input-b', text:'继续', at:2401 },
+    ];
+    expect(mergeInterjections(history,list).map(r=>r.id)).toEqual(['original','ij-one','ij-two']);
+    expect(mergeInterjections(history.slice(0,1),list)).toEqual(history.slice(0,1));
+    expect(mergeInterjections([],list)).toEqual([]);
+    expect(mergeInterjections(history.slice(1),[list[1]!]).map(r=>r.id)).toEqual(['input-a','ij-two']);
+  });
+  it('rejecting a long supplement keeps the original turn running', () => {
+    const before = addUserMessage({...emptyChat(), running:true},'长文本','steer42',undefined,true);
+    const next = applyFrame(before,{kind:'protocol_error',clientMessageId:'steer42',code:'INVALID_INTERJECTION',error:'请排队'});
+    expect(next.running).toBe(true);
+    expect(next.items.some(v=>v.type==='user')).toBe(false);
+  });
   it('streams deltas then settles on the final text', () => {
     let s = addUserMessage(emptyChat(), 'hi', 'm1');
     s = applyFrame(s, { kind: 'cf_dispatched', sessionId: 'x' });
@@ -101,11 +122,11 @@ describe('chat reducer', () => {
   });
 
   it('keeps image thumbnails from history: inline data, or the server path to fetch', () => {
-    const [claude, codex] = fromHistory([
+    const [embedded, codex] = fromHistory([
       { kind: 'text', role: 'user', id: 'c', content: 'look', images: [{ data: 'data:image/png;base64,QUJD' }], files: [{ path: '/home/u/.cloudcli/assets/1-a.pdf', name: 'a.pdf' }] },
       { kind: 'text', role: 'user', id: 'x', content: 'look', images: [{ path: '/home/u/.cloudcli/assets/2-shot.png' }, { data: 'not-an-image' }] },
     ]);
-    expect(claude).toMatchObject({ attachments: [{ name: '图片', kind: 'image', preview: 'data:image/png;base64,QUJD' }, { name: 'a.pdf', kind: 'file' }] });
+    expect(embedded).toMatchObject({ attachments: [{ name: '图片', kind: 'image', preview: 'data:image/png;base64,QUJD' }, { name: 'a.pdf', kind: 'file' }] });
     // 不是图片的 data 不当缩略图，只剩图标
     expect(codex).toEqual(expect.objectContaining({ attachments: [{ name: '2-shot.png', kind: 'image', path: '/home/u/.cloudcli/assets/2-shot.png' }, { name: '图片', kind: 'image' }] }));
   });

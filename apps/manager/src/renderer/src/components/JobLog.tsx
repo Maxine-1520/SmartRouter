@@ -9,7 +9,8 @@ export const OP_TEXT: Record<string, string> = {
   chrome: 'Chrome',
   input: '中文输入法',
   input_remove: '卸载中文输入法',
-  claude: 'Claude Code',
+  codex: 'Codex',
+  codex_models: '更新 Codex 和模型列表',
   cloud: 'CloudCLI',
   ip: '出入口 IP',
 };

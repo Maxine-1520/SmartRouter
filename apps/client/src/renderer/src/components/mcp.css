@@ -1,0 +1,18 @@
+.st-mcp .st-setting-row { align-items:center; }
+.st-mcp .st-setting-row button { flex:none; }
+.st-mcp .ant-input-affix-wrapper { margin:7px 0 14px; }
+.st-mcp .ant-input-prefix { color:var(--text-3); margin-inline-end:8px; }
+.st-mcp-results { margin:0 -10px; }
+.st-mcp-row>button {
+  width:100%; display:flex; align-items:center; gap:10px; padding:10px; border-radius:10px;
+  text-align:left; color:var(--text); font-size:13px;
+}
+.st-mcp-row>button:hover { background:var(--hover); }
+.st-mcp-row>button>b { flex:1; font-weight:550; }
+.st-mcp-row>button>small,.st-mcp-row>button>span { flex:none; color:var(--text-2); font-size:12px; }
+.st-mcp-row>button[aria-expanded=true] svg:last-child { transform:rotate(90deg); }
+.st-mcp-tools { display:flex; gap:6px; flex-wrap:wrap; padding:2px 12px 12px 36px; }
+.st-mcp-tools code { font-size:12px; line-height:1.5; padding:2px 6px; background:var(--soft); border-radius:5px; user-select:text; overflow-wrap:anywhere; }
+.st-mcp-empty { padding:42px 10px; display:grid; justify-items:center; gap:10px; color:var(--text-2); }
+.st-mcp-error { margin-top:15px; color:var(--danger); overflow-wrap:anywhere; user-select:text; }
+@media (max-width:700px) { .st-mcp-row>button>small { display:none; } }

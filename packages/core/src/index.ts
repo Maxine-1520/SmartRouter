@@ -9,3 +9,4 @@ export * from './gateway.js';
 export * from './deploy.js';
 export * from './forward.js';
 export * from './ip.js';
+export * from './codexContext.js';

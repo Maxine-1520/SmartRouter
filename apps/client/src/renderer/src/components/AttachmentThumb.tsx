@@ -1,76 +1,62 @@
-import { FileOutlined } from '@ant-design/icons';
 import { Image } from 'antd';
+import { FileText } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { UserAttachment } from '@shared/chat';
 
 const cf = window.claudefans;
+type Entry = { src?: string | null; promise: Promise<string | null> };
+// A server may reuse a path after the user changes account. Share only within one key.
+const cache = new Map<string, Entry>();
+const assetKey = (owner: string | null, path: string) => JSON.stringify([owner, path]);
 
-/**
- * 按服务器路径缓存的缩略图（data URL 或刚发出时的本地预览）；null 表示图片已经不在了。
- * 只留最近的几十张，切换对话、往回翻时不用反复向网关要；更早的被挤出后用到时再取。
- */
-const MAX = 60;
-const cache = new Map<string, Promise<string | null>>();
-const settled = new Map<string, string | null>();
-
-function keep(path: string, value: Promise<string | null>) {
-  cache.delete(path);
-  cache.set(path, value);
-  while (cache.size > MAX) {
-    const oldest = cache.keys().next().value!;
-    cache.delete(oldest);
-    settled.delete(oldest);
-  }
+function put(key: string, entry: Entry) {
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > 60) cache.delete(cache.keys().next().value!);
 }
 
-/** 刚发出的图片：记下本地预览，消息换成对话记录里的同一张图时直接用，不闪也不必再取。 */
-export function rememberThumb(path: string | undefined, src: string) {
-  if (!path) return;
-  settled.set(path, src);
-  keep(path, Promise.resolve(src));
+export function rememberThumb(path: string | undefined, src: string, owner: string | null) {
+  if (path) put(assetKey(owner, path), { src, promise: Promise.resolve(src) });
 }
 
-function loadThumb(path: string): Promise<string | null> {
-  const hit = cache.get(path);
-  if (hit) return hit;
-  const p = cf.api.assetImage(path).then(
-    (src) => {
-      settled.set(path, src);
-      return src;
-    },
-    () => {
-      // 网络问题：这次先显示图标，下次显示这条消息时再试
-      cache.delete(path);
-      return null;
-    },
-  );
-  keep(path, p);
-  return p;
+function loadThumb(key: string, path: string, owner: string | null): Promise<string | null> {
+  const hit = cache.get(key);
+  if (hit) return hit.promise;
+  const entry: Entry = {
+    promise: cf.api.assetImage(path, owner).then(
+      (src) => (entry.src = src),
+      () => {
+        // Retry transient network errors on the next visit.
+        if (cache.get(key) === entry) cache.delete(key);
+        return null;
+      },
+    ),
+  };
+  put(key, entry);
+  return entry.promise;
 }
 
-/** 用户消息里的一个附件：图片显示缩略图（点开看大图），图片已清理或取不到时退回文件图标。 */
-export function AttachmentThumb({ attachment: a }: { attachment: UserAttachment }) {
-  const [fetched, setFetched] = useState<string | null | undefined>(() => (a.path ? settled.get(a.path) : undefined));
+export function AttachmentThumb({ attachment, owner }: { attachment: UserAttachment; owner: string | null }) {
+  const key = attachment.path ? assetKey(owner, attachment.path) : '';
+  return <Preview key={key} file={attachment} asset={key} owner={owner} />;
+}
+
+function Preview({ file, asset, owner }: { file: UserAttachment; asset: string; owner: string | null }) {
+  const [fetched, setFetched] = useState(() => cache.get(asset)?.src);
   const [broken, setBroken] = useState<string[]>([]);
   const usable = (s?: string | null) => (s && !broken.includes(s) ? s : undefined);
-  const image = a.kind === 'image';
-  const src = image ? (usable(a.preview) ?? usable(fetched)) : undefined;
-  const waiting = image && !usable(a.preview) && Boolean(a.path) && fetched === undefined;
+  const image = file.kind === 'image';
+  const src = image ? (usable(file.preview) ?? usable(fetched)) : undefined;
+  const waiting = image && !usable(file.preview) && Boolean(file.path) && fetched === undefined;
 
   useEffect(() => {
-    if (!waiting || !a.path) return;
+    if (!waiting || !file.path) return;
     let alive = true;
-    void loadThumb(a.path).then((s) => alive && setFetched(s));
-    return () => {
-      alive = false;
-    };
-  }, [waiting, a.path]);
+    void loadThumb(asset, file.path, owner).then((value) => alive && setFetched(value));
+    return () => { alive = false; };
+  }, [waiting, file.path, asset, owner]);
 
-  if (src) return <Image src={src} alt={a.name} title={a.name} onError={() => setBroken((b) => [...b, src])} />;
-  if (waiting) return <span className="thumb-loading" title={a.name} />;
-  return (
-    <span className="attach-chip">
-      <FileOutlined /> {a.name}
-    </span>
-  );
+  if (src) return <Image src={src} alt={file.name} title={file.name} onError={() => setBroken((b) => [...b, src])} />;
+  if (waiting) return <span className="thumb-loading" title={file.name} />;
+  return <span className="attach-chip" title={file.name}><FileText size={15} />{file.name}</span>;
 }

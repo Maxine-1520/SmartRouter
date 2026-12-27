@@ -8,10 +8,9 @@ import { screen, shell } from 'electron';
 import type { CloudLoginView, JobView, ServerInfoView } from '@shared/types';
 import type { Fleet } from './fleet';
 
-/** 部署步骤：原 Safe Code 的步骤（不含已删除的 SSH 终端密钥一项），加上单独的"安装 Codex""安装 Antigravity"。 */
-export const DEPLOY_STEPS = ['account', 'localization', 'desktop', 'chrome', 'input', 'claude', 'cloud', 'codex', 'agy'] as const;
-/** 也走部署端后台任务、但不在部署列表里的操作：卸载输入法，维护模块的"检查并更新 Claude Code""检查并更新 GPT 模型"。 */
-const OTHER_JOBS = ['input_remove', 'claude_update', 'codex_models'] as const;
+/** 部署清单与部署端允许的命令保持一致。 */
+export const DEPLOY_STEPS = ['account', 'localization', 'desktop', 'chrome', 'input', 'cloud', 'codex'] as const;
+const OTHER_JOBS = ['input_remove', 'codex_models'] as const;
 export type DeployStep = (typeof DEPLOY_STEPS)[number] | (typeof OTHER_JOBS)[number];
 
 const run = (file: string, args: string[]) =>
@@ -93,6 +92,7 @@ export class OpsService extends EventEmitter {
   /** 依次执行多个步骤；任一步失败即停止。 */
   deployAll(id: string, steps: Array<{ step: DeployStep; options?: Record<string, unknown> }>) {
     if (this.jobs.get(id)?.running) throw new Error('这台服务器上已有任务在进行，请等待完成。');
+    if (!steps.length || steps.some(({ step }) => ![...DEPLOY_STEPS, ...OTHER_JOBS].includes(step))) throw new Error('未知部署步骤');
     void this.follow(id, steps.map((s) => s.step).join('+'), async () => {
       for (const s of steps) {
         this.line(id, `—— 开始：${s.step} ——`);
@@ -102,7 +102,7 @@ export class OpsService extends EventEmitter {
   }
 
   /** 更改工作用户的用户名、密码或机器名称（部署端 account 步骤）。 */
-  changeAccount(id: string, options: { username?: string; password?: string; hostname?: string }) {
+  changeAccount(id: string, options: { username?: string; password?: string; hostname?: string; replaceUsername?: string }) {
     this.deploy(id, 'account', options);
   }
 

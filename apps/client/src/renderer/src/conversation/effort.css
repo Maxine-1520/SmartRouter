@@ -1,0 +1,142 @@
+/* The blue rail and the separate persistent control share one baseline. */
+.cx-chat, .cx-effort-picker {
+  --cx-purple: #59339b;
+  --cx-blue: #006acd;
+}
+:root[data-theme='dark'] :is(.cx-chat, .cx-effort-picker) { --cx-purple: #c8a8ff; --cx-blue: #69afff; }
+
+.cx-effort-picker {
+  --rail: color-mix(in srgb, var(--text) 11%, var(--surface));
+  --thumb-shadow: 0 0 0 1px #0000000d, 0 1px 3px #0002;
+  width: min(256px, calc(100vw - 16px));
+  height: 98px; padding: 10px 11px 11px;
+}
+.cx-effort-picker[data-side=top] { transform-origin: right bottom; }
+.cx-effort-picker[data-side=bottom] { transform-origin: right top; }
+.cx-effort-picker button {
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  padding: 0; border: none; background: none; border-radius: 20px; color: inherit;
+  font: inherit; transition: color .14s ease, background .14s ease, box-shadow .14s ease, transform .12s ease;
+}
+.cx-effort-picker button:active:not(:disabled) { transform: scale(.96); }
+.cx-effort-picker button:disabled { cursor: default; opacity: .6; }
+.cx-effort-head {
+  height: 20px; display: grid; grid-template-columns: 20px 1fr 20px; align-items: center; justify-items: center;
+}
+.cx-effort-head button { width: 22px; height: 22px; margin-right: -6px; color: var(--text-3); }
+.cx-effort-head button:not(:disabled):hover { color: var(--text); background: var(--hover); }
+.cx-effort-title {
+  min-width: 0; max-width: 100%; font-size: 14px; color: var(--cx-blue); line-height: 20px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color .16s ease;
+}
+.cx-effort-picker[data-persistent=true] .cx-effort-title { color: var(--cx-purple); font-weight: 550; }
+.cx-effort-value { position: relative; display: inline-flex; vertical-align: top; flex-shrink: 0; white-space: nowrap; }
+.cx-effort-value > span { display: inline-block; flex-shrink: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .cx-effort-value[data-from]::before {
+    position: absolute; inset: 0; content: attr(data-from); opacity: 0; pointer-events: none;
+    animation: cx-label-out 115ms ease-out;
+  }
+  .cx-effort-value[data-from] > span { animation: cx-label-in 150ms ease-out; }
+}
+@keyframes cx-label-in { from { opacity: 0; } }
+@keyframes cx-label-out { from { opacity: .84; } }
+.cx-effort-description {
+  position: relative; height: 18px; display: flex; align-items: center; justify-content: center;
+  color: var(--text-2); font-size: 12px;
+}
+.cx-effort-description button { max-width: calc(100% - 32px); margin-right: -7px; gap: 1px; transition: opacity .16s ease, color .14s ease; }
+.cx-effort-description button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cx-effort-description button:hover { color: var(--text); }
+.cx-effort-description button .lucide { color: var(--text-3); }
+.cx-effort-description [role=status] {
+  position: absolute; pointer-events: none; animation: cx-effort-warning 2s ease-out;
+}
+.cx-effort-description[data-warning=true] button:not(:hover,:focus-visible) { opacity: 0; }
+.cx-effort-description button:is(:hover,:focus-visible) + span { visibility: hidden; }
+@keyframes cx-effort-warning {
+  from, to { transform: translateY(4px); opacity: 0; }
+  9%, 91% { transform: translateY(2px); opacity: 1; }
+}
+
+.cx-effort-control { margin-top: 9px; height: 28px; position: relative; display: flex; align-items: center; gap: 13px; }
+.cx-effort-levels { position: relative; flex: 1; height: 28px; min-width: 0; margin-inline: 13px; }
+.cx-effort-track, .cx-effort-cosmos {
+  position: absolute; inset: 2px -13px; overflow: hidden; border-radius: 15px;
+  box-shadow: inset 0 0 0 .6px var(--hairline); background: var(--rail); pointer-events: none;
+}
+.cx-effort-fill { position: absolute; inset: 0 auto 0 0; width: calc(13px + (100% - 26px) * var(--cx-ratio)); background: #006acd; }
+.cx-effort-track i {
+  position: absolute; top: 50%; width: 4px; height: 4px; border-radius: 50%; transform: translate(-50%, -50%);
+  background: color-mix(in srgb, var(--text) 24%, transparent); transition: background .12s ease;
+}
+.cx-effort-track i[data-filled=true] { background: #ffffff55; }
+.cx-effort-thumb {
+  position: absolute; top: 50%; left: var(--cx-progress); width: 26px; height: 26px; transform: translate(-50%, -50%);
+  border-radius: 50%; background: #fff; box-shadow: var(--thumb-shadow); pointer-events: none;
+}
+.cx-effort-levels input {
+  position: absolute; inset: 0 -13px; z-index: 1; width: calc(100% + 26px); height: 28px; appearance: none;
+  margin: 0; padding: 0; border: 0; outline: none; background: transparent; cursor: pointer; touch-action: none;
+}
+.cx-effort-levels input::-webkit-slider-thumb {
+  appearance: none; width: 26px; height: 26px; border-radius: 50%; background: transparent;
+}
+.cx-effort-levels input:disabled { pointer-events: none; }
+.cx-effort-levels:has(input:focus-visible) .cx-effort-thumb { outline: 2px solid var(--cx-blue); outline-offset: 2px; }
+.cx-effort-levels:has(input:active) .cx-effort-thumb { transform: translate(-50%, -50%) scale(1.06); }
+.cx-effort-control[data-dragging=false] :is(.cx-effort-thumb, .cx-effort-fill) {
+  transition: left 165ms cubic-bezier(.2,.8,.2,1), width 165ms cubic-bezier(.2,.8,.2,1), transform .11s ease;
+}
+.cx-effort-picker .cx-infinity {
+  position: relative; width: 28px; height: 28px; margin-left: auto; flex: none; border-radius: 50%;
+  box-shadow: inset 0 0 0 .6px var(--hairline); background: var(--rail);
+}
+.cx-infinity .lucide { stroke-width: 1.95; }
+.cx-effort-picker .cx-infinity:hover { background: color-mix(in srgb, var(--text) 16%, var(--surface)); }
+.cx-effort-picker .cx-infinity[aria-pressed=true] { background: #fff; color: #59339b; box-shadow: var(--thumb-shadow); }
+.cx-effort-cosmos {
+  inset-inline: 0 2px; opacity: 0; transition: opacity 160ms ease;
+  background: linear-gradient(105deg, #49346b, #8b65c3 43%, #8658ce 85%, #7052b1);
+}
+.cx-effort-levels { transition: opacity 140ms ease; }
+.cx-effort-picker[data-persistent=true] .cx-effort-levels { opacity: 0; }
+.cx-effort-picker[data-persistent=true] .cx-effort-cosmos { opacity: 1; }
+.cx-effort-cosmos i {
+  position: absolute; aspect-ratio: 1; border-radius: 50%; background: #ffffff99;
+  animation: cx-spark ease-in-out infinite alternate;
+}
+@keyframes cx-spark {
+  from { transform: translate(-10px, 2px) scale(.62); opacity: .6; }
+  60% { opacity: 1; }
+  to { transform: translate(12px, -2px) scale(1.13); opacity: .9; }
+}
+.cx-effort-hint {
+  position: absolute; z-index: 2; bottom: calc(100% + 6px); left: 50%; padding: 4px 9px; line-height: 17px;
+  border-radius: 20px; font-size: 11.5px; font-weight: 500; white-space: nowrap; color: var(--bg);
+  background: var(--text); transform: translateX(-50%); pointer-events: none; opacity: 0;
+  max-width: 155px; overflow: hidden; text-overflow: ellipsis;
+}
+.cx-infinity:hover .cx-effort-hint, .cx-effort-levels .cx-effort-hint { opacity: 1; transition: opacity .1s ease .26s; }
+.cx-infinity:active .cx-effort-hint, .cx-infinity:focus .cx-effort-hint { opacity: 0; transition-delay: 0s; }
+@media (prefers-reduced-motion: reduce) {
+  .cx-effort-picker *, .cx-effort-value::before { animation: none !important; transition: none !important; }
+}
+
+/* A two-speed model uses the bolt directly, without a second submenu. */
+.cx-effort-head .cx-fast-toggle {
+  width: 26px; height: 26px; margin: -2px 0 0 -4px; border-radius: 8px;
+  color: var(--text-2); transition: background-color .15s ease, color .15s ease;
+}
+.cx-effort-head .cx-fast-toggle[aria-pressed=true],
+.cx-effort-head .cx-fast-toggle[aria-pressed=true]:hover { color: var(--cx-blue); background: var(--hover); }
+.cx-model .cx-fast-badge { color: var(--cx-blue); flex-shrink: 0; }
+.cx-tray .cx-speed-tag { color: var(--cx-blue); flex-shrink: 0; font-size: 11px; }
+@media (prefers-reduced-motion: no-preference) {
+  .cx-model .cx-fast-badge { animation: cx-speed-on 180ms cubic-bezier(.2,.8,.25,1); }
+}
+@keyframes cx-speed-on {
+  from { opacity: 0; transform: scale(.72); }
+  72% { opacity: 1; transform: scale(1.06); }
+  to { transform: scale(1); }
+}

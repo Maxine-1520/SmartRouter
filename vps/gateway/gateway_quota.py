@@ -1,8 +1,4 @@
-"""以 root 运行：请网关查询一次 Claude 额度（管理端"刷新 Claude 额度"）。输出单行 JSON。
-
-网关查询时用固定目录，查完经 CloudCLI 删掉 Claude Code 留下的对话记录，不会在 CloudCLI 里多出空项目。
-网关不存在或版本过旧（不认识这个操作）时输出 {"fallback": true}，管理端改为直接运行查询脚本。
-"""
+"""经本机网关查询 Codex 订阅额度，使用已有 app-server 接口，不创建临时会话。"""
 import json
 import socket
 from pathlib import Path
@@ -22,7 +18,8 @@ def main():
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(70)
             conn.connect(path)
-            conn.sendall(b'{"op":"quota","refresh":true}\n')
+            # 旧网关不认识 codex.quota。不能调用其通用刷新操作，否则它会启动其他服务。
+            conn.sendall(b'{"op":"codex.quota","refresh":true}\n')
             data = b''
             while len(data) < 256 * 1024:
                 chunk = conn.recv(65536)
@@ -36,7 +33,8 @@ def main():
     if 'error' in reply:
         print(json.dumps({'fallback': True} if '未知管理操作' in str(reply['error']) else {'error': str(reply['error'])[:300]}))
         return
-    print(json.dumps({'quota': reply.get('value')}))
+    codex = (reply.get('value') or {}).get('codex')
+    print(json.dumps({'quota': {'codex': codex}} if codex else {'fallback': True}))
 
 
 if __name__ == '__main__':

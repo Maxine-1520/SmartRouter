@@ -1,123 +1,103 @@
-// 与 CloudCLI 一致的专门卡片：提问（AskUserQuestion）、任务清单（TodoWrite）、计划（ExitPlanMode），
-// 以及这一轮结束后仍在运行的后台任务条。
-import { CheckCircleFilled, CheckSquareOutlined, ClockCircleOutlined, FileTextOutlined, LoadingOutlined, QuestionCircleOutlined, StopOutlined } from '@ant-design/icons';
-import { Button, Tooltip } from 'antd';
+import {
+  CheckCircle2, ChevronRight, Circle, CircleHelp, Clock3, FileText, ListChecks, LoaderCircle, Square,
+} from 'lucide-react';
 import type { BackgroundTask } from '@shared/chat';
 import { MessageContent } from '../rich/MessageContent';
+import { shortJson } from '../util';
 
-interface Question {
-  question: string;
-  header?: string;
-  multiSelect?: boolean;
-  options?: Array<{ label: string; description?: string }>;
+type Answer = { content: string; isError: boolean };
+export const objectOf = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const list = (value: unknown) => (Array.isArray(value) ? value : []).map(objectOf);
+
+export function questionsOf(input: unknown) {
+  return list(objectOf(input).questions).map((q) => ({
+    id: String(q.id ?? q.question ?? ''),
+    question: String(q.question ?? ''),
+    multi: !!q.multiSelect,
+    other: q.isOther !== false || !Array.isArray(q.options) || !q.options.length,
+    options: list(q.options).filter((o) => typeof o.label === 'string').map((o) => ({
+      label: String(o.label), detail: String(o.description ?? ''),
+    })),
+  })).filter((q) => q.question);
 }
 
-const record = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
-
-/** 回答：CloudCLI 把答案并进了输入（answers）；实时那一刻只有一句确认文字，从里面解析。 */
-function answersOf(input: Record<string, unknown>, result?: { content: string }): Record<string, string> {
-  const folded = record(input.answers);
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(folded)) out[k] = Array.isArray(v) ? v.join(', ') : String(v);
-  if (Object.keys(out).length || !result) return out;
-  const pattern = /"([^"]+)"\s*=\s*"([^"]*)"/g;
-  let m = pattern.exec(result.content);
-  while (m) {
-    out[m[1]!] = m[2]!;
-    m = pattern.exec(result.content);
-  }
-  return out;
-}
-
-export function QuestionRecord({ input, result }: { input: unknown; result?: { content: string; isError: boolean } }) {
-  const data = record(input);
-  const questions = (Array.isArray(data.questions) ? data.questions : []) as Question[];
-  const answers = answersOf(data, result);
-  const answered = Object.keys(answers).length > 0;
+export function QuestionRecord({ input, result }: { input: unknown; result?: Answer }) {
+  const questions = questionsOf(input);
+  const answers = objectOf(objectOf(input).answers);
   return (
-    <div className="msg special-card">
-      <div className="special-head">
-        <QuestionCircleOutlined /> 提问
-        <span className="special-state">{answered ? '已回答' : result?.isError ? '未回答' : '等待回答'}</span>
+    <div className="cx-panel">
+      <div className="cx-panel-head"><CircleHelp size={16} />问题
+        <small>{result?.isError ? '未回答' : Object.keys(answers).length || result ? '已回答' : ''}</small>
       </div>
-      {questions.map((q) => {
-        const picked = (answers[q.question] ?? '').split(', ').filter(Boolean);
-        const known = new Set((q.options ?? []).map((o) => o.label));
-        return (
-          <div className="q-block" key={q.question}>
-            <div className="q-text">{q.header && <span className="q-header">{q.header}</span>}{q.question}</div>
-            <div className="q-options">
-              {(q.options ?? []).map((o) => (
-                <span key={o.label} className={`q-option${picked.includes(o.label) ? ' picked' : ''}`} title={o.description}>
-                  {picked.includes(o.label) && <CheckCircleFilled />} {o.label}
-                </span>
-              ))}
-              {picked.filter((p) => !known.has(p)).map((p) => (
-                <span key={p} className="q-option picked"><CheckCircleFilled /> {p}</span>
-              ))}
-            </div>
-          </div>
-        );
+      {questions.map((q, index) => {
+        const value = Object.hasOwn(answers, q.id) ? answers[q.id] : Object.hasOwn(answers, q.question) ? answers[q.question] : undefined;
+        const row = objectOf(value).answers ?? value;
+        const selected = Array.isArray(row) ? row.filter(v => typeof v === 'string').join('、') : typeof row === 'string' ? row : '';
+        return <p key={index}>{q.question}{selected && <small>{selected}</small>}</p>;
       })}
+      {!Object.keys(answers).length && result?.content && <pre>{result.content}</pre>}
     </div>
   );
 }
 
 export function Checklist({ input }: { input: unknown }) {
-  const todos = (Array.isArray(record(input).todos) ? record(input).todos : []) as Array<{ content?: string; activeForm?: string; status?: string }>;
+  const data = objectOf(input);
+  const todos = list(data.todos ?? data.plan ?? data.items).map((t) => ({
+    status: String(t.status ?? (t.completed ? 'completed' : 'pending')),
+    title: String((t.status === 'in_progress' && t.activeForm) || t.content || t.step || t.text || ''),
+  })).filter((t) => t.title);
   const done = todos.filter((t) => t.status === 'completed').length;
+  if (!todos.length) return null;
   return (
-    <div className="msg special-card">
-      <div className="special-head">
-        <CheckSquareOutlined /> 任务清单
-        <span className="special-state">{done} / {todos.length}</span>
-      </div>
-      <ul className="todo-list">
-        {todos.map((t, i) => (
-          <li key={i} className={`todo ${t.status ?? 'pending'}`}>
-            {t.status === 'completed' ? <CheckCircleFilled /> : t.status === 'in_progress' ? <LoadingOutlined /> : <span className="todo-dot" />}
-            <span>{t.status === 'in_progress' && t.activeForm ? t.activeForm : t.content}</span>
+    <details className="cx-panel" open={done < todos.length}>
+      <summary className="cx-panel-head"><ListChecks size={16} />任务进度
+        <small>{done} / {todos.length}</small><ChevronRight size={14} className="cx-chevron" /></summary>
+      <ol className="cx-checklist">
+        {todos.map((todo, index) => (
+          <li key={index} data-state={todo.status}>
+            {todo.status === 'completed' ? <CheckCircle2 size={15} /> :
+              todo.status === 'in_progress' ? <LoaderCircle className="cx-spin" size={15} /> : <Circle size={15} />}
+            <span>{todo.title}</span>
           </li>
         ))}
-      </ul>
-    </div>
-  );
-}
-
-export function PlanRecord({ input, result }: { input: unknown; result?: { content: string; isError: boolean } }) {
-  const plan = typeof record(input).plan === 'string' ? (record(input).plan as string) : '';
-  return (
-    <details className="msg special-card plan-card" open>
-      <summary className="special-head">
-        <FileTextOutlined /> 计划
-        <span className="special-state">{result ? (result.isError ? '未批准' : '已批准') : '等待确认'}</span>
-      </summary>
-      <MessageContent content={plan} />
+      </ol>
     </details>
   );
 }
 
-/** 这一轮结束后仍在运行的后台任务：Claude Code 会在它们结束后自己再开一轮。 */
+export function PlanRecord({ input, result }: { input: unknown; result?: Answer }) {
+  const plan = objectOf(input).plan;
+  return (
+    <details className="cx-panel" open>
+      <summary className="cx-panel-head"><FileText size={16} />建议计划
+        <small>{result ? (result.isError ? '未批准' : '已确认') : ''}</small><ChevronRight size={14} className="cx-chevron" /></summary>
+      <MessageContent className="cx-prose" content={typeof plan === 'string' ? plan : shortJson(input)} />
+      {!result && <button type="button" className="cx-onward"
+        onClick={(event) => window.dispatchEvent(new CustomEvent('codex:compose', { detail: {
+          side:!!event.currentTarget.closest('[data-cx-side=true]'), implementPlan:true, text:'请按照上面的计划实施并验证。',
+        } }))}>
+        将执行请求填入输入框
+      </button>}
+    </details>
+  );
+}
+
 export function BackgroundBar({ tasks, online, onStop }: { tasks: BackgroundTask[]; online: boolean; onStop(taskId?: string): void }) {
   if (!tasks.length) return null;
-  const kind = (t: BackgroundTask) => (t.workflowName ? `工作流 ${t.workflowName}` : t.taskType === 'local_agent' || t.taskType === 'agent' ? '子代理' : t.taskType === 'local_bash' || t.taskType === 'shell' ? '后台命令' : '后台任务');
   return (
-    <div className="background-bar">
-      <div className="background-head">
-        <ClockCircleOutlined /> 后台还有 {tasks.length} 个任务在运行，完成后会接着回复；现在发的消息会作为插话送达
-        <span style={{ flex: 1 }} />
-        {tasks.length > 1 && (
-          <Button size="small" type="text" danger icon={<StopOutlined />} disabled={!online} onClick={() => onStop()}>全部停止</Button>
-        )}
+    <div className="cx-tray">
+      <div className="cx-tray-row">
+        <Clock3 size={15} /><span className="cx-tray-label">{tasks.length} 项后台任务</span>
+        {tasks.length > 1 && <button type="button" disabled={!online} onClick={() => onStop()}>全部停止</button>}
       </div>
-      {tasks.map((t) => (
-        <div className="background-task" key={t.taskId}>
-          <LoadingOutlined />
-          <span className="kind">{kind(t)}</span>
-          <Tooltip title={t.description}>
-            <span className="text">{t.description || t.taskId}</span>
-          </Tooltip>
-          <Button size="small" type="text" danger disabled={!online} onClick={() => onStop(t.taskId)}>停止</Button>
+      {tasks.map((task) => (
+        <div className="cx-tray-row" key={task.taskId}>
+          <LoaderCircle size={14} className="cx-spin" />
+          <span className="cx-tray-label" title={task.description}>{task.description || task.workflowName || task.taskId}</span>
+          <button type="button" disabled={!online} title="停止这项任务" aria-label="停止这项任务" onClick={() => onStop(task.taskId)}>
+            <Square size={13} />
+          </button>
         </div>
       ))}
     </div>

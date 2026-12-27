@@ -1,4 +1,4 @@
-import { readFileSync, unlinkSync, chmodSync, existsSync, rmdirSync } from 'node:fs';
+import { readFileSync, unlinkSync, chmodSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createServer as createHttpsServer } from 'node:https';
 import { createServer as createHttpServer } from 'node:http';
@@ -7,19 +7,23 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, join, resolve as resolvePath } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { WebSocketServer } from 'ws';
-import { Admission, poolOf } from './admission.js';
-import { ChatHub, FORBIDDEN_OPTIONS } from './chat.js';
+import { Admission } from './admission.js';
+import { CodexTiers } from './tiers.js';
+import { ChatHub, deferredCodexOptions } from './chat.js';
 import { hostGuidance, serverGuidance } from './hostssh.js';
 import { Interjections } from './interject.js';
 import { StopGuard } from './stopguard.js';
-import { CloudCli, UpstreamError } from './cloudcli.js';
+import { CloudCli, UpstreamError, supportsCodexContext, supportsCodexGoals, supportsNativeTurns } from './cloudcli.js';
+import { CodexGoals } from './goals.js';
+import { CodexCompactions } from './compact.js';
 import { HostSsh } from './hostssh.js';
 import { Tunnels } from './tunnel.js';
-import { CodexUsageIndex, UsageIndex, summarize, type UsageRecord } from './usage.js';
+import { CodexUsageIndex, summarize, type UsageRecord } from './usage.js';
 import { QuotaProbe, readCodexQuota, type QuotaView } from './quota.js';
 import { codexLauncher } from './codex-rpc.js';
 import { Ownership, NotFound, type CloudProject } from './ownership.js';
-import { AgyRuntime, type AgyOptions } from './agy.js';
+import { CodexSkills } from './skills.js';
+import { CodexMcpStatus } from './mcp-status.js';
 import { GatewayState, USD_CNY, digestOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
 
 import { adminSocketPath, Certificates, RETRY_MS, type TlsStatus } from './cert.js';
@@ -52,20 +56,16 @@ export interface GatewayConfig {
   acmeObtain?: (opts: AcmeOptions) => Promise<IssuedCert>;
   /** 本机远程控制的 SSH 配置目录，默认 ~/.ssh/claudefans-hosts */
   sshDir?: string;
-  /** Claude Code 对话记录目录，默认 ~/.claude/projects（用于用量统计） */
-  claudeProjectsDir?: string;
   /** 客户端全部掉线多久后停止该 Key 的任务（毫秒），默认 45 秒 */
   offlineStopMs?: number;
-  /** Claude Code 用户设置文件（登记插话钩子），默认 ~/.claude/settings.json */
-  claudeSettingsPath?: string;
-  /** Claude Code 会话登记目录（停止兜底找进程），默认 ~/.claude/sessions */
-  claudeSessionsDir?: string;
   /** Codex 的配置目录（登记插话钩子），默认 ~/.codex */
   codexHome?: string;
   /** Codex 对话记录目录（用量统计），默认 <codexHome>/sessions */
   codexSessionsDir?: string;
   /** Codex 程序（登记钩子时用来确认信任）：可执行文件或 codex.js；默认用 CloudCLI 自带的，false 表示不登记 */
   codexBin?: string | false;
+  /** 管理员按 Key ID 指定允许查询状态的 MCP 服务器名。 */
+  mcpServersByKey?: Record<string, string[]>;
   /** 停止兜底各步骤的时间点（毫秒），测试时缩短 */
   stopSteps?: number[];
   /** 停止单个后台任务后的复查时间（测试时缩短） */
@@ -74,13 +74,47 @@ export interface GatewayConfig {
   assetsDir?: string;
   /** iPhone 网页版的文件（测试时注入；默认用打包时嵌入的） */
   webAssets?: Record<string, { type: string; gz: string }>;
-  /** Antigravity（agy）：可执行文件位置等，默认自动查找 ~/.local/bin/agy；测试时注入假的 agy */
-  agy?: Partial<Pick<AgyOptions, 'bin' | 'launcher' | 'cli' | 'cancelGraceMs' | 'idleMs' | 'tokenPath'>>;
 }
 
-type SessionItem = { id: string; lastActivity?: string | null };
-/** 合并后的对话列表按最近活动排序（CloudCLI 的列表本身就是这个顺序） */
-const byActivity = (a: SessionItem, b: SessionItem) => (Date.parse(String(b.lastActivity ?? '')) || 0) - (Date.parse(String(a.lastActivity ?? '')) || 0);
+interface CreatedSession {
+  sessionId: string;
+  provider: string;
+  projectPath: string;
+  sessionName?: string;
+}
+
+interface ArchivedSession {
+  sessionId: string;
+  provider: string;
+  projectId: string | null;
+  projectPath: string | null;
+  projectDisplayName: string;
+  sessionTitle: string;
+  lastActivity: string | null;
+  isProjectArchived: boolean;
+}
+
+function requireCodex(key: KeyRecord): void {
+  if (key.revokedAt) throw new UpstreamError(401, 'Key 无效或已撤销', 'KEY_INVALID');
+  const denied = providerDenied(key);
+  if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
+}
+
+function onlyCodex(provider: unknown): void {
+  if (provider !== undefined && provider !== 'codex') throw new UpstreamError(400, '仅支持 Codex', 'INVALID_PROVIDER');
+}
+
+/** 新建/分支必须由上游回报同一项目的 Codex 应用会话，避免旧版服务默认到其他引擎。 */
+function confirmSession(own: Ownership, created: CreatedSession, path: string): CreatedSession {
+  if (created?.provider !== 'codex' || created.projectPath !== path) {
+    throw new UpstreamError(502, 'CloudCLI 未返回此项目的 Codex 会话，请检查服务器版本', 'INVALID_SESSION');
+  }
+  own.rememberSession(created.sessionId, path);
+  own.invalidate();
+  return created;
+}
+
+const CAPABILITIES = { fork: true, archiveRestore: true, serverOnly: true, standalone: true, skills: true, edit: true, codexQuota: true };
 
 /**
  * JSON 响应。较大的（对话记录一页常有几百 KB）在客户端接受 gzip 时压缩，经跨境线路传输时快得多；
@@ -143,16 +177,6 @@ function imageByPath(a: unknown, image: ImageRef): unknown {
   const { data: _drop, ...rest } = a as Record<string, unknown>;
   return { name: ref.name ?? '图片', ...rest, path: ref.path };
 }
-/**
- * Claude 会话的上下文上限换成自动压缩窗口：CloudCLI 报的是模型窗口（Opus 是 100 万），
- * 而 ~/.claude/settings.json 的 autoCompactWindow（部署默认 300k）到了就会压缩，客户端圆环应以它为满。Codex 会话不动。
- */
-export function capContextWindow(page: unknown, window: number | undefined): unknown {
-  const p = page as { messages?: Array<{ provider?: unknown }>; tokenUsage?: { total?: unknown } } | undefined;
-  if (!window || !p?.tokenUsage || typeof p.tokenUsage.total !== 'number' || p.tokenUsage.total <= window) return page;
-  if (!Array.isArray(p.messages) || !p.messages.some((m) => m?.provider === 'claude') || p.messages.some((m) => m?.provider === 'codex')) return page;
-  return { ...p, tokenUsage: { ...p.tokenUsage, total: window } };
-}
 /** 搜索结果里第一处命中的上下文片段（最多 160 字）。 */
 const firstSnippet = (session: { matches?: unknown }): string | undefined => {
   const m = Array.isArray(session.matches) ? (session.matches[0] as { snippet?: unknown } | undefined) : undefined;
@@ -174,13 +198,16 @@ const stripScheduled = (m: ScheduledMessage) => ({
   id: m.id,
   sessionId: m.sessionId,
   content: ((String(m.content ?? '').split('\n\n本机是 ')[0] ?? '').split('\n\n这台服务器（VPS）')[0] ?? '').split('\n\n用户正在手机上对话')[0] ?? '',
+  // 旧版定时任务已由 CloudCLI 独立持久化。只提示风险，不泄漏选项、修改或重复提交旧任务。
+  fullAccess: m.options?.permissionMode === 'bypassPermissions' || undefined,
   scheduledFor: m.scheduledFor,
   status: m.status,
   failureReason: m.failureReason ?? null,
   createdAt: m.createdAt,
 });
 /** 还没人手动查过额度时给客户端的回复 */
-const NO_QUOTA: QuotaView = { state: 'unavailable', reason: '额度还没有查询过：点右边的按钮（或管理端的"刷新额度"）后，这里会显示最新数值', at: 0 };
+const NO_QUOTA_VALUE = { state: 'unavailable', reason: '尚未查询 Codex 额度，请手动刷新', at: 0 } as const;
+const NO_QUOTA: QuotaView = { ...NO_QUOTA_VALUE, codex: NO_QUOTA_VALUE };
 const fail = (res: ServerResponse, status: number, code: string, message: string) => json(res, status, { error: { code, message } });
 /** 可作缩略图返回的图片类型（与上传时按图片处理的类型一致） */
 const IMAGE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
@@ -243,19 +270,22 @@ function webHeaders(host: string, type: string): Record<string, string> {
 export class Gateway {
   readonly state: GatewayState;
   readonly cloud: CloudCli;
+  readonly tiers: CodexTiers;
   readonly ownership: Ownership;
   readonly admission: Admission;
   readonly hub: ChatHub;
   readonly hostSsh: HostSsh;
   readonly tunnels: Tunnels;
-  readonly usage: UsageIndex;
+  readonly skills: CodexSkills;
+  private readonly mcpStatus: CodexMcpStatus;
+  readonly goals: CodexGoals;
+  readonly compactions: CodexCompactions;
+  private readonly scheduling = new Map<string, number>();
+  private readonly startingStandalone = new Set<string>();
   readonly codexUsage: CodexUsageIndex;
-  /** Antigravity 对话：网关直接驱动 agy acp */
-  readonly agy: AgyRuntime;
   /** 额度：只在管理端手动刷新时查询，查到新数值就推送给所有在线客户端 */
   readonly quota: QuotaProbe;
-  private compactWindowCache: { at: number; value: number | undefined } | undefined;
-  /** CloudCLI 会话 ID → Codex 对话 ID（对话建立后不变） */
+  /** 编辑并重发会重建底层 thread，需要同时清掉对应缓存。 */
   private readonly codexThreads = new Map<string, string>();
   readonly uploads: UploadStore;
   private readonly historyImages: HistoryImages;
@@ -280,50 +310,38 @@ export class Gateway {
    */
   async codexContext(sessionId: string, page: unknown): Promise<unknown> {
     const p = page as { messages?: Array<{ provider?: unknown }>; tokenUsage?: Record<string, unknown> } | undefined;
-    if (!p?.tokenUsage || !Array.isArray(p.messages) || !p.messages.some((m) => m?.provider === 'codex')) return page;
+    if (!Array.isArray(p?.messages) || !p.messages.some((m) => m?.provider === 'codex')) return page;
+    const ctx = await this.latestContext(sessionId);
+    if (!ctx || (!p.tokenUsage && !ctx.total)) return page;
+    return { ...p, tokenUsage: { ...p.tokenUsage, used: ctx.used, ...(ctx.total > 0 ? { total: ctx.total } : {}) } };
+  }
+
+  /** 历史页和实时通知均以原生线程上报的最近一次实际用量为准。 */
+  async latestContext(sessionId: string) {
     try {
       let threadId = this.codexThreads.get(sessionId);
       if (!threadId) {
         const id = (await this.cloud.data<{ sessionId?: string }>('GET', `/api/providers/sessions/${encodeURIComponent(sessionId)}/provider-id`))?.sessionId;
-        if (typeof id !== 'string' || !id) return page;
+        if (typeof id !== 'string' || !id) return;
         if (this.codexThreads.size > 5000) this.codexThreads.clear();
         this.codexThreads.set(sessionId, (threadId = id));
       }
-      const ctx = this.codexUsage.context(threadId);
-      if (!ctx) return page;
-      return { ...p, tokenUsage: { ...p.tokenUsage, used: ctx.used, ...(ctx.total > 0 ? { total: ctx.total } : {}) } };
+      return this.codexUsage.context(threadId);
     } catch {
-      return page;
+      return undefined;
     }
-  }
-
-  /** Claude Code 用户设置里的 autoCompactWindow（没有设置时为空），缓存 30 秒 */
-  compactWindow(): number | undefined {
-    if (this.compactWindowCache && Date.now() - this.compactWindowCache.at < 30_000) return this.compactWindowCache.value;
-    let value: number | undefined;
-    try {
-      const settings = JSON.parse(readFileSync(this.config.claudeSettingsPath ?? join(homedir(), '.claude', 'settings.json'), 'utf8')) as { autoCompactWindow?: unknown };
-      if (typeof settings.autoCompactWindow === 'number' && settings.autoCompactWindow > 0) value = settings.autoCompactWindow;
-    } catch {
-      /* 没有设置文件或无法解析 */
-    }
-    this.compactWindowCache = { at: Date.now(), value };
-    return value;
   }
 
   constructor(readonly config: GatewayConfig) {
     this.state = new GatewayState(config.stateDir);
     this.quota = new QuotaProbe({
       onUpdate: (view) => this.hub?.broadcast({ kind: 'cf_quota', quota: view }),
-      workdir: join(config.stateDir, 'usage-probe'),
-      after: () => this.removeProbeProjects(join(config.stateDir, 'usage-probe')),
       codex: async () => {
         const launcher = codexLauncher(config.codexBin);
         return launcher ? readCodexQuota(launcher, config.codexHome ?? join(homedir(), '.codex'), config.codexHome !== undefined) : undefined;
       },
-      agy: () => this.agy.quota(),
     });
-    this.agy = new AgyRuntime({ stateDir: config.stateDir, ...config.agy, emit: (sessionId, keyId, frame) => this.hub?.agyFrame(sessionId, keyId, frame), log });
+    this.skills = new CodexSkills(this.state, config.codexHome, config.codexBin);
     if ((config.tls ?? 'acme') === 'acme') {
       if (!config.publicOrigin) throw new Error('配置缺少 publicOrigin，无法申请证书');
       this.certs = new Certificates(config.stateDir, new URL(config.publicOrigin).hostname, { directory: config.acmeDirectory, log, obtain: config.acmeObtain });
@@ -331,24 +349,27 @@ export class Gateway {
     this.uploads = new UploadStore(config.stateDir, config.assetsDir ? [config.assetsDir] : undefined);
     this.historyImages = new HistoryImages(join(config.stateDir, 'history-images'));
     this.cloud = new CloudCli(config.cloudcli);
-    this.ownership = new Ownership(this.cloud, this.state, config.workRoot, (sessionId) => {
-      const s = this.agy.get(sessionId);
-      return s ? { path: s.projectPath, provider: 'agy' } : undefined;
-    });
+    this.tiers = new CodexTiers(config);
+    this.mcpStatus = new CodexMcpStatus(this.state, this.cloud, config);
+    this.ownership = new Ownership(this.cloud, this.state, config.workRoot);
     this.admission = new Admission(() => this.state.limits);
+    this.goals = new CodexGoals(this.state, this.ownership, this.cloud,
+      id => this.busy(id) || this.admission.isQueued(id), config.codexHome, config.codexBin);
     this.hostSsh = new HostSsh(config.sshDir);
-    this.usage = new UsageIndex(config.claudeProjectsDir);
+    this.compactions = new CodexCompactions({
+      state: this.state, ownership: this.ownership, admission: this.admission, goals: this.goals, cloud: this.cloud,
+      busy: id => this.busy(id) || this.scheduling.has(id), home: config.codexHome, bin: config.codexBin,
+    });
     this.codexUsage = new CodexUsageIndex(config.codexSessionsDir ?? join(config.codexHome ?? join(homedir(), '.codex'), 'sessions'));
     this.tunnels = new Tunnels((keyId) => this.hub.hostPeer(keyId), log);
     this.interjections = new Interjections({
       cloud: this.cloud,
       stateDir: config.stateDir,
-      settingsPath: config.claudeSettingsPath,
       codexHome: config.codexHome,
       codexBin: config.codexBin,
       notify: (keyId, frame) => this.hub.notifyAll(keyId, frame),
       // 这一轮已结束：请一个在线客户端用该会话上次的选项把插话作为下一条消息发出
-      fallback: (keyId, frame) => this.hub.notifyOne(keyId, { ...frame, options: this.hub.lastOptions.get(String(frame.sessionId)) ?? null }),
+      fallback: (keyId, frame) => this.hub.notifyOne(keyId, { ...frame, options: this.hub.fallbackOptionsFor(keyId, String(frame.sessionId)) }),
       log,
     });
     this.stopGuard = new StopGuard({
@@ -356,10 +377,18 @@ export class Gateway {
       dispatch: (frame) => this.hub.dispatchViaGateway(frame),
       notify: (keyId, frame) => this.hub.notifyAll(keyId, frame),
       log,
-      sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy });
+    this.hub = new ChatHub({
+      cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state,
+      hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs,
+      interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId),
+      quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps,
+      threadChanged: (sessionId) => this.codexThreads.delete(sessionId),
+      latestContext: (sessionId) => this.latestContext(sessionId),
+      priority: () => this.tiers.priority(),
+      goalChanging: (sessionId) => this.goals.changing(sessionId),
+    });
   }
 
   authenticate(req: IncomingMessage): KeyRecord | null {
@@ -373,15 +402,16 @@ export class Gateway {
 
   /** 会话是否还在工作：网关发起的一轮在跑，或这一轮结束后后台任务还在跑（插话据此决定是否送达）。 */
   busy(sessionId: string): boolean {
-    return this.admission.isActive(sessionId) || this.backgroundSessions.has(sessionId) || this.agy.isRunning(sessionId);
+    return this.admission.isActive(sessionId) || this.backgroundSessions.has(sessionId);
   }
 
   /** 只剩后台任务的会话 → 所属 Key（管理端据此显示每把 Key 的后台任务数） */
   private backgroundOwners = new Map<string, string>();
 
-  /** 这把 Key 计入用量的记录（Claude、Codex 或 Antigravity）：只算已用额度归零之后的 */
-  keyUsage(key: KeyRecord, provider: 'claude' | 'codex' | 'agy' = 'claude'): UsageRecord[] {
-    const records = (provider === 'codex' ? this.codexUsage : provider === 'agy' ? this.agy : this.usage).records(key.projects);
+  /** 只统计该 Key 自上次额度重置之后的 Codex 记录。 */
+  keyUsage(key: KeyRecord): UsageRecord[] {
+    const foreign = this.state.keys().filter((row) => row.id !== key.id).flatMap((row) => row.projects);
+    const records = this.codexUsage.records(key.projects, foreign);
     return key.usageResetAt ? records.filter((r) => r.ts >= key.usageResetAt!) : records;
   }
 
@@ -393,36 +423,6 @@ export class Gateway {
     return out;
   }
 
-  /**
-   * 删掉查询额度在 CloudCLI 里留下的项目（经 CloudCLI 的删除接口：数据库记录与对话记录一并删除）。
-   * match 为查询目录路径，或判断路径的函数。CloudCLI 要等文件变化约 2 秒后才登记，所以先等一会儿。
-   */
-  async removeProbeProjects(match: string | ((path: string) => boolean), waitMs = match instanceof Function ? 0 : 3_000): Promise<number> {
-    if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
-    const hit = typeof match === 'string' ? (path: string) => resolvePath(path) === resolvePath(match) : match;
-    this.ownership.invalidate();
-    const targets = (await this.ownership.allProjects(0)).filter((p) => hit(p.path) && !this.state.ownerOfProject(p.path));
-    let removed = 0;
-    for (const p of targets) {
-      try {
-        await this.cloud.request('DELETE', `/api/projects/${encodeURIComponent(p.projectId)}?force=true`);
-        removed++;
-      } catch (error) {
-        log('删除额度查询留下的项目失败：' + (error as Error).message);
-      }
-    }
-    this.ownership.invalidate();
-    if (typeof match === 'string') {
-      // 对话记录删掉后只剩空目录，一并移除
-      try {
-        rmdirSync(join(this.config.claudeProjectsDir ?? join(homedir(), '.claude', 'projects'), resolvePath(match).replace(/[^A-Za-z0-9]/g, '-')));
-      } catch {
-        /* 不存在或不是空目录 */
-      }
-    }
-    return removed;
-  }
-
   /** 立即校正一次（测试用；平时每 4 秒自动进行）。 */
   reconcileNow(): Promise<void> {
     return this.reconcile();
@@ -431,29 +431,25 @@ export class Gateway {
   private async reconcile() {
     try {
       const running = await this.cloud.data<{ sessions: Array<{ sessionId: string; provider?: string; background?: boolean }> }>('GET', '/api/providers/sessions/running');
-      this.backgroundSessions = new Set(running.sessions.filter((s) => s.background === true).map((s) => s.sessionId));
-      const owners = new Map<string, string>();
-      for (const id of this.backgroundSessions) {
-        const path = await this.ownership.sessionPath(id);
-        const owner = path ? this.state.ownerOfProject(path) : undefined;
-        if (owner) owners.set(id, owner.id);
-      }
-      this.backgroundOwners = owners;
-      // 只剩后台任务的会话不占并发名额（Claude 并没有在生成）
-      const live = running.sessions.filter((s) => s.background !== true);
-      const ids = new Set(live.map((s) => s.sessionId));
-      // Antigravity 对话不在 CloudCLI 的运行列表里：以网关自己的为准
-      for (const r of this.agy.running()) {
-        ids.add(r.sessionId);
-        this.admission.markRunning(r.sessionId, r.keyId, 'agy');
-      }
-      for (const s of live) {
+      const background = new Map<string, string>();
+      const ids = new Set<string>();
+      for (const s of running.sessions) {
+        if (s.provider !== undefined && s.provider !== 'codex') continue;
         const path = await this.ownership.sessionPath(s.sessionId);
         const owner = path ? this.state.ownerOfProject(path) : undefined;
-        if (owner) this.admission.markRunning(s.sessionId, owner.id, poolOf(s.provider));
+        if (!owner) continue;
+        if (s.background) {
+          background.set(s.sessionId, owner.id);
+          continue;
+        }
+        ids.add(s.sessionId);
+        this.admission.markRunning(s.sessionId, owner.id, path ?? undefined);
       }
+      this.backgroundOwners = background;
+      this.backgroundSessions = new Set(background.keys());
       this.admission.reconcile(ids);
-      // 有未送达插话、但已彻底空闲的会话（例如后台任务被停掉、Claude 没有再开一轮）：改作下一条消息发出
+      this.hub.turns.reconcile(sessionId => this.admission.isActive(sessionId));
+      // 有未送达插话、但已彻底空闲的会话（例如后台任务被停掉、Codex 没有再开一轮）：改作下一条消息发出
       for (const sessionId of this.interjections.pendingSessions()) {
         if (!this.busy(sessionId) && !ids.has(sessionId)) this.interjections.sessionFinished(sessionId);
       }
@@ -503,69 +499,126 @@ export class Gateway {
       const snap = this.admission.snapshot();
       return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), limits: snap.limits, server: { active: snap.active, queued: snap.queued }, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
     }
-    const withFolder = <P extends { path: string }>(p: P) => ({ ...p, localFolder: this.state.folderOf(key.id, p.path) ?? null });
-    // 项目里的 Antigravity 对话（网关自己记录）与 CloudCLI 的对话合在一起，按最近活动排序
-    const withAgy = (p: CloudProject): CloudProject => {
-      const extra = this.agy.list(p.path);
-      if (!extra.length) return p;
-      const shown = Array.isArray(p.sessions) ? (p.sessions as SessionItem[]) : [];
-      const total = (p.sessionMeta?.total ?? shown.length) + extra.length;
-      const size = Math.max(20, shown.length);
-      return { ...p, sessions: [...shown, ...extra].sort(byActivity).slice(0, size), sessionMeta: { total, hasMore: total > size } };
-    };
-    if (method === 'GET' && path === '/v1/projects') return json(res, 200, { projects: (await own.ownedProjects(key)).map(withAgy).map(withFolder) });
+    const withFolder = <P extends { path: string }>(p: P) => ({
+      ...p,
+      localFolder: this.state.folderOf(key.id, p.path) ?? null,
+      serverOnly: this.state.isServerOnly(key.id, p.path),
+      standalone: this.state.isStandalone(p.path) || undefined,
+    });
+    if (method === 'GET' && path === '/v1/projects') {
+      const projects = await Promise.all((await own.ownedProjects(key)).map(async (project) => {
+        const { sessions, sessionMeta } = await own.page(project, 0, 20);
+        return withFolder({ ...project, sessions, sessionMeta });
+      }));
+      return json(res, 200, { projects });
+    }
+    if (method === 'GET' && path === '/v1/projects/archived') {
+      return json(res, 200, { projects: (await own.archivedProjects(key)).map(withFolder) });
+    }
+    if (method === 'POST' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/restore$/))) {
+      requireCodex(key);
+      const projectId = m[1]!;
+      const project = (await own.archivedProjects(key)).find((p) => p.projectId === projectId);
+      if (!project) throw new NotFound('已归档项目');
+      await this.cloud.request('POST', `/api/projects/${projectId}/restore`, {});
+      own.invalidate();
+      return json(res, 200, { ok: true });
+    }
+    if ((method === 'GET' || method === 'POST' || method === 'PUT') && (m = path.match(/^\/v1\/skills(?:\/([a-f0-9]{64}))?$/))) {
+      requireCodex(key);
+      const ids = url.searchParams.getAll('projectId');
+      if (ids.length > 1) throw new UpstreamError(400, '只能选择一个项目', 'INVALID_PROJECT');
+      const projectId = ids[0];
+      const project = projectId === undefined ? undefined : await own.project(key, projectId);
+      const body = method === 'GET' ? {} : await readBody(req, 768 * 1024);
+      if (body.projectId !== undefined && body.projectId !== projectId) throw new UpstreamError(400, '技能项目不匹配', 'INVALID_PROJECT');
+      if (method === 'POST' && body.scope !== undefined && body.scope !== 'repo') throw new UpstreamError(400, '只能创建项目技能', 'INVALID_SKILL_SCOPE');
+      const response = await this.skills.request(key, project, m[1], method, body);
+      return json(res, method === 'POST' ? 201 : 200, response);
+    }
     if (method === 'GET' && path === '/v1/search') {
       // 按内容搜索对话：交给 CloudCLI 自带的全文搜索，只返回这把 Key 自己的项目
       const q = String(url.searchParams.get('q') ?? '').trim();
       if (q.length < 2 || q.length > 200) return json(res, 200, { results: [] });
       const owned = new Map((await own.ownedProjects(key)).map((p) => [resolvePath(p.path), p.projectId]));
       const found = await this.cloud.searchSessions(q, 100);
-      const results = found.flatMap((r) => {
-        const projectId = r.projectName ? owned.get(resolvePath(r.projectName)) : undefined;
-        if (!projectId) return [];
-        return [{ projectId, sessions: (r.sessions ?? []).filter((x) => typeof x.sessionId === 'string').map((x) => ({ sessionId: x.sessionId as string, snippet: firstSnippet(x) })) }];
-      });
-      // Antigravity 对话的记录在网关这里，单独搜
-      for (const hit of await this.agy.search(new Set(owned.keys()), q)) {
-        const projectId = owned.get(resolvePath(hit.projectPath));
+      const results: Array<{ projectId: string; sessions: Array<{ sessionId: string; snippet?: string }> }> = [];
+      for (const candidate of found) {
+        if (!candidate.projectName) continue;
+        const projectId = owned.get(resolvePath(candidate.projectName));
         if (!projectId) continue;
-        let entry = results.find((r) => r.projectId === projectId);
-        if (!entry) results.push((entry = { projectId, sessions: [] }));
-        entry.sessions.push({ sessionId: hit.sessionId, snippet: hit.snippet.slice(0, 160) });
+        const sessions = [];
+        for (const row of candidate.sessions ?? []) {
+          if (typeof row.sessionId !== 'string' || (row.provider !== undefined && row.provider !== 'codex')) continue;
+          // 搜索结果中的 projectName 是聚合字段，仍逐个会话验证归属与类型。
+          const actualPath = await own.sessionPath(row.sessionId);
+          if (actualPath && actualPath === candidate.projectName && key.projects.includes(actualPath)) {
+            sessions.push({ sessionId: row.sessionId, snippet: firstSnippet(row) });
+          }
+        }
+        if (sessions.length) results.push({ projectId, sessions });
       }
       return json(res, 200, { results });
     }
     if (method === 'POST' && path === '/v1/projects') {
+      requireCodex(key);
       const body = await readBody(req);
       const folder = body.folder === undefined ? undefined : validFolderOr400(body.folder);
-      const project = await own.createProject(key, body.name);
+      if (body.serverOnly !== undefined && typeof body.serverOnly !== 'boolean') throw new UpstreamError(400, '云端项目选项无效', 'INVALID_PROJECT');
+      if (body.standalone !== undefined && typeof body.standalone !== 'boolean') throw new UpstreamError(400, '独立聊天选项无效', 'INVALID_PROJECT');
+      if (body.standalone && body.serverOnly === false) throw new UpstreamError(400, '独立聊天必须使用独立的云端工作区', 'INVALID_PROJECT');
+      const mode = body.standalone ? 'standalone' : body.serverOnly ? 'serverOnly' : undefined;
+      if (folder && mode) throw new UpstreamError(400, '云端项目不能同时绑定电脑文件夹', 'INVALID_PROJECT');
+      requireCodex(key);
+      const project = await own.createProject(key, body.name, mode);
       if (folder) this.state.setFolder(key.id, project.path, folder);
-      return json(res, 201, { project: withFolder(project) });
+      return json(res, 201, { project: withFolder({ ...project, sessions: [], sessionMeta: { total: 0, hasMore: false } }) });
     }
     if ((method === 'PUT' || method === 'DELETE') && (m = path.match(/^\/v1\/projects\/([\w-]+)$/))) {
+      requireCodex(key);
       const project = await own.project(key, m[1]!);
       if (method === 'PUT') {
         const name = String((await readBody(req)).displayName ?? '').trim();
         if (!name || name.length > 64 || /[\r\n]/.test(name)) throw new UpstreamError(400, '项目名须为 1–64 个字符', 'INVALID_NAME');
+        if (!key.projects.includes(project.path)) throw new NotFound('项目');
+        requireCodex(key);
         await this.cloud.request('PUT', `/api/projects/${project.projectId}/rename`, { displayName: name });
       } else {
         // 归档（CloudCLI 的删除）：从列表隐藏，不删除磁盘上的文件与对话记录
+        if (this.compactions.activeFor(key).some(job => job.path === project.path)) {
+          throw new UpstreamError(409, '项目中的对话正在压缩上下文，请稍后再归档', 'COMPACT_BUSY');
+        }
         await this.cloud.request('DELETE', `/api/projects/${project.projectId}`);
       }
       own.invalidate();
       return json(res, 200, { ok: true });
     }
+    if (method === 'GET' && path === '/v1/codex/mcp') {
+      requireCodex(key);
+      if (url.search) throw new UpstreamError(400, 'MCP 状态请求不接受查询参数', 'INVALID_MCP_STATUS');
+      const control = new AbortController();
+      const stop = () => control.abort();
+      res.once('close', stop);
+      try {
+        if (!res.destroyed) return json(res, 200, await this.mcpStatus.read(key, control));
+        return;
+      } finally {
+        res.off('close', stop);
+      }
+    }
     if (method === 'GET' && path === '/v1/quota') {
+      requireCodex(key);
       // 只读缓存（旧客户端自动带的 refresh=1 也不触发查询）：查询只在有人手动点"查询额度"时进行
       return json(res, 200, this.quota.peek() ?? NO_QUOTA);
     }
-    if (method === 'POST' && path === '/v1/quota/refresh') {
-      // 客户端手动点"查询额度"（0.21.0 起）：查一次，结果推给所有在线客户端；管理端读网关状态时也会拿到这个新数值。
-      // 20 秒内重复点直接返回刚查到的结果，同时点的合并成一次查询
+    if (method === 'POST' && (path === '/v1/codex/quota/refresh' || path === '/v1/quota/refresh')) {
+      requireCodex(key);
+      // 手动查询并推送给在线客户端，20 秒内的重复刷新复用一次 RPC。
       return json(res, 200, await this.quota.refresh());
     }
     if (method === 'POST' && path === '/v1/assets') {
-      // 原始字节上传：文件名与类型放在查询参数里，单个文件最多 10 MB（与 CloudCLI 一致）
+      requireCodex(key);
+      // 与 CloudCLI 一致，单个文件最多 10 MiB。
       const name = (url.searchParams.get('name') ?? 'file').slice(0, 200) || 'file';
       const type = (url.searchParams.get('type') ?? 'application/octet-stream').slice(0, 100);
       const chunks: Buffer[] = [];
@@ -580,7 +633,7 @@ export class Gateway {
       const data = Buffer.concat(chunks);
       const [record] = await this.cloud.upload(isImage ? 'images' : 'files', name, type, data);
       if (!record) throw new UpstreamError(502, '上传没有返回结果', 'UPLOAD_FAILED');
-      // 原文件原样交给 Claude（CloudCLI 只告诉它文件路径），由它自己读取或写脚本处理
+      // 原文件原样交给 Codex（CloudCLI 只告诉它文件路径），由它自己读取或写脚本处理
       this.uploads.set(record.path, { keyId: key.id, at: Date.now(), name, ...(isImage ? { digest: imageDigest(data.toString('base64')) } : {}) });
       return json(res, 201, { ...record, kind: isImage ? 'image' : 'file' });
     }
@@ -589,7 +642,7 @@ export class Gateway {
       const file = url.searchParams.get('path') ?? '';
       if (file.startsWith(HISTORY_IMAGE_PREFIX)) {
         // 对话记录里存出来的图片（见 slimHistory）
-        const img = this.historyImages.read(file);
+        const img = this.historyImages.read(file, key.id);
         if (!img) return fail(res, 404, 'NOT_FOUND', '图片不存在');
         return json(res, 200, { dataUrl: `data:${img.type};base64,${img.data.toString('base64')}` });
       }
@@ -604,52 +657,78 @@ export class Gateway {
       const tz = Number(url.searchParams.get('tz') ?? -480);
       const record = this.state.byId(key.id);
       const opts = { days, rate: USD_CNY, tzOffsetMinutes: Number.isFinite(tz) ? tz : -480 };
-      // 顶层是 Claude（旧客户端只认这部分），Codex 单独放在 codex 里（0.24.0 起），Antigravity 放在 agy 里（0.35.0 起）
-      return json(res, 200, { ...summarize(this.keyUsage(record), opts), codex: summarize(this.keyUsage(record, 'codex'), opts), agy: summarize(this.keyUsage(record, 'agy'), opts) });
+      const codex = summarize(this.keyUsage(record), opts);
+      return json(res, 200, { ...codex, codex });
     }
     if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/folder$/))) {
+      requireCodex(key);
       const project = await own.project(key, m[1]!);
+      if (this.state.isStandalone(project.path)) throw new UpstreamError(409, '独立聊天不能绑定本机文件夹', 'STANDALONE_PROJECT');
       const folder = validFolderOr400((await readBody(req)).folder);
       this.state.setFolder(key.id, project.path, folder);
-      return json(res, 200, { project: withFolder(project) });
+      const { sessions, sessionMeta } = await own.page(project, 0, 20);
+      return json(res, 200, { project: withFolder({ ...project, sessions, sessionMeta }) });
     }
     if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/sessions$/))) {
       const project = await own.project(key, m[1]!);
-      const limit = Math.min(100, Number(url.searchParams.get('limit') ?? 20) || 20);
-      const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
-      const extra = this.agy.list(project.path);
-      if (!extra.length) return json(res, 200, await this.cloud.request('GET', `/api/projects/${project.projectId}/sessions?limit=${limit}&offset=${offset}`));
-      // 有 Antigravity 对话：和 CloudCLI 的从头合并排序后再取这一页（CloudCLI 一次最多给 200 条）
-      const page = await this.cloud.request<{ sessions?: SessionItem[]; total?: number }>('GET', `/api/projects/${project.projectId}/sessions?limit=${Math.min(200, offset + limit)}&offset=0`);
-      const merged = [...(page.sessions ?? []), ...extra].sort(byActivity);
-      const total = (page.total ?? page.sessions?.length ?? 0) + extra.length;
-      return json(res, 200, { ...page, sessions: merged.slice(offset, offset + limit), total, hasMore: offset + limit < total });
+      const limit = Math.max(1, Math.min(100, Math.floor(Number(url.searchParams.get('limit') ?? 20) || 20)));
+      const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset') ?? 0) || 0));
+      return json(res, 200, await own.page(project, offset, limit));
     }
     if (method === 'POST' && path === '/v1/sessions') {
       const body = await readBody(req);
-      const project = await own.project(key, String(body.projectId ?? ''));
-      // 对话属于哪一家在新建时定下，之后不能改（0.24.0 起可选 codex，0.35.0 起可选 agy，默认 claude）
-      if (body.provider !== undefined && body.provider !== 'claude' && body.provider !== 'codex' && body.provider !== 'agy') throw new UpstreamError(400, '不支持的类型', 'INVALID_PROVIDER');
-      // 管理端给这把 Key 设定的可用类型（0.31.0 起）
-      const denied = providerDenied(key, body.provider === 'codex' ? 'codex' : body.provider === 'agy' ? 'agy' : 'claude');
-      if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
-      if (body.provider === 'agy') {
-        // Antigravity 对话不经 CloudCLI：网关自己记录，第一次发消息时才在 agy 里建对话
-        if (!this.agy.status().installed) throw new UpstreamError(409, '服务器上没有安装 Antigravity', 'PROVIDER_UNAVAILABLE');
-        const s = this.agy.create(project.path);
-        return json(res, 201, { sessionId: s.id, provider: 'agy', projectPath: project.path });
+      if (typeof body.projectId !== 'string') throw new UpstreamError(400, '请选择项目', 'INVALID_PROJECT');
+      const project = await own.project(key, body.projectId);
+      onlyCodex(body.provider);
+      requireCodex(key);
+      const standalone = this.state.isStandalone(project.path);
+      if (standalone && (this.startingStandalone.has(project.path) || this.state.standaloneSession(project.path))) {
+        throw new UpstreamError(409, '请为新聊天创建独立工作区', 'STANDALONE_IN_USE');
       }
-      const created = await this.cloud.data<{ sessionId: string }>('POST', '/api/providers/sessions', {
-        provider: body.provider === 'codex' ? 'codex' : 'claude',
-        projectPath: project.path,
-        initialMessage: typeof body.initialMessage === 'string' ? body.initialMessage.slice(0, 2000) : '',
-      });
-      own.rememberSession(created.sessionId, project.path, body.provider === 'codex' ? 'codex' : 'claude');
-      return json(res, 201, created);
+      if (standalone) this.startingStandalone.add(project.path);
+      try {
+        const created = await this.cloud.data<CreatedSession>('POST', '/api/providers/sessions', {
+          provider: 'codex',
+          projectPath: project.path,
+          initialMessage: typeof body.initialMessage === 'string' ? body.initialMessage.slice(0, 2000) : '',
+        });
+        const session = confirmSession(own, created, project.path);
+        if (standalone) this.state.startStandalone(project.path, session.sessionId);
+        return json(res, 201, session);
+      } finally {
+        if (standalone) this.startingStandalone.delete(project.path);
+      }
+    }
+    if (method === 'GET' && path === '/v1/sessions/archived') {
+      const page = await this.cloud.data<{ sessions: ArchivedSession[] }>('GET', '/api/providers/sessions/archived');
+      const rows = (page?.sessions ?? []).filter((s) => s.provider === 'codex' && s.projectId && s.projectPath && key.projects.includes(s.projectPath));
+      return json(res, 200, { sessions: rows });
+    }
+    if (method === 'POST' && (m = path.match(/^\/v1\/sessions\/([\w-]+)\/(fork|restore)$/))) {
+      requireCodex(key);
+      const sessionId = m[1]!;
+      await own.assertSession(key, sessionId);
+      if (m[2] === 'restore') {
+        const restored = await this.cloud.data('POST', `/api/providers/sessions/${sessionId}/restore`, {});
+        own.invalidate();
+        return json(res, 200, restored);
+      }
+      const body = await readBody(req);
+      const params: { upToAnchorId?: string; title?: string } = {};
+      if (body.upToAnchorId !== undefined) {
+        if (typeof body.upToAnchorId !== 'string' || !body.upToAnchorId.trim() || body.upToAnchorId.length > 512) throw new UpstreamError(400, '分支锚点无效', 'INVALID_ANCHOR');
+        params.upToAnchorId = body.upToAnchorId.trim();
+      }
+      if (typeof body.title === 'string' && body.title.trim()) params.title = body.title.trim().slice(0, 200);
+      const projectPath = await own.sessionPath(sessionId);
+      if (!projectPath || !key.projects.includes(projectPath)) throw new NotFound('会话');
+      requireCodex(key);
+      const created = await this.cloud.data<CreatedSession>('POST', `/api/providers/sessions/${sessionId}/fork`, params);
+      return json(res, 201, confirmSession(own, created, projectPath));
     }
     if (method === 'GET' && path === '/v1/running') {
       // 这把 Key 正在运行的对话，以及这一轮结束后仍在运行的后台任务（后台命令、子代理、工作流）
-      const data = await this.cloud.data<{ sessions?: Array<{ sessionId: string; background?: boolean; tasks?: Array<Record<string, unknown>> }> }>('GET', '/api/providers/sessions/running');
+      const data = await this.cloud.data<{ sessions?: Array<{ sessionId: string; provider?: string; background?: boolean; tasks?: Array<Record<string, unknown>> }> }>('GET', '/api/providers/sessions/running');
       const out: Array<{ sessionId: string; projectId?: string; background: boolean; tasks: Array<{ taskId: string; taskType?: string; description?: string; workflowName?: string; startedAt?: number }> }> = [];
       // 所在项目（0.21.0 起）：客户端据此在左侧给正在工作的项目显示转圈。项目 ID 不会变，项目列表用较久的缓存
       let projects: Awaited<ReturnType<typeof own.allProjects>> | undefined;
@@ -660,6 +739,7 @@ export class Gateway {
         return projects.find((p) => p.path === path)?.projectId;
       };
       for (const s of data?.sessions ?? []) {
+        if (s.provider !== undefined && s.provider !== 'codex') continue;
         if (typeof s.sessionId !== 'string' || !(await own.ownsSession(key, s.sessionId))) continue;
         out.push({
           sessionId: s.sessionId,
@@ -676,8 +756,10 @@ export class Gateway {
             })),
         });
       }
-      for (const r of this.agy.running()) {
-        if (r.keyId === key.id || (await own.ownsSession(key, r.sessionId))) out.push({ sessionId: r.sessionId, projectId: await projectOf(r.sessionId), background: false, tasks: [] });
+      for (const { sessionId } of this.compactions.activeFor(key)) {
+        if (out.some(row => row.sessionId === sessionId)) continue;
+        const job = { sessionId, projectId: await projectOf(sessionId), background: false, compacting: true, tasks: [] };
+        out.push(job);
       }
       return json(res, 200, { running: out });
     }
@@ -691,7 +773,7 @@ export class Gateway {
     if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/scheduled(?:\/([\w-]+))?$/))) {
       const sessionId = m[1]!;
       await own.assertSession(key, sessionId);
-      const list = async () => ((await this.cloud.data<ScheduledMessage[]>('GET', `/api/scheduled-messages?sessionId=${encodeURIComponent(sessionId)}`)) ?? []).map(stripScheduled);
+      const list = async () => ((await this.cloud.data<ScheduledMessage[]>('GET', `/api/scheduled-messages?sessionId=${encodeURIComponent(sessionId)}`)) ?? []).filter((m) => m.sessionId === sessionId).map(stripScheduled);
       if (method === 'GET' && !m[2]) return json(res, 200, { scheduled: await list() });
       if (method === 'POST' && !m[2]) {
         const body = await readBody(req, 512 * 1024);
@@ -699,24 +781,46 @@ export class Gateway {
         if (!text || text.length > 100_000) throw new UpstreamError(400, '定时消息内容为空或过长', 'INVALID_CONTENT');
         const when = new Date(String(body.scheduledFor ?? ''));
         if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60_000) throw new UpstreamError(400, '发送时间无效或已经过去', 'INVALID_SCHEDULE_TIME');
-        const denied = providerDenied(key, poolOf(await own.sessionProvider(sessionId)));
-        if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
-        // 定时发送由 CloudCLI 执行，它不认识 Antigravity 对话
-        if (this.agy.has(sessionId)) throw new UpstreamError(400, 'Antigravity 对话暂不支持定时消息', 'UNSUPPORTED');
-        // 与即时发送相同的规则：必须先绑定本机文件夹；需要时附上本机远程控制说明（斜杠命令除外）
+        if (when.getTime() - Date.now() > 365 * 86_400_000) throw new UpstreamError(400, '定时消息最多提前 365 天', 'INVALID_SCHEDULE_TIME');
+        requireCodex(key);
+        // 与即时发送保持一致，明确绑定电脑时仍附上本机说明。
         const mobile = req.headers['x-smartrouter-client'] === 'mobile';
         const projectPath = await own.sessionPath(sessionId);
         const folder = projectPath ? this.state.folderOf(key.id, projectPath) : undefined;
-        if (!folder && !mobile) throw new UpstreamError(409, '请先为这个项目选择本机文件夹', 'FOLDER_REQUIRED');
+        if (!folder && !mobile && !(projectPath && this.state.isServerOnly(key.id, projectPath))) throw new UpstreamError(409, '请先为这个项目选择本机文件夹', 'FOLDER_REQUIRED');
         let content = text;
         const host = this.state.byId(key.id).host;
         // 定时消息到点时电脑是否在线无法预知：电脑上定的、或手机定时电脑正在线，都附本机说明
         const useHost = host && folder && (!mobile || this.hub.hostOnline(key.id));
         if (!text.startsWith('/')) content = `${text}\n\n${useHost ? hostGuidance(host, folder, this.hostSsh.configPath(key.id), this.hostSsh.alias(key.id)) : serverGuidance(Boolean(folder) && mobile)}`;
-        const options = { ...((body.options && typeof body.options === 'object' ? body.options : {}) as Record<string, unknown>) };
-        for (const name of [...FORBIDDEN_OPTIONS, 'images', 'files', 'attachments']) delete options[name];
-        const created = await this.cloud.data<ScheduledMessage>('POST', '/api/scheduled-messages', { sessionId, content, options, scheduledFor: when.toISOString() });
-        return json(res, 201, { scheduled: stripScheduled({ ...created, content: text }) });
+        if (content.length > 100_000) throw new UpstreamError(400, '定时消息加上项目说明后超过 100000 字，请缩短消息', 'INVALID_CONTENT');
+        onlyCodex(body.provider);
+        onlyCodex((body.options as Record<string, unknown> | undefined)?.provider);
+        if ((body.options as Record<string, unknown> | undefined)?.goal !== undefined) {
+          throw new UpstreamError(400, '定时消息不能新建目标', 'INVALID_GOAL');
+        }
+        if ((body.options as Record<string,unknown> | undefined)?.planMode !== undefined) {
+          throw new UpstreamError(400, '定时消息不支持交互式计划', 'INVALID_PLAN');
+        }
+        const tier = (body.options as Record<string,unknown> | undefined)?.serviceTier;
+        if (tier !== undefined && tier !== 'default') {
+          throw new UpstreamError(400, '定时发送不支持 Fast，请使用标准速度', 'INVALID_TIER');
+        }
+        await this.cloud.checkCodexOptions(body.options);
+        // 读取请求体时可能发生项目移交、Key 撤销或 Codex 停用，入上游队列前重新检查。
+        if (!projectPath || !key.projects.includes(projectPath)) throw new NotFound('会话');
+        requireCodex(key);
+        const options = deferredCodexOptions(body.options);
+        if (this.admission.exclusive(sessionId)) throw new UpstreamError(409, '正在压缩上下文，请稍后再定时发送', 'COMPACT_BUSY');
+        this.scheduling.set(sessionId, (this.scheduling.get(sessionId) ?? 0) + 1);
+        try {
+          const created = await this.cloud.data<ScheduledMessage>('POST', '/api/scheduled-messages', { sessionId, content, options, scheduledFor: when.toISOString() });
+          return json(res, 201, { scheduled: stripScheduled({ ...created, content: text }) });
+        } finally {
+          const count = (this.scheduling.get(sessionId) ?? 1) - 1;
+          if (count) this.scheduling.set(sessionId, count);
+          else this.scheduling.delete(sessionId);
+        }
       }
       if (method === 'DELETE' && m[2]) {
         // 只能取消这个会话自己的定时消息
@@ -724,6 +828,27 @@ export class Gateway {
         await this.cloud.data('DELETE', `/api/scheduled-messages/${encodeURIComponent(m[2])}`);
         return json(res, 200, { cancelled: true });
       }
+    }
+    if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/compact$/)) && (method === 'POST' || method === 'DELETE')) {
+      requireCodex(key);
+      const sessionId = m[1]!;
+      if (method === 'DELETE') return json(res, 200, await this.compactions.cancel(key, sessionId));
+      const body = await readBody(req, 8192);
+      const control = new AbortController();
+      const stop = () => control.abort();
+      res.once('close', stop);
+      try {
+        if (res.destroyed) return;
+        const result = await this.compactions.run(key, sessionId, body, control);
+        return json(res, 200, result);
+      } finally {
+        res.off('close', stop);
+      }
+    }
+    if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/goal$/)) && (method === 'GET' || method === 'PUT' || method === 'DELETE')) {
+      requireCodex(key);
+      const body = method === 'PUT' ? await readBody(req, 64 * 1024) : undefined;
+      return json(res, 200, await this.goals.request(key, m[1]!, method, body));
     }
     if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/interjections$/)) && method === 'GET') {
       await own.assertSession(key, m[1]!);
@@ -733,25 +858,6 @@ export class Gateway {
       const sessionId = m[1]!;
       await own.assertSession(key, sessionId);
       const sub = m[2];
-      if (this.agy.has(sessionId)) {
-        // Antigravity 对话：记录在网关这里
-        if (method === 'GET' && sub === '/messages') {
-          const limit = url.searchParams.get('limit');
-          const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
-          return json(res, 200, slimHistory(await this.agy.history(sessionId, limit ? Math.min(500, Number(limit) || 50) : undefined, offset)));
-        }
-        if (method === 'GET' && sub === '/token-usage') return json(res, 200, this.agy.get(sessionId)?.context ?? {});
-        if (method === 'GET' && !sub) return json(res, 200, this.agy.details(sessionId));
-        if (method === 'PUT' && !sub) {
-          const summary = String((await readBody(req)).summary ?? '').trim().slice(0, 200);
-          this.agy.rename(sessionId, summary);
-          return json(res, 200, { sessionId, summary });
-        }
-        if (method === 'DELETE' && !sub) {
-          this.agy.archive(sessionId);
-          return json(res, 200, { sessionId, archived: true });
-        }
-      }
       if (method === 'GET' && sub === '/messages') {
         const limit = url.searchParams.get('limit');
         const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
@@ -761,52 +867,57 @@ export class Gateway {
           const digest = imageDigest(base64);
           const upload = this.uploads.findImage(digest, key.id);
           if (upload) return upload;
-          const path = this.historyImages.stash(type, base64, digest);
+          const path = this.historyImages.stash(type, base64, digest, key.id);
           return path ? { path } : undefined;
         };
-        const page = capContextWindow(slimHistory(await this.cloud.data('GET', `/api/providers/sessions/${sessionId}/messages?${qs}`), image), this.compactWindow());
+        const page = slimHistory(await this.cloud.data('GET', `/api/providers/sessions/${sessionId}/messages?${qs}`), image);
         return json(res, 200, await this.codexContext(sessionId, page));
       }
       if (method === 'GET' && sub === '/token-usage') return json(res, 200, await this.cloud.data('GET', `/api/providers/sessions/${sessionId}/token-usage`));
       if (method === 'GET' && !sub) return json(res, 200, await this.cloud.data('GET', `/api/providers/sessions/${sessionId}`));
       if (method === 'PUT' && !sub) {
+        requireCodex(key);
         const body = await readBody(req);
-        return json(res, 200, await this.cloud.data('PUT', `/api/providers/sessions/${sessionId}`, { summary: String(body.summary ?? '').slice(0, 200) }));
+        await own.assertSession(key, sessionId);
+        requireCodex(key);
+        const changed = await this.cloud.data('PUT', `/api/providers/sessions/${sessionId}`, { summary: String(body.summary ?? '').slice(0, 200) });
+        own.invalidate();
+        return json(res, 200, changed);
       }
-      // 只归档，不从磁盘删除对话记录。
-      if (method === 'DELETE' && !sub) return json(res, 200, await this.cloud.data('DELETE', `/api/providers/sessions/${sessionId}`));
+      // 仅归档。永远不向 CloudCLI 转发 force / deletedFromDisk 等永久删除选项。
+      if (method === 'DELETE' && !sub) {
+        requireCodex(key);
+        if (this.admission.exclusive(sessionId)) throw new UpstreamError(409, '正在压缩这段对话，请稍后再归档', 'COMPACT_BUSY');
+        const archived = await this.cloud.data('DELETE', `/api/providers/sessions/${sessionId}`);
+        own.invalidate();
+        return json(res, 200, archived);
+      }
     }
     if (method === 'GET' && path === '/v1/models') {
-      if (url.searchParams.get('provider') === 'agy') return json(res, 200, { provider: 'agy', models: { OPTIONS: await this.agy.models() } });
-      const provider = url.searchParams.get('provider') === 'codex' ? 'codex' : 'claude';
-      return json(res, 200, await this.cloud.data('GET', `/api/providers/${provider}/models`));
+      requireCodex(key);
+      for (const provider of url.searchParams.getAll('provider')) onlyCodex(provider);
+      const catalog = await this.cloud.data<{ provider?: unknown; models?: { OPTIONS?: unknown[] } }>('GET', '/api/providers/codex/models');
+      requireCodex(key);
+      // 旧版可能省略 provider。目录本身保留 DEFAULT、自定义模型和上游声明的推理强度。
+      if ((catalog?.provider !== undefined && catalog.provider !== 'codex') || !Array.isArray(catalog?.models?.OPTIONS)) {
+        throw new UpstreamError(502, 'CloudCLI 未返回 Codex 模型目录', 'INVALID_MODEL_CATALOG');
+      }
+      const native = supportsNativeTurns(await this.cloud.codexStatus());
+      const allowed = native ? await this.tiers.priority() : new Set<string>();
+      requireCodex(key);
+      const OPTIONS = catalog.models.OPTIONS.map(row => {
+        if (!row || typeof row !== 'object') return row;
+        const { fast: _ignore, ...model } = row as Record<string,unknown>;
+        return typeof model.value === 'string' && allowed.has(model.value) ? { ...model, fast:true } : model;
+      });
+      return json(res, 200, { provider: 'codex', models: { ...catalog.models, OPTIONS } });
     }
     if (method === 'GET' && path === '/v1/providers') {
-      // 新建对话时可选的类型：先看管理端是否给这把 Key 开通；Claude 开通即可用，Codex 还要服务器上装好并已登录
-      const claudeDenied = providerDenied(key, 'claude');
-      const codexDenied = providerDenied(key, 'codex');
-      const codex = codexDenied ? null : await this.cloud.data<{ installed?: boolean; authenticated?: boolean }>('GET', '/api/providers/codex/auth/status').catch(() => null);
-      // Antigravity（0.35.0 起）：只告诉认识它的客户端（带 agy=1），旧客户端不认识这个类型，会把它当成 Claude 新建
-      const agyDenied = providerDenied(key, 'agy');
-      const agy = this.agy.status();
-      const agyEntry = {
-        id: 'agy',
-        label: 'Antigravity',
-        ready: !agyDenied && agy.installed && agy.authenticated,
-        reason: agyDenied ?? (!agy.installed ? '服务器上没有安装 Antigravity' : !agy.authenticated ? '服务器上的 Antigravity 还没登录' : undefined),
-      };
-      return json(res, 200, {
-        providers: [
-          { id: 'claude', label: 'Claude Code', ready: !claudeDenied, reason: claudeDenied },
-          {
-            id: 'codex',
-            label: 'Codex',
-            ready: !codexDenied && Boolean(codex?.installed && codex.authenticated),
-            reason: codexDenied ?? (!codex?.installed ? '服务器上没有安装 Codex' : !codex.authenticated ? '服务器上的 Codex 还没登录' : undefined),
-          },
-          ...(url.searchParams.get('agy') === '1' ? [agyEntry] : []),
-        ],
-      });
+      const denied = providerDenied(key);
+      const codex = denied ? null : await this.cloud.codexStatus();
+      const reason = denied ?? (!codex ? '暂时无法连接 CloudCLI' : !codex.installed ? '服务器上没有安装 Codex' : !codex.authenticated ? '服务器上的 Codex 还没登录' : undefined);
+      const native = supportsCodexGoals(codex) && !!codexLauncher(this.config.codexBin);
+      return json(res, 200, { providers: [{ id: 'codex', label: 'Codex', ready: !reason, reason, capabilities: { ...CAPABILITIES, contextWindow: supportsCodexContext(codex), goals: native, compact: native, ...(supportsNativeTurns(codex) && { nativeSteer:true }), ...(this.mcpStatus.available(key, codex) && { mcpStatus: true }) } }] });
     }
     return fail(res, 404, 'NOT_FOUND', '接口不存在');
   }
@@ -832,74 +943,80 @@ export class Gateway {
         return this.state.keys();
       case 'keys.issue':
         return this.state.issue(String(request.digest ?? ''), String(request.note ?? ''));
-      case 'keys.update':
-        return this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers });
+      case 'keys.update': {
+        const updated = this.state.update(id, {
+          note: typeof request.note === 'string' ? request.note : undefined,
+          revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined,
+          providers: request.providers,
+        });
+        if (updated.revokedAt || providerDenied(updated)) {
+          this.compactions.cancelAll(id);
+          this.mcpStatus.cancel(id);
+        }
+        if (updated.revokedAt) this.hub.revoke(id);
+        else if (providerDenied(updated)) {
+          for (const sessionId of this.admission.cancelQueuedOf(id)) this.hub.notifyAll(id, { kind: 'cf_canceled', sessionId });
+          this.hub.stopKey(id, 'Codex 权限已关闭');
+        }
+        return updated;
+      }
       case 'keys.resetUsage':
         return this.state.resetUsage(id);
       case 'keys.delete':
         this.state.remove(id);
+        this.mcpStatus.cancel(id);
+        this.compactions.cancelAll(id);
         return { id };
       case 'keys.assignProject':
         this.ownership.invalidate();
         return this.state.assignProject(id, String(request.path ?? ''));
-      case 'keys.unassignProject':
+      case 'keys.unassignProject': {
+        const path = String(request.path ?? '');
+        if (this.state.ownerOfProject(path)?.id === id) {
+          this.compactions.cancelAll(id, path);
+          this.hub.stopProject(id, path);
+          for (const sessionId of this.interjections.pendingSessions()) {
+            if (this.ownership.knownPath(sessionId) === path) this.interjections.sessionFinished(sessionId, true);
+          }
+        }
         this.ownership.invalidate();
-        return this.state.unassignProject(id, String(request.path ?? ''));
+        return this.state.unassignProject(id, path);
+      }
       case 'usage.summary': {
         const days = Math.min(90, Math.max(1, Number(request.days ?? 30) || 30));
         const tz = Number(request.tz ?? -480);
         const opts = { days, rate: USD_CNY, tzOffsetMinutes: Number.isFinite(tz) ? tz : -480 };
-        // 每把 Key 只算已用额度归零之后的记录；合计是各 Key 之和，与表格一致
-        // 顶层与每把 Key 的 totals 等字段是 Claude；Codex 单独放在 codex 里（0.24.0 起；0.26.0 起按 OpenAI API 标准价折算费用）
-        const perKey = this.state.keys().map((k) => ({ k, records: this.keyUsage(k), codex: this.keyUsage(k, 'codex'), agy: this.keyUsage(k, 'agy') }));
-        const keys = perKey.map(({ k, records, codex, agy }) => {
-          const s = summarize(records, opts);
-          const c = summarize(codex, opts);
-          const g = summarize(agy, opts);
-          return {
-            id: k.id,
-            note: k.note,
-            revoked: Boolean(k.revokedAt),
-            usageResetAt: k.usageResetAt ?? null,
-            totals: s.totals,
-            today: s.today,
-            byModel: s.byModel,
-            byDay: s.byDay,
-            codex: { totals: c.totals, today: c.today, byModel: c.byModel, byDay: c.byDay },
-            agy: { totals: g.totals, today: g.today, byModel: g.byModel, byDay: g.byDay },
-          };
+        // .codex 兼容旧版管理端，它与顶层使用同一份汇总，不重复计费。
+        const rows = this.state.keys().map((key) => ({ key, records: this.keyUsage(key) }));
+        const keys = rows.map(({ key, records }) => {
+          const { totals, today, byDay, byModel } = summarize(records, opts);
+          const codex = { totals, today, byDay, byModel };
+          return { id: key.id, note: key.note, revoked: Boolean(key.revokedAt), usageResetAt: key.usageResetAt ?? null, ...codex, codex };
         });
-        const all = summarize(perKey.flatMap(({ records }) => records), opts);
-        const allCodex = summarize(perKey.flatMap(({ codex }) => codex), opts);
-        const allAgy = summarize(perKey.flatMap(({ agy }) => agy), opts);
-        return {
-          rate: opts.rate,
-          days,
-          keys,
-          totals: all.totals,
-          today: all.today,
-          byDay: all.byDay,
-          byModel: all.byModel,
-          unpricedModels: all.unpricedModels,
-          codex: { totals: allCodex.totals, today: allCodex.today, byDay: allCodex.byDay, byModel: allCodex.byModel, unpricedModels: allCodex.unpricedModels },
-          agy: { totals: allAgy.totals, today: allAgy.today, byDay: allAgy.byDay, byModel: allAgy.byModel, unpricedModels: allAgy.unpricedModels },
-        };
+        const codex = summarize(rows.flatMap(({ records }) => records), opts);
+        return { ...codex, codex, keys };
       }
-      case 'limits.set':
-        return this.state.setLimits(request.limits as Record<string, number>);
+      case 'limits.set': {
+        const limits = this.state.setLimits(request.limits as Record<string, number>);
+        this.admission.limitsChanged();
+        return limits;
+      }
       default:
         throw new Error('未知管理操作 ' + op);
     }
   }
 
   async manageAsync(request: Record<string, unknown>): Promise<unknown> {
-    // 额度：refresh=true 时查询一次（管理端"刷新 Claude 额度"），否则只返回缓存
-    if (request.op === 'quota') return request.refresh === true ? await this.quota.refresh() : (this.quota.peek() ?? null);
-    // 清理 1.6 以前定时查询额度留下的空项目（/tmp/safe-code-usage-*）
-    if (request.op === 'quota.cleanupLegacy') return { removed: await this.removeProbeProjects((path) => path.startsWith('/tmp/safe-code-usage-')) };
+    // 额度：refresh=true 时查询一次（管理端"刷新 Codex 额度"），否则只返回缓存
+    if (request.op === 'codex.quota' || request.op === 'quota') return request.refresh === true ? await this.quota.refresh() : (this.quota.peek() ?? null);
     if (request.op === 'cloudcli.projects') {
       const all = await this.ownership.allProjects(0);
-      return all.map((p) => ({ projectId: p.projectId, path: p.path, displayName: p.displayName, sessions: p.sessionMeta?.total ?? p.sessions?.length ?? 0, owner: this.state.ownerOfProject(p.path)?.id ?? null }));
+      return Promise.all(all.map(async (p) => ({
+        projectId: p.projectId, path: p.path, displayName: p.displayName,
+        standalone: this.state.isStandalone(p.path) || undefined,
+        sessions: (await this.ownership.page(p, 0, 1)).total,
+        owner: this.state.ownerOfProject(p.path)?.id ?? null,
+      })));
     }
     return this.manage(request);
   }
@@ -965,7 +1082,7 @@ export class Gateway {
       if (process.platform !== 'win32') chmodSync(sockPath, 0o600);
     });
 
-    // 插话：清掉上次运行遗留的收件箱，写入钩子并登记到 Claude Code 用户设置（失败不影响其他功能）
+    // 插话：清掉上次运行遗留的收件箱，写入钩子并登记到 Codex 钩子设置（失败不影响其他功能）
     this.interjections.sweep();
     try {
       this.interjections.install();
@@ -1059,6 +1176,8 @@ export class Gateway {
   }
 
   stop() {
+    this.compactions.cancelAll();
+    this.mcpStatus.cancel();
     clearInterval(this.reconcileTimer);
     clearInterval(this.sweepTimer);
     clearInterval(this.renewTimer);
@@ -1066,7 +1185,6 @@ export class Gateway {
     this.tunnels.closeAll();
     this.interjections.close();
     this.stopGuard.close();
-    this.agy.close();
     this.admin?.close();
     this.server?.close();
     this.plainServer?.close();

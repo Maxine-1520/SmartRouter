@@ -295,7 +295,7 @@ function preflight(v) {
 function scanSecrets(base) {
   const diff = git('diff', '--unified=0', `${base}..HEAD`, '--', '.', ':(exclude)apps/gateway/test/fixtures', ':(exclude)pnpm-lock.yaml');
   const rules = [
-    ['Claude 令牌', /sk-ant-[A-Za-z0-9_-]{16,}/],
+    ['第三方 API 令牌', /sk-ant-[A-Za-z0-9_-]{16,}/],
     ['GitHub 令牌', /\bgh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}/],
     ['私钥', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
     ['SmartRouter Key', /\bcf[12]\.[A-Za-z0-9_-]{40,}/],

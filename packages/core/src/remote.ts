@@ -1,7 +1,6 @@
 import resourceStatsScript from '../../../vps/probes/resource_stats.py?raw';
 import sessionFactsScript from '../../../vps/probes/session_facts.py?raw';
 import workAccountScript from '../../../vps/probes/work_account.py?raw';
-import claudeUsageScript from '../../../vps/probes/claude_usage.py?raw';
 import gatewayRuntimeScript from '../../../vps/gateway/gateway_runtime.py?raw';
 import gatewayQuotaScript from '../../../vps/gateway/gateway_quota.py?raw';
 import type { SshSupervisor } from './ssh/supervisor.js';
@@ -35,13 +34,6 @@ export interface WorkAccount {
   home?: string;
 }
 
-export interface QuotaWindows {
-  state: 'available' | 'unavailable';
-  /** 已用百分比 0–100 */
-  windows: { five_hour?: { used: number; resets_at?: number }; seven_day?: { used: number; resets_at?: number } };
-  reason?: string;
-}
-
 function lastJsonLine<T>(stdout: string): T {
   const line = stdout.trim().split('\n').filter(Boolean).pop();
   if (!line) throw new Error('服务器没有返回数据');
@@ -67,13 +59,6 @@ export function adminPrefix(facts: SessionFacts): string | null {
 
 export const readWorkAccount = (ssh: SshSupervisor, prefix: string) => runPython<WorkAccount>(ssh, workAccountScript, { prefix, timeoutMs: 10_000 });
 
-/** 以工作账户身份运行 Claude Code 的 /usage，读取 5 小时与本周额度。 */
-export function readQuota(ssh: SshSupervisor, prefix: string, account: { username: string; home: string }): Promise<QuotaWindows> {
-  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(account.username) || !account.home.startsWith('/')) throw new Error('工作账户信息无效');
-  const asUser = `${prefix}runuser -u ${quote(account.username)} -- env -i HOME=${quote(account.home)} PATH=/usr/bin:/bin LANG=C.UTF-8 `;
-  return runPython<QuotaWindows>(ssh, claudeUsageScript, { prefix: asUser, timeoutMs: 40_000 });
-}
-
 /** 服务器实际出口 IP（经服务器自身网络访问）。 */
 export async function readEgressIp(ssh: SshSupervisor): Promise<string> {
   const command =
@@ -90,10 +75,9 @@ export interface GatewayRuntime {
   installed: boolean;
   active?: number;
   queued?: number;
-  /** total/perKey 是 Claude 的；codexTotal/codexPerKey 是 Codex 的（0.28.0 起分开算）；agyTotal/agyPerKey 是 Antigravity 的（0.35.0 起） */
-  limits?: { total: number; perKey: number; codexTotal?: number; codexPerKey?: number; agyTotal?: number; agyPerKey?: number; queue: number };
-  /** 按对话类型分的运行/排队数（0.28.0 起；agy 0.35.0 起） */
-  byProvider?: Record<'claude' | 'codex', { active: number; queued: number }> & { agy?: { active: number; queued: number } };
+  /** 旧版网关分别返回 Codex 限额和全局限额。 */
+  limits?: { total: number; perKey: number; codexTotal?: number; codexPerKey?: number; queue: number };
+  byProvider?: { codex: { active: number; queued: number } };
   /** 网关缓存的最近一次额度（0.20.0 起；只读缓存，不触发查询） */
   quota?: GatewayQuota | null;
   error?: string;
@@ -101,37 +85,9 @@ export interface GatewayRuntime {
 
 /** 网关给出的额度（时间都是毫秒） */
 export interface GatewayQuota {
-  state: 'available' | 'unavailable';
-  fiveHourUsed?: number;
-  sevenDayUsed?: number;
-  fiveHourResetsAt?: number;
-  sevenDayResetsAt?: number;
-  reason?: string;
-  at: number;
-  stale?: boolean;
-  /** 服务器上 Codex 订阅的额度（网关 0.25.0 起；服务器上没有 Codex 时没有这一项） */
+  /** 只使用由网关明确标识的 Codex 额度。 */
   codex?: GatewayCodexQuota;
-  /** 服务器上 Antigravity 的额度（网关 0.35.0 起；服务器上没有 agy 时没有这一项） */
-  agy?: GatewayAgyQuota;
 }
-
-/** 网关给出的 Antigravity 额度：按模型分组（Gemini、Claude and GPT），各有 5 小时与每周两个窗口 */
-export interface GatewayAgyQuota {
-  state: 'available' | 'unavailable';
-  groups?: AgyQuotaGroup[];
-  reason?: string;
-  at: number;
-  stale?: boolean;
-}
-
-export interface AgyQuotaGroup {
-  name: string;
-  fiveHourUsed?: number;
-  fiveHourResetsAt?: number;
-  weeklyUsed?: number;
-  weeklyResetsAt?: number;
-}
-
 /** 网关给出的 Codex 额度：primary 一般是 5 小时窗口，secondary 一般是一周 */
 export interface GatewayCodexQuota {
   state: 'available' | 'unavailable';
@@ -147,7 +103,7 @@ export interface GatewayCodexQuota {
   stale?: boolean;
 }
 
-/** 请网关查询一次额度。fallback=true：没有网关或网关版本过旧，需要直接运行查询脚本。 */
+/** 通过已安装网关刷新 Codex 额度。 */
 export const readGatewayQuota = (ssh: SshSupervisor, prefix: string) =>
   runPython<{ quota?: GatewayQuota | null; fallback?: boolean; error?: string }>(ssh, gatewayQuotaScript, { prefix, timeoutMs: 90_000 });
 

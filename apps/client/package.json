@@ -1,8 +1,8 @@
 {
   "name": "@claudefans/client",
   "productName": "SmartRouter Client",
-  "version": "2.5.0",
-  "description": "SmartRouter Client：用签发的 Key 连接服务器，与服务器上的 Claude Code 对话",
+  "version": "3.1.0",
+  "description": "SmartRouter Client · Windows 上的 Codex 远程工作区",
   "author": "云居一号",
   "license": "AGPL-3.0-only",
   "private": true,
@@ -11,30 +11,55 @@
     "dev": "node scripts/prepare-openssh.mjs && electron-vite dev",
     "build": "node scripts/prepare-openssh.mjs && electron-vite build",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "test": "vitest run",
-    "dist": "node scripts/prepare-openssh.mjs && electron-vite build && electron-builder --win"
+    "test": "node ../gateway/scripts/embed-web.mjs --if-missing && vitest run --maxWorkers=2 --testTimeout=60000 --hookTimeout=60000",
+    "dist": "node scripts/prepare-openssh.mjs && electron-vite build && electron-builder --win",
+    "test:desktop": "node scripts/desktop-smoke.mjs",
+    "test:conversation": "node scripts/test-conversation.cjs",
+    "test:workspace": "node scripts/workspace-smoke.mjs --reuse-renderer",
+    "test:preview": "node scripts/test-browser-preview.cjs"
   },
   "dependencies": {
-    "ws": "^8.18.3"
+    "ws": "^8.18.3",
+    "node-pty": "1.1.0"
   },
   "devDependencies": {
     "@ant-design/icons": "^6.1.1",
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-css": "^6.3.1",
+    "@codemirror/lang-html": "^6.4.12",
+    "@codemirror/lang-javascript": "^6.2.5",
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/lang-markdown": "^6.5.3",
+    "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/legacy-modes": "^6.5.5",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "@lezer/highlight": "^1.2.5",
     "@types/markdown-it": "^14.1.2",
     "@types/node": "^22.20.7",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^5.2.0",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
     "antd": "^6.7.2",
     "dayjs": "^1.11.13",
     "electron": "^39.8.10",
     "electron-builder": "^26.18.1",
     "electron-vite": "^5.0.0",
+    "esbuild": "^0.25.12",
     "highlight.js": "^11.11.1",
+    "js-yaml": "4.3.2",
     "katex": "^0.16.45",
+    "lucide-react": "0.577.0",
     "markdown-it": "^14.1.1",
     "markdown-it-texmath": "^1.0.0",
     "mathml2omml": "^0.5.0",
+    "playwright-core": "1.56.1",
     "react": "^19.1.10",
     "react-dom": "^19.1.10",
     "typescript": "^5.9.3",
@@ -69,7 +94,8 @@
       "artifactName": "SmartRouter-Client-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "perMachine": false
+      "perMachine": false,
+      "include": "build/chat-links.nsh"
     },
     "electronDownload": {
       "mirror": "https://npmmirror.com/mirrors/electron/"
@@ -81,7 +107,38 @@
         "filter": [
           "OpenSSH-Win64.zip"
         ]
+      },
+      {
+        "from": "../../LICENSE",
+        "to": "notices/LICENSE"
+      },
+      {
+        "from": "../../NOTICE.md",
+        "to": "notices/NOTICE.md"
+      },
+      {
+        "from": "../../node_modules/lucide-react/LICENSE",
+        "to": "notices/lucide-react-LICENSE"
+      },
+      {
+        "from": "../../node_modules/@xterm/xterm/LICENSE",
+        "to": "notices/xterm-xterm-LICENSE"
+      },
+      {
+        "from": "../../node_modules/@xterm/addon-fit/LICENSE",
+        "to": "notices/xterm-addon-fit-LICENSE"
+      },
+      {
+        "from": "../../node_modules/node-pty/LICENSE",
+        "to": "notices/node-pty-LICENSE"
+      },
+      {
+        "from": "../../node_modules/js-yaml/LICENSE",
+        "to": "notices/js-yaml-LICENSE"
       }
+    ],
+    "asarUnpack": [
+      "node_modules/node-pty/**"
     ]
   }
 }

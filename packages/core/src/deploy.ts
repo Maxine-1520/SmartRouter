@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import agentScript from '../../../vps/agent/agent.py?raw';
 import networkScript from '../../../vps/agent/network.py?raw';
+import codexContextScript from '../../../vps/agent/codex-context.mjs?raw';
+import codexTurnScript from '../../../vps/agent/codex-turn.mjs?raw';
 import { quote } from './remote.js';
 import { sleep } from './retry.js';
 import { SshError, isTransient, type SshSupervisor } from './ssh/supervisor.js';
@@ -55,7 +57,7 @@ export class Agent {
         const made = await this.ssh.exec('mktemp -d /tmp/claudefans.XXXXXXXX', { timeoutMs: 20_000, retryOnDisconnect: true });
         const dir = made.stdout.trim();
         if (made.code !== 0 || !/^\/tmp\/claudefans\.[A-Za-z0-9]{8}$/.test(dir)) throw new AgentError('upload_failed', '无法在服务器上创建临时目录');
-        for (const [name, body] of [['agent.py', agentScript], ['network.py', networkScript]] as const) {
+        for (const [name, body] of [['agent.py', agentScript], ['network.py', networkScript], ['codex-turn.mjs', codexTurnScript], ['codex-context.mjs', codexContextScript]] as const) {
           const path = `${dir}/${name}`;
           await this.ssh.exec(`sh -c ${quote(`umask 077; cat > ${path}`)}`, { stdin: body, timeoutMs: 60_000, retryOnDisconnect: true });
           const check = await this.ssh.exec(`sha256sum ${quote(path)}`, { timeoutMs: 15_000, retryOnDisconnect: true });

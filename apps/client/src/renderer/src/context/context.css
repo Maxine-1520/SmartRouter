@@ -1,0 +1,39 @@
+.usage-ring-button { min-width: 24px; min-height: 24px; }
+.ctx-gauge { transition: stroke-dashoffset .25s ease-out, stroke .16s ease; }
+.ctx-popover .ant-popover-container, .ctx-popover .ant-popover-inner {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  border-radius: 15px;
+  padding: 14px;
+  box-shadow: var(--shadow);
+}
+.ctx-detail { width:min(248px, 78vw); font:12px/1.55 var(--font-ui); font-variant-numeric: tabular-nums; }
+.ctx-caption { display:flex; gap:10px; justify-content:space-between; align-items:baseline; color:var(--text-2); font-variant-numeric:tabular-nums; }
+.ctx-caption strong { font-size:13px; font-weight:600; color:var(--text); }
+.ctx-meter { background:var(--active); height:5px; border-radius:9px; margin:10px 0; overflow:hidden; }
+.ctx-meter i { display:block; height:100%; background:var(--text); border-radius:inherit; transition:width .24s ease-out; }
+.ctx-detail-note { color:var(--text-2); margin-top:3px; }
+.ctx-issue { margin-top:6px; color:var(--warning); }
+.ctx-action {
+  font: inherit; color:var(--text); display:flex; align-items:center; gap:7px; border:0; border-radius:7px; background:transparent;
+  padding:6px 7px; margin:8px -7px -6px; width:calc(100% + 14px); cursor:pointer;
+}
+.ctx-action:hover, .ctx-action:focus-visible { background:var(--hover); }
+.ctx-settings .ctx-last { margin:4px 0 14px; font-size:12px; padding:14px 16px; background:var(--soft); border-radius:13px; }
+.ctx-settings form .st-setting-row { border-top:1px solid var(--hairline); }
+.ctx-settings .ant-input-affix-wrapper, .ctx-settings .ant-select { flex:0 0 188px; max-width:100%; min-width:0; }
+.ctx-settings .ant-input-suffix { font-size:12px; color:var(--text-3); }
+.ctx-settings input { font-variant-numeric:tabular-nums; }
+.ctx-error { font-size:13px; color:var(--danger); margin:0 0 12px; }
+.ctx-note { display:flex; align-items:flex-start; gap:8px; font-size:12px; color:var(--text-2); line-height:1.65; }
+.ctx-note svg { flex:none; margin-top:2px; }
+.ctx-notice { margin:0 0 14px; color:var(--warning); }
+.ctx-buttons { display:flex; justify-content:flex-end; gap:9px; margin-top:22px; }
+@media (max-width:680px) {
+  .ctx-settings .st-setting-row { flex-wrap:wrap; gap:8px; }
+  .ctx-settings .ant-input-affix-wrapper, .ctx-settings .ant-select { flex:1 0 175px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ctx-gauge, .ctx-meter i { transition:none; }
+}

@@ -1,0 +1,72 @@
+.st-back, .st-inline, .st-skill-state { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:var(--text-2); }
+.st-back { padding:6px 9px; border-radius:8px; margin-left:-8px; }
+.st-back:hover { background:var(--hover); color:var(--text); }
+.st-inline:hover { color:var(--text); }
+.st-page-scroll { min-height:0; flex:1; overflow:auto; overscroll-behavior:contain; }
+.st-page { margin:auto; padding:clamp(12px,5vh,65px) clamp(20px,5vw,80px) 48px; max-width:980px; }
+.st-page-heading, .st-filters, .st-actions { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.st-page-heading { margin-bottom:26px; }
+.st-page-heading h1 { margin:0; font-size:26px; font-weight:595; line-height:1.35; letter-spacing:-.6px; }
+.st-page h2 { margin:25px 0 10px; color:var(--text-2); font-size:14px; font-weight:550; }
+.st-page-heading p { margin:6px 0 0; font-size:13px; color:var(--text-2); }
+.st-actions { gap:7px; justify-content:flex-start; }
+.st-actions .ant-btn, .st-page .ant-btn { font-weight:500; font-size:13px; border-radius:9px; }
+.st-filters { margin-bottom:18px; gap:8px; }
+.st-filters > .ant-input-affix-wrapper { max-width:220px; border-radius:10px; }
+.st-filters > .ant-input-affix-wrapper .lucide { color:var(--text-3); margin-right:3px; }
+.st-filter-group { display:flex; align-items:center; gap:2px; flex-wrap:wrap; border-radius:9px; }
+.st-filter-group button { font-size:13px; color:var(--text-2); padding:6px 11px; border-radius:8px; }
+.st-filter-group button[aria-pressed=true] { background:var(--active); color:var(--text); font-weight:510; }
+.st-filter-group button:hover { background:var(--hover); }
+.st-placeholder { min-height:265px; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; gap:10px; margin:auto; padding:22px; max-width:520px; }
+.st-placeholder > div { color:var(--text-2); width:52px; height:52px; display:grid; place-items:center; border-radius:16px; background:var(--soft); margin-bottom:6px; }
+.st-placeholder strong { font-size:17px; color:var(--text); font-weight:570; }
+.st-placeholder p { font-size:13px; max-width:420px; color:var(--text-2); margin:0 0 6px; line-height:1.7; overflow-wrap:anywhere; }
+.st-grid-list { border-top:1px solid var(--hairline); }
+.st-list-row, .st-list-target { display:flex; align-items:center; gap:12px; font-size:14px; min-width:0; }
+.st-list-row { padding:12px 6px; border-bottom:1px solid var(--hairline); gap:8px; }
+.st-list-row:hover { background:var(--sidebar); }
+.st-list-target { flex:1; text-align:left; padding:4px 6px; border-radius:8px; }
+.st-list-target > svg { color:var(--text-2); }
+.st-list-target > span { display:block; min-width:0; }
+.st-list-row b, .st-list-row small { display:block; font-weight:500; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.st-list-row small, .st-list-row time, .st-current { color:var(--text-3); font-size:12px; font-weight:400; margin-top:3px; }
+.st-list-row .st-icon { color:var(--text-2); }
+.st-skills { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(306px,100%),1fr)); }
+.st-skill { min-width:0; background:var(--bg); border:1px solid var(--border); border-radius:15px; display:flex; flex-direction:column; padding:15px; gap:14px; transition:background .12s; }
+.st-skill:hover { background:var(--sidebar); }
+.st-skill-text { display:flex; align-items:flex-start; gap:12px; flex:1; text-align:left; width:100%; }
+.st-skill-icon { display:flex; align-items:center; justify-content:center; flex:none; width:38px; height:38px; border:1px solid var(--hairline); border-radius:10px; background:var(--soft); color:var(--text-2); }
+.st-skill-body { min-width:0; overflow-wrap:anywhere; }
+.st-skill-body b { font-weight:560; }
+.st-skill-body small { margin-top:4px; color:var(--text-2); font-size:13px; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
+.st-skill-foot { display:flex; align-items:center; gap:10px; font-size:12px; color:var(--text-3); }
+.st-skill-state { font-size:12px; }
+.st-skill-foot .st-inline { padding:4px 10px; color:var(--text); border:1px solid var(--border); border-radius:20px; font-size:12px; }
+.st-skill-foot .st-inline:hover:not(:disabled) { background:var(--hover); }
+.st-skill-source { padding:14px; border-radius:11px; background:var(--code); white-space:pre-wrap; overflow:auto; max-height:45vh; font-family:var(--font-family-code); line-height:1.6; font-size:var(--font-size-code); overflow-wrap:anywhere; }
+.ant-modal.st-palette { top:clamp(30px,11vh,120px); padding-bottom:0; }
+.st-palette.ant-modal .ant-modal-container { padding:0; background:var(--surface); border-radius:18px; overflow:hidden; box-shadow:var(--shadow); }
+.st-palette-field { display:flex; align-items:center; gap:11px; padding:16px 19px; color:var(--text-2); border-bottom:1px solid var(--hairline); }
+.st-palette-field input { min-width:0; flex:1; background:transparent; border:0; padding:0; font-size:15px; color:var(--text); line-height:24px; outline:0; font-family:var(--font-ui); }
+.st-palette-field kbd, .st-option kbd { color:var(--text-3); font-size:11px; font-family:var(--font-ui); }
+.st-palette-rows { overflow:auto; max-height:min(56vh,470px); padding:6px 8px 10px; overscroll-behavior:contain; }
+.st-group-label { color:var(--text-3); font-weight:480; font-size:12px; padding:11px 11px 5px; }
+.st-option { display:flex; align-items:center; gap:11px; color:var(--text); font-size:14px; width:100%; background:transparent; border:none; border-radius:9px; height:36px; padding:0 11px; cursor:pointer; }
+.st-option > svg { color:var(--text-2); }
+.st-option > span { flex:1; }
+.st-option small { color:var(--text-3); max-width:46%; font-size:12px; }
+.st-option[aria-selected=true] { background:var(--active); }
+.st-palette-help { display:flex; align-items:center; justify-content:flex-end; color:var(--text-3); font-size:11px; gap:4px; padding:9px 18px; border-top:1px solid var(--hairline); }
+.st-palette-help svg:last-child { margin-left:9px; }
+.st-no-results { text-align:center; padding:36px 0; font-size:13px; color:var(--text-2); }
+
+.st-skill-heading { flex-wrap:wrap; row-gap:12px; }
+.st-skill-project { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--text-2); flex-wrap:wrap; }
+.st-skill-project .ant-select { min-width:115px; max-width:212px; margin-left:-8px; }
+.st-skill-project .ant-select:hover { background:var(--hover); }
+.st-import-hint { padding:10px 12px; color:var(--text-2); background:var(--soft); border-radius:10px; font-size:13px; }
+.st-copy-skill { display:flex; align-items:center; margin:12px 0; flex-wrap:wrap; gap:6px; font-size:13px; }
+.st-copy-skill span { color:var(--text-3); margin-right:auto; }
+.st-copy-skill button { display:inline-flex; align-items:center; gap:6px; background:transparent; border:1px solid var(--border); border-radius:16px; padding:5px 10px; cursor:pointer; color:inherit; }
+.st-copy-skill button:hover { background:var(--hover); }

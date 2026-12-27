@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
 
 /** 侧栏"关于"里显示的版本号：安卓版、iPhone 网页版用手机端自己的版本 */
-const define = { __APP_VERSION__: JSON.stringify((JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as { version: string }).version) };
+const define = { __WINDOWS_EDITOR__: false, __APP_VERSION__: JSON.stringify((JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as { version: string }).version) };
 
 const alias = {
   '@shared': resolve(__dirname, '../client/src/shared'),

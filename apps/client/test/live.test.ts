@@ -1,12 +1,14 @@
 /**
  * 对真实网关的联调（需要环境变量 CF_TICKET_FILE 指向一把测试 Key）。
+ * 会使用测试账户的模型额度，并在该 Key 下创建独立的 VPS 测试对话，不会改动任何已有项目。
  * 验证：固定证书连接、项目列表、发送与流式接收、强制断线后自动重连并补齐结果、发件箱清空。
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { GatewayClient } from '../src/main/gateway';
 import { parseTicket } from '../src/main/ticket';
-import type { Frame, Project } from '../src/shared/types';
+import { codexModels } from '../src/shared/providers';
+import type { Frame, Project, ProviderOption, ModelOption } from '../src/shared/types';
 
 const file = process.env.CF_TICKET_FILE;
 const enabled = Boolean(file && existsSync(file));
@@ -26,30 +28,42 @@ describe.skipIf(!enabled)('live gateway', () => {
           if (Date.now() - start > ms) return clearInterval(t), reject(new Error('timeout; states=' + states.join(',') + ' kinds=' + frames.map((f) => f.kind).join(',')));
         }, 50);
       });
-    client.start();
-    await until(() => client.state().status === 'connected', 20_000);
-    const { projects } = await client.http<{ projects: Project[] }>('GET', '/v1/projects');
-    expect(projects.length).toBeGreaterThan(0);
-    // 0.3.0 起项目必须绑定本机文件夹才能发消息（旧网关没有这个接口，忽略即可）
-    await client.http('PUT', `/v1/projects/${projects[0]!.projectId}/folder`, { folder: 'C:\\Users\\Public' }).catch(() => undefined);
-    const { sessionId } = await client.http<{ sessionId: string }>('POST', '/v1/sessions', { projectId: projects[0]!.projectId });
-    client.watch(sessionId);
-    client.send(sessionId, '只回复：收到', { model: 'haiku', permissionMode: 'default' });
-    await until(() => frames.some((f) => f.kind === 'cf_dispatched' && f.sessionId === sessionId));
-    // 派发后立刻强制断线：模拟丢包断网
-    (client as unknown as { ws: { terminate(): void } }).ws.terminate();
-    await until(() => states.includes('reconnecting'), 5_000);
-    await until(() => client.state().status === 'connected', 30_000);
-    // 重连后要么收到 complete（运行中补发），要么订阅结果显示已结束
-    await until(() => frames.some((f) => f.sessionId === sessionId && (f.kind === 'complete' || (f.kind === 'chat_subscribed' && f.isProcessing === false))));
-    let text = '';
-    for (let i = 0; i < 20 && !text.includes('收到'); i++) {
-      const page = await client.http<{ messages: Frame[] }>('GET', `/v1/sessions/${sessionId}/messages`);
-      text = page.messages.filter((m) => m.kind === 'text' && m.role === 'assistant').map((m) => String(m.content)).join('');
-      if (!text.includes('收到')) await new Promise((r) => setTimeout(r, 1500));
+    try {
+      client.start();
+      await until(() => client.state().status === 'connected', 20_000);
+      const { projects } = await client.http<{ projects: Project[] }>('GET', '/v1/projects');
+      expect(Array.isArray(projects)).toBe(true);
+      const capabilities = await client.http<{providers:ProviderOption[]}>('GET','/v1/providers');
+      expect(capabilities.providers).toContainEqual(expect.objectContaining({id:'codex',ready:true,capabilities:expect.objectContaining({standalone:true})}));
+      const catalog = await client.http<{models?:{OPTIONS?:ModelOption[];DEFAULT?:string}}>('GET','/v1/models?provider=codex');
+      const model = codexModels(catalog.models)[0]?.value;
+      if (!model) throw new Error('测试服务器没有提供可用的 Codex 模型');
+      const {project} = await client.http<{project:Project}>('POST','/v1/projects',{
+        name:'Codex-Smoke-' + crypto.randomUUID().slice(0,8), serverOnly:true, standalone:true,
+      });
+      expect(project).toMatchObject({standalone:true, serverOnly:true});
+      expect(project.localFolder).toBeFalsy();
+      expect(projects.some(p=>p.projectId===project.projectId)).toBe(false);
+      const { sessionId } = await client.http<{ sessionId: string }>('POST', '/v1/sessions', { projectId: project.projectId, provider:'codex' });
+      client.watch(sessionId);
+      client.send(sessionId, '只回复：收到', { model, permissionMode: 'acceptEdits' });
+      await until(() => frames.some((f) => f.kind === 'cf_dispatched' && f.sessionId === sessionId));
+      // 派发后立刻强制断线：模拟丢包断网
+      (client as unknown as { ws: { terminate(): void } }).ws.terminate();
+      await until(() => states.includes('reconnecting'), 5_000);
+      await until(() => client.state().status === 'connected', 30_000);
+      // 重连后要么收到 complete（运行中补发），要么订阅结果显示已结束
+      await until(() => frames.some((f) => f.sessionId === sessionId && (f.kind === 'complete' || (f.kind === 'chat_subscribed' && f.isProcessing === false))));
+      let text = '';
+      for (let i = 0; i < 20 && !text.includes('收到'); i++) {
+        const page = await client.http<{ messages: Frame[] }>('GET', `/v1/sessions/${sessionId}/messages`);
+        text = page.messages.filter((m) => m.kind === 'text' && m.role === 'assistant').map((m) => String(m.content)).join('');
+        if (!text.includes('收到')) await new Promise((r) => setTimeout(r, 1500));
+      }
+      expect(text).toContain('收到');
+      expect(client.state().outbox).toBe(0);
+    } finally {
+      client.stop();
     }
-    expect(text).toContain('收到');
-    expect(client.state().outbox).toBe(0);
-    client.stop();
   }, 150_000);
 });

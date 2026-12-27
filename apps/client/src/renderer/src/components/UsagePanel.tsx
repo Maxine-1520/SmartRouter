@@ -1,99 +1,76 @@
-import { Alert, Drawer, Segmented, Spin, Table, Tooltip, Typography } from 'antd';
-import { useEffect, useState } from 'react';
-import type { UsageSummary, UsageTotals } from '@shared/types';
+import { QuotaLine, when } from './QuotaLine';
+import { Button, Tooltip } from 'antd';
+import { CircleAlert, LoaderCircle, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import type { QuotaView, UsageSummary, UsageTotals } from '@shared/types';
+import { bridge, useStudio } from '../shell/controller';
 import { cleanError } from '../util';
+import { Placeholder } from '../shell/ui';
 
-const cf = window.claudefans;
-
-export const yuan = (v: number) => `¥${v >= 100 ? v.toFixed(0) : v >= 1 ? v.toFixed(2) : v.toFixed(3)}`;
-export const tokens = (v: number) => (v >= 1e9 ? (v / 1e9).toFixed(2) + 'B' : v >= 1e6 ? (v / 1e6).toFixed(2) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'K' : String(v));
-const allTokens = (t: UsageTotals) => t.input + t.output + t.cacheRead + t.cacheWrite;
-
-/** 这把 Key 的用量：Claude、Codex、Antigravity 分开统计，各按官方 API 标准价折算，1 美元 = 7 元（Codex 折算需要网关 0.26.0，Antigravity 需要 0.35.0）。 */
-export function UsagePanel({ open, onClose }: { open: boolean; onClose(): void }) {
-  const [days, setDays] = useState(30);
-  const [data, setData] = useState<UsageSummary>();
-  const [error, setError] = useState<string>();
-  const [which, setWhich] = useState<'claude' | 'codex' | 'agy'>('claude');
+export const tokens = (n:number) => Intl.NumberFormat('en',{ notation:'compact',maximumFractionDigits:2 }).format(n);
+const amount = (t:UsageTotals) => t.input + t.output + t.cacheRead + t.cacheWrite;
+export function UsagePanel() {
+  const s = useStudio();
+  const [data,setData] = useState<UsageSummary>();
+  const [quota,setQuota] = useState<QuotaView>();
+  const [pending,setPending] = useState(false);
+  const [period,setPeriod] = useState(30);
+  const [error,setError] = useState('');
+  const [usageError,setUsageError] = useState('');
+  const loadQuota = useCallback(async (force=false) => {
+    setError(''); setPending(true);
+    try { setQuota(await (force ? bridge.api.refreshQuota() : bridge.api.quota())); }
+    catch(e) { setError(cleanError(e)); } finally { setPending(false); }
+  },[]);
   useEffect(() => {
-    if (!open) return;
-    setError(undefined);
-    cf.api.usage(days).then(setData, (e) => setError(cleanError(e)));
-  }, [open, days]);
-
-  const codex = which === 'codex' && Boolean(data?.codex);
-  const agy = which === 'agy' && Boolean(data?.agy);
-  const view = codex ? data?.codex : agy ? data?.agy : data;
-  // 旧网关没有的那一家不出现在切换里
-  const tabs = [
-    { label: 'Claude', value: 'claude' },
-    ...(data?.codex ? [{ label: 'Codex', value: 'codex' }] : []),
-    ...(data?.agy ? [{ label: 'Antigravity', value: 'agy' }] : []),
-  ];
-  const amount = (t: UsageTotals) => t.costCny;
-  const max = Math.max(...(view?.byDay.map(amount) ?? [0]), 0.0001);
-  return (
-    <Drawer open={open} onClose={onClose} title="Token 用量" width={640} destroyOnHidden>
-      {error && <Alert type="error" showIcon message={error} />}
-      {!data && !error && <Spin style={{ display: 'block', margin: 40 }} />}
-      {tabs.length > 1 && (
-        <Segmented block style={{ marginBottom: 16 }} value={which} onChange={(v) => setWhich(v as 'claude' | 'codex' | 'agy')} options={tabs} />
-      )}
-      {data && view && (
-        <>
-          <div className="usage-cards">
-            {[
-              ['今日', view.today],
-              ['近 7 天', view.last7],
-              [`近 ${data.days} 天`, view.totals],
-            ].map(([label, t]) => (
-              <div className="usage-card" key={label as string}>
-                <div className="label">{label as string}</div>
-                <div className="value">{yuan((t as UsageTotals).costCny)}</div>
-                <div className="sub">{`${tokens(allTokens(t as UsageTotals))} tokens · ${(t as UsageTotals).requests} 次`}</div>
-              </div>
-            ))}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', margin: '20px 0 4px' }}>
-            <Typography.Text strong style={{ flex: 1 }}>每日费用</Typography.Text>
-            <Segmented size="small" value={days} onChange={(v) => setDays(Number(v))} options={[{ label: '7 天', value: 7 }, { label: '30 天', value: 30 }, { label: '90 天', value: 90 }]} />
-          </div>
-          <div className="bars">
-            {view.byDay.map((d, i) => (
-              <Tooltip key={d.date} title={`${d.date}：${yuan(d.costCny)} · ${tokens(allTokens(d))} tokens · ${d.requests} 次`}>
-                <div className="bar" style={{ height: `${(100 * amount(d)) / max}%`, animationDelay: `${i * 12}ms` }} />
-              </Tooltip>
-            ))}
-          </div>
-          <div className="bar-axis">
-            <span>{view.byDay[0]?.date.slice(5)}</span>
-            <span>{view.byDay[view.byDay.length - 1]?.date.slice(5)}</span>
-          </div>
-          <Typography.Text strong style={{ display: 'block', margin: '20px 0 8px' }}>按模型</Typography.Text>
-          <Table
-            size="small"
-            rowKey="model"
-            pagination={false}
-            dataSource={view.byModel}
-            locale={{ emptyText: '这段时间还没有用量' }}
-            columns={[
-              { title: '模型', dataIndex: 'model' },
-              { title: '输入', render: (_, m) => tokens(m.input) },
-              { title: '输出', render: (_, m) => tokens(m.output) },
-              { title: '缓存读', render: (_, m) => tokens(m.cacheRead) },
-              { title: '缓存写', render: (_, m) => tokens(m.cacheWrite) },
-              { title: '费用', render: (_, m) => (m.priced ? yuan(m.costCny) : '未知价格') },
-            ]}
-          />
-          <Typography.Paragraph type="secondary" style={{ marginTop: 16, fontSize: 12 }}>
-            {codex
-              ? `按 OpenAI 官方 API 标准价折算，汇率固定为 1 美元 = ${data.rate} 元。只统计这把 Key 名下的项目。Codex 实际使用服务器上登录的 ChatGPT 订阅，并不按此计费，这里的数字用于了解用量规模。`
-              : agy
-              ? `经 Antigravity 使用的 Gemini 模型按 Gemini API、Claude 模型按 Claude API 的官方标准价折算（汇率固定为 1 美元 = ${data.rate} 元）。只统计这把 Key 名下的项目。Antigravity 实际使用服务器上登录的 Google 账号额度，并不按此计费，这里的数字用于了解用量规模。`
-              : `按 Claude 官方 API 标准价折算，汇率固定为 1 美元 = ${data.rate} 元。只统计这把 Key 名下的项目。使用 Claude 订阅时实际并不按此计费，这里的数字用于了解用量规模。`}
-          </Typography.Paragraph>
-        </>
-      )}
-    </Drawer>
-  );
+    if (!s.online) return;
+    void loadQuota();
+    return bridge.chat.onFrame((f) => {
+      if (f.kind === 'cf_quota' && f.quota && typeof f.quota === 'object') {
+        const raw = f.quota as QuotaView & { codex?:QuotaView };
+        setQuota(raw.codex ?? raw);
+      }
+    });
+  },[s.online,loadQuota]);
+  useEffect(() => {
+    let stale = false;
+    if (s.online) {
+      setUsageError(''); setData(undefined);
+      void bridge.api.usage(period).then((d) => { if (!stale) setData(d); }, (e) => { if (!stale) setUsageError(cleanError(e)); });
+    }
+    return () => { stale = true; };
+  },[period,s.online]);
+  if (!s.online) return <Placeholder icon={<CircleAlert size={22}/>} title="请先连接网关"><Button onClick={s.manageKeys}>管理连接</Button></Placeholder>;
+  const peak = Math.max(1,...(data?.byDay ?? []).map(amount));
+  return <>
+    <div className="st-usage-heading"><h3>Codex {quota?.plan && <span>{quota.plan}</span>}</h3>
+      <Button onClick={() => void loadQuota(true)} icon={<RefreshCw size={14}/>} loading={pending}>刷新额度</Button></div>
+    {quota && quota.state === 'available' ? <>
+      <QuotaLine used={quota.primaryUsed} minutes={quota.primaryWindowMins} reset={quota.primaryResetsAt} label="主窗口"/>
+      <QuotaLine used={quota.secondaryUsed} minutes={quota.secondaryWindowMins} reset={quota.secondaryResetsAt} label="次窗口"/>
+      <p className="st-hint">{quota.stale ? '上次刷新失败。' : ''}更新于 {when(quota.at)} · 服务器订阅共享额度</p>
+    </> : <p className="st-hint">{quota?.reason || (pending ? '正在查询…' : '暂时无法读取订阅额度')}</p>}
+    {error && <div role="alert" className="st-hint">{error}</div>}
+    <div className="st-usage-heading"><h3>此连接的用量</h3>
+      <div className="st-filter-group">{[7,30,90].map((days) => <button key={days} onClick={() => setPeriod(days)} aria-pressed={period === days}>{days} 天</button>)}</div>
+    </div>
+    {usageError ? <p className="st-hint">{usageError}</p> : !data ? <LoaderCircle size={20} className="st-spin"/> : <>
+      <div className="st-usage-stat">
+        <span><small>今日用量</small><strong>{tokens(amount(data.today))}</strong> tokens</span>
+        <span><small>近 {period} 天</small><strong>{tokens(amount(data.totals))}</strong> tokens</span>
+        <span><small>请求次数</small><strong>{data.totals.requests.toLocaleString()}</strong> 次</span>
+      </div>
+      <div className="st-chart" aria-label="每日用量">
+        {data.byDay.map((day) => <Tooltip key={day.date} title={day.date + ' · ' + amount(day).toLocaleString() + ' tokens · ' + day.requests + ' 次'}>
+          <span style={{height:Math.max(1,100*amount(day)/peak)+'%'}}/>
+        </Tooltip>)}
+      </div>
+      <div className="st-chart-labels"><span>{data.byDay[0]?.date}</span><span>{data.byDay.at(-1)?.date}</span></div>
+      {data.byModel.length > 0 && <div className="st-usage-table-shell"><table className="st-usage-table">
+        <thead><tr><th>模型</th><th>输入</th><th>输出</th><th>缓存</th><th>估算费用</th></tr></thead>
+        <tbody>{data.byModel.map((m) => <tr key={m.model}><td>{m.model}</td><td>{tokens(m.input)}</td><td>{tokens(m.output)}</td><td>{tokens(m.cacheRead + m.cacheWrite)}</td><td>{m.priced ? '¥' + m.costCny.toFixed(2) : '—'}</td></tr>)}</tbody>
+      </table></div>}
+      <p className="st-hint">费用按网关配置的 API 价格估算。ChatGPT 订阅实际费用以账单为准。</p>
+    </>}
+  </>;
 }

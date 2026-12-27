@@ -1,193 +1,29 @@
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { CLAUDE_SEARCH_NANOS, CODEX_IMAGE_NANOS, CODEX_SEARCH_NANOS, modelKey, openAiModelKey, priceAgyNanos, priceNanos, priceOpenAiNanos, type Tokens } from './pricing.js';
+import { CODEX_IMAGE_NANOS, CODEX_SEARCH_NANOS, openAiModelKey, priceOpenAiNanos, type Tokens } from './pricing.js';
 
 export interface UsageRecord extends Tokens {
   /** API 消息 ID：同一条回复在记录里会写多行，按它去重 */
   id: string;
   ts: number;
   model: string;
-  /** codex：Codex 的用量（按 OpenAI API 标准价折算）；agy：Antigravity 的用量；没有即 Claude */
-  provider?: 'codex' | 'agy';
-  /** 按次计费（纳美元）：有它时不按 token 计价（Codex 的图片生成、联网搜索，Claude 的 WebSearch） */
+  provider: 'codex';
+  /** 图片生成、联网搜索等工具按次计费（纳美元）。 */
   fixedNanos?: number;
 }
 
 /** 用量面板"按模型"里这两项的名称 */
 export const CODEX_IMAGE_MODEL = '图片生成';
 export const CODEX_SEARCH_MODEL = '联网搜索';
-/** Claude 用量里 WebSearch 的名称（和 Codex 的分开统计，不会混在一起） */
-export const CLAUDE_SEARCH_MODEL = '联网搜索';
-
-interface FileCache {
-  mtimeMs: number;
-  /** 已解析到的字节位置（总在换行符之后） */
-  offset: number;
-  records: Map<string, UsageRecord>;
-  /** 记录里的工作目录（第一条带 cwd 的行） */
-  cwd: string | null;
-}
-
-/** 一行记录里的工作目录；不是合法 JSON 或没有 cwd 时为空 */
-function lineCwd(line: string): string | null {
-  try {
-    const d = JSON.parse(line) as { cwd?: unknown };
-    return typeof d.cwd === 'string' && d.cwd ? d.cwd : null;
-  } catch {
-    return null;
-  }
-}
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
-
-/** Claude Code 对话记录目录名：项目路径里每个非字母数字字符换成 "-"。 */
-export function encodeProjectDir(path: string): string {
-  return path.replace(/[^a-zA-Z0-9]/g, '-');
-}
-
-export function parseLine(line: string): UsageRecord | null {
-  const search = line.includes('"searchCount"');
-  if (!search && !line.includes('"usage"')) return null;
-  let d: {
-    type?: string;
-    timestamp?: string;
-    message?: { id?: string; model?: string; usage?: Record<string, unknown>; content?: unknown };
-    toolUseResult?: { searchCount?: unknown };
-  };
-  try {
-    d = JSON.parse(line);
-  } catch {
-    return null;
-  }
-  if (search && d.type === 'user') return parseSearch(d);
-  const m = d.message;
-  if (d.type !== 'assistant' || !m?.usage || !m.id || !m.model || m.model === '<synthetic>') return null;
-  const u = m.usage;
-  const cache = (u.cache_creation ?? {}) as Record<string, unknown>;
-  return {
-    id: m.id,
-    ts: Date.parse(d.timestamp ?? '') || 0,
-    model: m.model,
-    input: num(u.input_tokens),
-    output: num(u.output_tokens),
-    cacheRead: num(u.cache_read_input_tokens),
-    cacheWrite: num(u.cache_creation_input_tokens),
-    cacheWrite1h: num(cache.ephemeral_1h_input_tokens),
-  };
-}
-
-/**
- * WebSearch 的工具结果：按工具调用 ID 去重（续聊、分叉时旧记录会被复制到新文件里），
- * 一次调用里搜了几次就按几次计费。
- */
-function parseSearch(d: { timestamp?: string; message?: { content?: unknown }; toolUseResult?: { searchCount?: unknown } }): UsageRecord | null {
-  const count = Math.floor(num(d.toolUseResult?.searchCount));
-  const content = Array.isArray(d.message?.content) ? (d.message!.content as Array<{ tool_use_id?: unknown }>) : [];
-  const toolUseId = content.find((c) => typeof c?.tool_use_id === 'string')?.tool_use_id as string | undefined;
-  if (!count || !toolUseId) return null;
-  return {
-    id: 'claude-search:' + toolUseId,
-    ts: Date.parse(d.timestamp ?? '') || 0,
-    model: CLAUDE_SEARCH_MODEL,
-    fixedNanos: count * CLAUDE_SEARCH_NANOS,
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    cacheWrite1h: 0,
-  };
-}
-
-/**
- * 从 ~/.claude/projects 下的对话记录统计用量。记录文件只追加，
- * 因此按文件缓存已读位置，之后只读取新增部分。
- */
-export class UsageIndex {
-  private readonly files = new Map<string, FileCache>();
-
-  constructor(private readonly root = join(homedir(), '.claude', 'projects')) {}
-
-  private jsonlFiles(dir: string, depth = 0): string[] {
-    if (depth > 3 || !existsSync(dir)) return [];
-    const out: string[] = [];
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const p = join(dir, entry.name);
-      if (entry.isDirectory()) out.push(...this.jsonlFiles(p, depth + 1));
-      else if (entry.isFile() && entry.name.endsWith('.jsonl')) out.push(p);
-    }
-    return out;
-  }
-
-  private refresh(file: string): FileCache {
-    const st = statSync(file);
-    let cache = this.files.get(file);
-    if (cache && cache.mtimeMs === st.mtimeMs && cache.offset >= st.size) return cache;
-    if (!cache || st.size < cache.offset) cache = { mtimeMs: 0, offset: 0, records: new Map(), cwd: null }; // 文件被截断：重新读
-    const fd = openSync(file, 'r');
-    try {
-      const chunk = Buffer.alloc(1 << 20);
-      let carry = '';
-      let pos = cache.offset;
-      let consumed = cache.offset;
-      for (;;) {
-        const n = readSync(fd, chunk, 0, chunk.length, pos);
-        if (n <= 0) break;
-        pos += n;
-        const text = carry + chunk.subarray(0, n).toString('utf8');
-        const lines = text.split('\n');
-        carry = lines.pop() ?? '';
-        consumed = pos - Buffer.byteLength(carry);
-        for (const line of lines) {
-          if (cache.cwd === null && line.includes('"cwd"')) cache.cwd = lineCwd(line);
-          const r = parseLine(line);
-          if (r) cache.records.set(r.id, r); // 同一消息保留最后一行（用量最终值）
-        }
-      }
-      cache.offset = consumed;
-      cache.mtimeMs = st.mtimeMs;
-    } finally {
-      closeSync(fd);
-    }
-    this.files.set(file, cache);
-    return cache;
-  }
-
-  records(projectPaths: string[]): UsageRecord[] {
-    const out = new Map<string, UsageRecord>();
-    /** within：只算工作目录在这个路径（或其子目录）下的记录文件 */
-    const take = (file: string, within?: string) => {
-      try {
-        const cache = this.refresh(file);
-        if (within !== undefined && !(cache.cwd !== null && (cache.cwd === within || cache.cwd.startsWith(within + '/')))) return;
-        for (const r of cache.records.values()) out.set(r.id, r);
-      } catch {
-        /* 单个文件读失败不影响其他 */
-      }
-    };
-    let dirs: string[] | undefined;
-    for (const path of projectPaths) {
-      const base = path.replace(/\/+$/, '') || path;
-      const encoded = encodeProjectDir(base);
-      for (const file of this.jsonlFiles(join(this.root, encoded))) take(file);
-      // 在项目子目录里启动的 Claude（比如 Codex 在子目录里调用 claude -p）记在"项目路径-子目录"对应的目录下。
-      // 目录名编码有歧义（/ 和 - 都变成 -，/w/p-other 也是这个前缀），按记录里的工作目录确认确实在项目里
-      try {
-        dirs ??= readdirSync(this.root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
-      } catch {
-        dirs = [];
-      }
-      for (const name of dirs) if (name.startsWith(encoded + '-')) for (const file of this.jsonlFiles(join(this.root, name))) take(file, base);
-    }
-    return [...out.values()];
-  }
-}
 
 /**
  * Codex 的用量：~/.codex/sessions/年/月/日/rollout-*.jsonl，每个文件是一段对话（含子代理），
  * 第一行 session_meta 记着工作目录（CloudCLI 用项目路径启动 Codex），之后每次请求写一行 token_usage_record
  * （按 response_id 去重）；更早的版本只有 token_count 事件，取其中的 last_token_usage、按累计值去重。
- * 文件只追加，和 Claude 一样按文件缓存已读位置。
+ * 文件只追加，按文件缓存已读位置。
  */
 interface CodexFileCache {
   mtimeMs: number;
@@ -207,7 +43,7 @@ interface CodexFileCache {
 
 type CodexUsage = { input_tokens?: unknown; cached_input_tokens?: unknown; cache_write_input_tokens?: unknown; output_tokens?: unknown; total_tokens?: unknown };
 
-/** OpenAI 的 input_tokens 含缓存命中与缓存写入，拆开后与 Claude 的口径一致。 */
+/** OpenAI 的 input_tokens 含缓存命中与缓存写入，拆开后分别计费。 */
 function codexTokens(u: CodexUsage): Tokens {
   const cacheRead = num(u.cached_input_tokens);
   const cacheWrite = num(u.cache_write_input_tokens);
@@ -337,10 +173,15 @@ export class CodexUsageIndex {
     }
   }
 
-  /** 工作目录在这些项目（或其子目录）下的 Codex 用量。 */
-  records(projectPaths: string[]): UsageRecord[] {
+  /** 目录嵌套且分别归不同 Key 时，以最具体的项目为准，不重复计费。 */
+  records(projectPaths: string[], otherProjects: string[] = []): UsageRecord[] {
     if (!projectPaths.length) return [];
-    const inside = (cwd: string) => projectPaths.some((p) => cwd === p || cwd.startsWith(p.endsWith('/') ? p : p + '/'));
+    const own = new Set(projectPaths);
+    const paths = [...projectPaths, ...otherProjects].sort((a, b) => b.length - a.length);
+    const inside = (cwd: string) => {
+      const match = paths.find((p) => cwd === p || cwd.startsWith(p.endsWith('/') ? p : p + '/'));
+      return match !== undefined && own.has(match);
+    };
     const out = new Map<string, UsageRecord>();
     for (const file of this.jsonlFiles(this.root)) {
       try {
@@ -406,14 +247,14 @@ export function summarize(records: UsageRecord[], opts: { days: number; rate: nu
   const unpriced = new Set<string>();
   for (const r of records) {
     if (r.ts < since) continue;
-    // Codex 实际用的是 ChatGPT 订阅；这里按 OpenAI API 标准价折算，便于和 Claude 对比
-    const nanos = r.fixedNanos ?? (r.provider === 'codex' ? priceOpenAiNanos(r.model, r) : r.provider === 'agy' ? priceAgyNanos(r.model, r) : priceNanos(r.model, r));
+    // 订阅的实际付费与 API 价格无关，这里仅按项目费率折算展示。
+    const nanos = r.fixedNanos ?? priceOpenAiNanos(r.model, r);
     if (nanos === null) unpriced.add(r.model);
     const cost = nanos ?? 0;
     add(totals, r, cost, opts.rate);
     if (r.ts >= since7) add(t7, r, cost, opts.rate);
     if (dayOf(r.ts) === today) add(t1, r, cost, opts.rate);
-    const key = r.provider === 'codex' ? openAiModelKey(r.model) : modelKey(r.model);
+    const key = openAiModelKey(r.model);
     if (!models.has(key)) models.set(key, { ...empty(), model: key, priced: nanos !== null });
     add(models.get(key)!, r, cost, opts.rate);
     const d = days.get(dayOf(r.ts));

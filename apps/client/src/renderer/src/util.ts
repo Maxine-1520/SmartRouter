@@ -6,7 +6,7 @@ export function shortJson(value: unknown, limit = 4000): string {
   if (typeof value === 'string') text = value;
   else {
     try {
-      text = JSON.stringify(value, null, 2);
+      text = JSON.stringify(value, null, 2) ?? '';
     } catch {
       text = String(value);
     }
@@ -17,7 +17,9 @@ export function shortJson(value: unknown, limit = 4000): string {
 /** 工具调用的一行摘要，例如 Bash 的命令、Read 的路径。 */
 export function toolSummary(_name: string, input: unknown): string {
   const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
-  const pick = i.command ?? i.file_path ?? i.path ?? i.pattern ?? i.url ?? i.description ?? i.query;
+  const pick = i.command ?? i.cmd ?? i.file_path ?? i.path ?? i.pattern ?? i.url ?? i.description ?? i.query;
+  if (Array.isArray(pick)) return pick.join(' ').slice(0, 120);
+  if (typeof input === 'string') return input.split('\n')[0]!.slice(0, 120);
   return typeof pick === 'string' ? pick.split('\n')[0]!.slice(0, 120) : '';
 }
 

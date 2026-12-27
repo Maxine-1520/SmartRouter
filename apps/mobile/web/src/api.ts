@@ -1,3 +1,4 @@
+import { codexModels, codexProjects, normalizeUsage, normalizeQuota } from '@shared/providers';
 // 手机版 window.claudefans：与电脑客户端 preload 暴露的接口一致（ClientApi），这样界面代码可以直接复用。
 import { DEFAULT_SETTINGS, normalizeSettings } from '@shared/settings';
 import type {
@@ -264,14 +265,15 @@ export const api: ClientApi = {
   },
   api: {
     me: () => http<Me>('GET', '/v1/me'),
-    projects: async () => (await http<{ projects: Project[] }>('GET', '/v1/projects')).projects,
+    projects: async () => codexProjects((await http<{ projects: Project[] }>('GET', '/v1/projects')).projects),
     createProject: async (name, folder) => (await http<{ project: Project }>('POST', '/v1/projects', folder ? { name, folder } : { name })).project,
     setFolder: () => Promise.reject(new Error('手机上不能绑定本机文件夹，请在电脑客户端上操作')),
     renameProject: async (projectId, displayName) => void (await http('PUT', `/v1/projects/${enc(projectId)}`, { displayName })),
     deleteProject: async (projectId) => void (await http('DELETE', `/v1/projects/${enc(projectId)}`)),
-    usage: (days) => http<UsageSummary>('GET', `/v1/usage?days=${days}&tz=${new Date().getTimezoneOffset()}`, undefined, 60_000),
-    quota: (refresh) => http<QuotaView>('GET', `/v1/quota${refresh ? '?refresh=1' : ''}`, undefined, 60_000),
-    refreshQuota: () => http<QuotaView>('POST', '/v1/quota/refresh', undefined, 90_000),
+    usage: (days) => http<UsageSummary>('GET', `/v1/usage?days=${days}&tz=${new Date().getTimezoneOffset()}`, undefined, 60_000).then(normalizeUsage),
+    quota: (refresh) => (refresh ? http<QuotaView>('POST', '/v1/codex/quota/refresh', undefined, 90_000)
+      : http<QuotaView>('GET', '/v1/quota', undefined, 60_000)).then(normalizeQuota),
+    refreshQuota: () => http<QuotaView>('POST', '/v1/codex/quota/refresh', undefined, 90_000).then(normalizeQuota),
     pickAndUpload: async (onUpload) => {
       const files = (await pickFiles()).slice(0, 10);
       if (!files.length) return [];
@@ -301,21 +303,14 @@ export const api: ClientApi = {
       );
     },
     pickFolder: async () => null,
-    sessions: (projectId, offset = 0) => http<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>('GET', `/v1/projects/${enc(projectId)}/sessions?limit=50&offset=${offset}`),
-    createSession: (projectId, provider) => http<{ sessionId: string }>('POST', '/v1/sessions', provider && provider !== 'claude' ? { projectId, provider } : { projectId }),
+    sessions: (projectId, offset = 0) => http<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>('GET', `/v1/projects/${enc(projectId)}/sessions?limit=50&offset=${offset}`).then(page => ({ ...page, nextOffset: offset + page.sessions.length, sessions: page.sessions.filter(s => s.provider === 'codex') })),
+    createSession: (projectId, provider) => http<{ sessionId: string }>('POST', '/v1/sessions', { projectId, provider: 'codex' }),
     sessionProvider: async (sessionId) => {
       const { provider } = await http<{ provider?: string }>('GET', `/v1/sessions/${encodeURIComponent(sessionId)}`);
-      return provider === 'codex' || provider === 'agy' ? provider : 'claude';
+      if (provider !== 'codex') throw new Error('仅支持 Codex 对话');
+      return provider;
     },
-    providers: async () => {
-      try {
-        return (await http<{ providers: ProviderOption[] }>('GET', '/v1/providers?agy=1')).providers;
-      } catch (error) {
-        // 网关 0.24.0 以前只有 Claude
-        if ((error as { status?: number }).status === 404) return [{ id: 'claude', label: 'Claude Code', ready: true }];
-        throw error;
-      }
-    },
+    providers: async () => (await http<{ providers: ProviderOption[] }>('GET', '/v1/providers')).providers.filter((p) => p.id === 'codex'),
     history: (sessionId, page) => {
       const limit = Math.min(500, Math.max(1, Math.floor(Number(page?.limit) || 150)));
       const offset = Math.max(0, Math.floor(Number(page?.offset) || 0));
@@ -323,7 +318,7 @@ export const api: ClientApi = {
     },
     renameSession: async (sessionId, summary) => void (await http('PUT', `/v1/sessions/${enc(sessionId)}`, { summary })),
     archiveSession: async (sessionId) => void (await http('DELETE', `/v1/sessions/${enc(sessionId)}`)),
-    models: async (provider) => (await http<{ models?: { OPTIONS?: ModelOption[] } }>('GET', provider && provider !== 'claude' ? `/v1/models?provider=${provider}` : '/v1/models')).models?.OPTIONS ?? [],
+    models: async () => codexModels((await http<{ models?: { OPTIONS?: ModelOption[]; DEFAULT?: string } }>('GET', '/v1/models?provider=codex')).models),
     search: async (q) => (await http<{ results: SearchResult[] }>('GET', `/v1/search?q=${enc(String(q).slice(0, 200))}`, undefined, 30_000)).results,
     running: async () => (await http<{ running: RunningSession[] }>('GET', '/v1/running')).running,
     interjections: async (sessionId) => (await http<{ interjections: Interjection[] }>('GET', `/v1/sessions/${enc(sessionId)}/interjections`)).interjections,

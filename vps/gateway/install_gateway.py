@@ -20,9 +20,11 @@ import ipaddress
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -143,13 +145,14 @@ def resolve_credentials(base, account, provided, existing):
     except (OSError, ValueError, AttributeError):
         pass
     for source, creds in candidates:
-        if check_login(base, creds):
+        valid = isinstance(creds, dict) and all(isinstance(creds.get(k), str) and creds[k] for k in ('username', 'password'))
+        if valid and check_login(base, creds):
             log('CloudCLI 网页账户验证通过（来源：' + source + '）。')
             return {'username': creds['username'], 'password': creds['password']}
         if source == '本次填写':
             raise InstallError('cloudcli_login_failed', '填写的 CloudCLI 网页账户无法登录，请检查用户名和密码。')
     if needs_setup(base):
-        raise InstallError('cloudcli_credentials_required', 'CloudCLI 还没有网页账户。请在部署模块重新运行“安装 CloudCLI”（会自动创建账户），再回来安装网关。')
+        raise InstallError('cloudcli_credentials_required', 'CloudCLI 还没有网页账户。请在部署模块选择 CloudCLI 的“完整重装”（没有网页账户时会自动创建），再回来安装网关。')
     raise InstallError('cloudcli_credentials_required', '需要 CloudCLI 网页账户的用户名和密码，网关用它代为操作 CloudCLI。')
 
 
@@ -174,13 +177,29 @@ def gateway_status(user, node, bundle, config):
         return None
 
 
+def verify_bundle(user, node, data, expected):
+    """替换运行中的网关前，以工作用户运行候选包的只读版本命令。"""
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', expected) or tuple(map(int, expected.split('.'))) < (0, 40, 0):
+        raise InstallError('gateway_outdated', 'Codex 专用网关需要 0.40.0 或更新版本。')
+    with tempfile.TemporaryDirectory(dir=INSTALL_DIR, prefix='.verify-') as tmp:
+        os.chmod(tmp, 0o755)
+        candidate = Path(tmp) / BUNDLE_NAME
+        atomic_write(candidate, data, 0o644)
+        result = as_user(user, [str(node), str(candidate), 'version'], check=False, timeout=30)
+        if result.returncode != 0 or result.stdout.strip() != expected:
+            raise InstallError('bundle_version_mismatch', '候选网关无法启动或版本与管理端不匹配，已保留原有程序与配置。')
+
+
 def health(user, node, bundle, config, expected, timeout=30):
     deadline = time.monotonic() + timeout
     last = ''
     while time.monotonic() < deadline:
         status = gateway_status(user, node, bundle, config)
         if status and status.get('version') == expected:
-            return True
+            if set(status.get('byProvider') or {}) == {'codex'}:
+                return True
+            log('健康检查未通过：网关没有返回 Codex 专用的并发统计。')
+            return False
         last = '版本为 %s' % status.get('version') if status else '管理通道没有响应'
         time.sleep(1)
     log('健康检查未通过：' + last)
@@ -222,9 +241,9 @@ def unit_text(user, home, node, config):
         'PrivateTmp=true',
         'ProtectSystem=strict',
         'ReadWritePaths=' + home,
-        # 查 Claude 额度时会在网关名下启动一个约 240MB 的 Claude Code，256M 总是贴着上限
+        # Codex app-server 查询额度和 Skills 时需要额外的内存。
         'MemoryMax=768M',
-        # 内存不足时只结束被选中的进程（如查额度的 Claude Code），不连带停掉网关
+        # 内存不足时只结束被选中的进程，不连带停掉网关。
         'OOMPolicy=continue',
         '',
         '[Install]',
@@ -282,14 +301,20 @@ def stop_legacy(user):
         time.sleep(1)
 
 
-def open_firewall(old_port):
+def open_firewall():
     if shutil.which('ufw') and 'Status: active' in run(['ufw', 'status'], check=False).stdout:
         for port in (HTTP_PORT, HTTPS_PORT):
             run(['ufw', 'allow', '%d/tcp' % port], check=False)
         log('已在 UFW 防火墙放行 TCP %d、%d。' % (HTTP_PORT, HTTPS_PORT))
-        if old_port and old_port not in (HTTP_PORT, HTTPS_PORT):
-            run(['ufw', 'delete', 'allow', '%d/tcp' % old_port], check=False)
-            log('已关闭以前的端口 %d。' % old_port)
+
+
+def retire_old_port(old_port):
+    # Keep the previous endpoint reachable until the new service passes health checks.
+    if type(old_port) is not int or old_port in (HTTP_PORT, HTTPS_PORT) or not 1 <= old_port <= 65535:
+        return
+    if shutil.which('ufw') and 'Status: active' in run(['ufw', 'status'], check=False).stdout:
+        run(['ufw', 'delete', 'allow', '%d/tcp' % old_port], check=False)
+        log('已关闭以前的端口 %d。' % old_port)
 
 
 def install(options):
@@ -314,29 +339,45 @@ def install(options):
     config_path = Path(home) / '.config/claudefans-gateway/config.json'
     state_dir = Path(home) / '.local/state/claudefans-gateway'
     try:
-        existing = json.loads(config_path.read_text())
-    except (OSError, ValueError):
+        previous_config = config_path.read_bytes()
+        existing = json.loads(previous_config)
+        if not isinstance(existing, dict):
+            raise ValueError('网关配置不是对象')
+    except FileNotFoundError:
+        previous_config = None
         existing = {}
+    except (OSError, ValueError) as error:
+        raise InstallError('invalid_config', '原网关配置无法读取，未覆盖已有配置：' + str(error)[:200])
+    # 自定义状态目录中可能保存了现有 Key、授权和文件夹映射。不能在升级时切换到空目录。
+    if 'stateDir' in existing:
+        saved = existing['stateDir']
+        if not isinstance(saved, str) or not Path(saved).is_absolute():
+            raise InstallError('invalid_config', '已有网关状态目录无效，请修复配置后再更新。')
+        state_dir = Path(saved)
     creds = resolve_credentials(base, account, options.get('cloudcli'), existing.get('cloudcli'))
 
     # 1. 安装程序：旧版保留为 .prev 以便回滚
     INSTALL_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(INSTALL_DIR, 0o755)
+    verify_bundle(user, node, data, version)
     target = INSTALL_DIR / BUNDLE_NAME
     previous = INSTALL_DIR / (BUNDLE_NAME + '.prev')
     had_previous = target.exists()
+    previous_unit = UNIT.read_bytes() if UNIT.is_file() else None
+    unit_mode = (UNIT.stat().st_mode & 0o777) if previous_unit is not None else 0o644
     if had_previous:
         shutil.copy2(target, previous)
     atomic_write(target, data, 0o644)
     log('网关程序 %s 已安装。' % version)
 
     # 2. 配置（工作用户所有，0600）；保留未知字段
+    old_cloud = existing.get('cloudcli')
     config = {**existing,
               'listen': {'host': '0.0.0.0', 'port': port},
               'httpPort': HTTP_PORT,
               'stateDir': str(state_dir),
               'workRoot': existing.get('workRoot') or str(Path(home) / 'claudefans-projects'),
-              'cloudcli': {'baseUrl': base, **creds},
+              'cloudcli': {**(old_cloud if isinstance(old_cloud, dict) else {}), 'baseUrl': base, **creds},
               'publicOrigin': 'https://%s' % host}
     config.pop('tls', None)
     config.pop('acmeDirectory', None)
@@ -351,19 +392,28 @@ def install(options):
     # 4. systemd 接管（随同这次 daemon-reload 放宽 CloudCLI 的内存设置，不重启 CloudCLI）
     stop_legacy(user)
     relax_memory_limits()
-    atomic_write(UNIT, unit_text(user, home, node, config_path), 0o644)
+    atomic_write(UNIT, unit_text(user, home, node, config_path), unit_mode)
     run(['systemctl', 'daemon-reload'])
     run(['systemctl', 'enable', 'claudefans-gateway'], check=False)
-    run(['systemctl', 'restart', 'claudefans-gateway'])
+    started = run(['systemctl', 'restart', 'claudefans-gateway'], check=False).returncode == 0
     # 先放行防火墙：证书验证要从外网访问 80 端口
-    open_firewall(old_port)
-    if not health(user, node, target, config_path, version):
+    if started:
+        open_firewall()
+    if not started or not health(user, node, target, config_path, version):
         journal = run(['journalctl', '-u', 'claudefans-gateway', '-n', '20', '--no-pager'], check=False).stdout[-1500:]
         if had_previous:
             log('新版网关未能启动，正在回滚到上一版…')
-            shutil.copy2(previous, target)
-            run(['systemctl', 'restart', 'claudefans-gateway'], check=False)
-        raise InstallError('health_failed', '网关启动后健康检查未通过，已回滚。日志：\n' + journal)
+            atomic_write(target, previous.read_bytes(), 0o644)
+            if previous_config is not None:
+                atomic_write(config_path, previous_config, 0o600, account)
+            if previous_unit is not None:
+                atomic_write(UNIT, previous_unit, unit_mode)
+                run(['systemctl', 'daemon-reload'])
+            restored = run(['systemctl', 'restart', 'claudefans-gateway'], check=False).returncode == 0
+            detail = '已恢复上一版程序及原有配置并请求重启。' if restored else '已恢复上一版程序及原有配置，但服务重启失败。'
+        else:
+            detail = '没有可供回滚的上一版。'
+        raise InstallError('health_failed', '网关启动后健康检查未通过。' + detail + '日志：\n' + journal)
 
     # 新版已在运行：先登记清单（证书申请失败时管理端也能看到新版本和新地址）
     manifest = {'version': version, 'user': user, 'home': home, 'node': str(node), 'bundle': str(target),
@@ -381,6 +431,7 @@ def install(options):
                            '请在服务商控制台的安全组（防火墙）里放行 TCP 80 和 443。网关会每 20 分钟自动重试，'
                            '也可以放行后在管理端重新点"更新网关"。' % (version, detail))
     log('证书有效期至 %s，之后自动续期。' % detail)
+    retire_old_port(old_port)
 
     log('网关已运行：' + config['publicOrigin'])
     return manifest

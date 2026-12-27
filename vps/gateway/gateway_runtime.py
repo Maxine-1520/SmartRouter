@@ -32,9 +32,20 @@ def main():
         if 'error' in reply:
             raise ValueError(reply['error'])
         value = reply['value']
-        # quota：网关缓存的最近一次额度（只读缓存，不会触发查询）
-        # byProvider：Claude、Codex 各自的运行/排队数（网关 0.28.0 起，并发名额分开算）
-        print(json.dumps({'installed': True, 'active': int(value['active']), 'queued': int(value['queued']), 'limits': value.get('limits'), 'byProvider': value.get('byProvider'), 'quota': value.get('quota')}))
+        # 旧网关总量可能混有其他服务，只采纳上游明确标记的 Codex 统计和缓存。
+        counts = (value.get('byProvider') or {}).get('codex') or {}
+        active = int(counts.get('active', 0))
+        queued = int(counts.get('queued', 0))
+        limits = value.get('limits') or {}
+        total = limits.get('codexTotal', limits.get('total'))
+        per_key = limits.get('codexPerKey', limits.get('perKey'))
+        quota = (value.get('quota') or {}).get('codex')
+        print(json.dumps({
+            'installed': True, 'active': active, 'queued': queued,
+            'limits': {'total': total, 'perKey': per_key, 'codexTotal': total, 'codexPerKey': per_key, 'queue': limits.get('queue')},
+            'byProvider': {'codex': {'active': active, 'queued': queued}},
+            'quota': {'codex': quota} if quota else None,
+        }))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({'installed': True, 'error': '网关管理通道没有响应：' + str(error)[:200]}))
 

@@ -6,11 +6,8 @@ import {
   readEgressIp,
   readGatewayQuota,
   readGatewayRuntime,
-  readQuota,
   readResources,
   readSessionFacts,
-  readWorkAccount,
-  type AgyQuotaGroup,
   type GatewayQuota,
   type GatewayRuntime,
   type ResourceStats,
@@ -33,14 +30,6 @@ export interface NetworkView {
   method: 'icmp' | 'tcp';
 }
 
-export interface QuotaView {
-  fiveHourUsed?: number;
-  sevenDayUsed?: number;
-  /** 重置时间（毫秒时间戳） */
-  fiveHourResetsAt?: number;
-  sevenDayResetsAt?: number;
-}
-
 /** Codex 订阅额度（已用百分比 0–100，时间为毫秒时间戳，窗口长度为分钟） */
 export interface CodexQuotaView {
   primaryUsed?: number;
@@ -52,21 +41,13 @@ export interface CodexQuotaView {
   plan?: string;
 }
 
-/** Antigravity 额度：按模型分组 */
-export interface AgyQuotaView {
-  groups: AgyQuotaGroup[];
-}
-
 export interface MonitorView {
   network: NetworkView;
   facts: Observed<SessionFacts>;
   resources: Observed<ResourceStats>;
   egress: Observed<IpPurity>;
-  quota: Observed<QuotaView>;
-  /** Codex 额度：和 Claude 额度一起由网关查询（刷新额度时），平时沿用网关缓存的数值 */
+  /** 手动刷新，或读取网关缓存。 */
   codexQuota: Observed<CodexQuotaView>;
-  /** Antigravity 额度：同样由网关一起查询（网关 0.35.0 起） */
-  agyQuota: Observed<AgyQuotaView>;
   gateway: Observed<GatewayRuntime>;
 }
 
@@ -101,9 +82,7 @@ export class ServerMonitor extends EventEmitter {
     facts: {},
     resources: {},
     egress: {},
-    quota: {},
     codexQuota: {},
-    agyQuota: {},
     gateway: {},
   };
   private stopped = true;
@@ -135,7 +114,7 @@ export class ServerMonitor extends EventEmitter {
     this.schedule('network', 0);
     this.schedule('resources', this.intervals.resourcesMs);
     this.schedule('egress', this.intervals.egressMs);
-    // 额度不定时查询（每次查询都要在服务器上启动一次 Claude Code）：只在手动刷新时查，平时沿用网关缓存的数值
+    // 轮询仅读取网关缓存，手动刷新时才向 Codex 查询。
     this.schedule('gateway', this.intervals.gatewayMs);
     if (this.ssh.state === 'ready') this.onReady();
   }
@@ -177,7 +156,7 @@ export class ServerMonitor extends EventEmitter {
       if (task === 'network') await this.probeNetwork();
       else if (task === 'resources') await this.observe('resources', () => readResources(this.ssh));
       else if (task === 'egress') await this.observe('egress', async () => lookupPurityOrIp(await readEgressIp(this.ssh)));
-      else if (task === 'quota') await this.observe('quota', () => this.readQuota());
+      else if (task === 'quota') await this.readQuota();
       else await this.observe('gateway', () => this.readGateway(), true);
     } finally {
       this.busy.delete(task);
@@ -213,33 +192,22 @@ export class ServerMonitor extends EventEmitter {
     return facts;
   }
 
-  private async readQuota(): Promise<QuotaView> {
-    const facts = await this.facts();
-    const prefix = adminPrefix(facts);
-    if (prefix === null) throw new Error('登录账户既不是 root 也没有免密 sudo，无法读取工作账户的 Claude 额度');
-    // 有网关（0.20.0 起）就请网关查：它查完会删掉 Claude Code 留下的对话记录，CloudCLI 里不会多出空项目
-    const viaGateway = await readGatewayQuota(this.ssh, prefix);
-    if (viaGateway.error) throw new Error(viaGateway.error);
-    if (!viaGateway.fallback) {
-      const q = viaGateway.quota;
-      this.takeCodex(q, true);
-      this.takeAgy(q, true);
-      if (!q || q.state !== 'available' || q.stale) throw new Error(q?.reason || 'Claude 额度暂不可用');
-      return { fiveHourUsed: q.fiveHourUsed, sevenDayUsed: q.sevenDayUsed, fiveHourResetsAt: q.fiveHourResetsAt, sevenDayResetsAt: q.sevenDayResetsAt };
+  private async readQuota() {
+    this.view.codexQuota = { ...this.view.codexQuota, loading: true };
+    this.emitUpdate();
+    try {
+      const prefix = adminPrefix(await this.facts());
+      if (prefix === null) throw new Error('需要 root 或免密 sudo 才能访问网关管理通道');
+      const result = await readGatewayQuota(this.ssh, prefix);
+      if (result.error) throw new Error(result.error);
+      if (result.fallback || !result.quota) throw new Error('请先安装或更新 SmartRouter 网关');
+      this.takeCodex(result.quota, true);
+    } catch (error) {
+      this.view.codexQuota = { ...this.view.codexQuota, error: (error as Error).message };
+    } finally {
+      this.view.codexQuota.loading = false;
+      this.emitUpdate();
     }
-    this.view.codexQuota = { error: '查询 Codex 额度需要 SmartRouter 网关 0.25.0 或更新版本' };
-    this.view.agyQuota = {};
-    const account = await readWorkAccount(this.ssh, prefix);
-    if (!account.username || !account.home) throw new Error('尚未部署工作账户');
-    const result = await readQuota(this.ssh, prefix, { username: account.username, home: account.home });
-    if (result.state !== 'available') throw new Error(result.reason || 'Claude 额度暂不可用');
-    const ms = (s?: number) => (typeof s === 'number' && Number.isFinite(s) ? s * 1000 : undefined);
-    return {
-      fiveHourUsed: result.windows.five_hour?.used,
-      sevenDayUsed: result.windows.seven_day?.used,
-      fiveHourResetsAt: ms(result.windows.five_hour?.resets_at),
-      sevenDayResetsAt: ms(result.windows.seven_day?.resets_at),
-    };
   }
 
   private async readGateway(): Promise<GatewayRuntime> {
@@ -247,12 +215,7 @@ export class ServerMonitor extends EventEmitter {
     if (prefix === null) throw new Error('登录账户既不是 root 也没有免密 sudo，无法读取网关状态');
     const runtime = await readGatewayRuntime(this.ssh, prefix);
     // 网关缓存的额度比这里的新（例如别处刚刷新过）就直接沿用，不必再查
-    const q = runtime.quota;
-    if (q && q.state === 'available' && !q.stale && q.at > (this.view.quota.at ?? 0) && !this.view.quota.loading) {
-      this.view.quota = { value: { fiveHourUsed: q.fiveHourUsed, sevenDayUsed: q.sevenDayUsed, fiveHourResetsAt: q.fiveHourResetsAt, sevenDayResetsAt: q.sevenDayResetsAt }, at: q.at };
-    }
-    this.takeCodex(q, false);
-    this.takeAgy(q, false);
+    if (!this.view.codexQuota.loading) this.takeCodex(runtime.quota, false);
     return runtime;
   }
 
@@ -281,29 +244,8 @@ export class ServerMonitor extends EventEmitter {
     }
   }
 
-  /** 从网关的额度结果里取出 Antigravity 部分（规则同 takeCodex）。服务器上没有 agy 时不显示，不当成错误。 */
-  private takeAgy(q: GatewayQuota | null | undefined, refreshed: boolean) {
-    if (!q) return;
-    const g = q.agy;
-    const current = this.view.agyQuota;
-    if (!g) {
-      if (refreshed) this.view.agyQuota = {};
-      return;
-    }
-    if (!refreshed && g.at <= (current.at ?? 0)) return;
-    if (g.state === 'available') {
-      this.view.agyQuota = {
-        value: { groups: (g.groups ?? []).map(({ name, fiveHourUsed, fiveHourResetsAt, weeklyUsed, weeklyResetsAt }) => ({ name, fiveHourUsed, fiveHourResetsAt, weeklyUsed, weeklyResetsAt })) },
-        at: g.at,
-        error: g.stale ? g.reason || '最近一次查询失败，显示的是之前的数值' : undefined,
-      };
-    } else {
-      this.view.agyQuota = { ...current, error: g.reason || 'Antigravity 额度暂不可用' };
-    }
-  }
-
   /** quiet：频繁轮询的任务不发"加载中"更新，避免界面每 10 秒多刷新一次。 */
-  private async observe<K extends 'resources' | 'egress' | 'quota' | 'gateway'>(key: K, read: () => Promise<NonNullable<MonitorView[K]['value']>>, quiet = false) {
+  private async observe<K extends 'resources' | 'egress' | 'gateway'>(key: K, read: () => Promise<NonNullable<MonitorView[K]['value']>>, quiet = false) {
     const slot = this.view[key] as Observed<unknown>;
     if (!quiet) {
       slot.loading = true;

@@ -1,4 +1,4 @@
-import { ClaudeFilled, CopyOutlined, GeminiFilled, OpenAIOutlined, ReloadOutlined } from '@ant-design/icons';
+import { CopyOutlined, OpenAIOutlined, ReloadOutlined } from '@ant-design/icons';
 import {
   Alert,
   App as AntApp,
@@ -128,10 +128,8 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
   const usable = status.installed && status.active;
   const keys = status.keys ?? [];
   const keyNote = (id: string | null) => (id ? (keys.find((k) => k.id === id)?.note || id) : '');
-  const providersSupported = Boolean(status.version) && !olderVersion(status.version!, '0.31.0');
-  // Antigravity 需要网关 0.35.0：更早的网关不认识这一类，不显示它的开关（发过去会被拒）
-  const agySupported = Boolean(status.version) && !olderVersion(status.version!, '0.35.0');
-  const keyProviders = agySupported ? ALL_PROVIDERS : ALL_PROVIDERS.filter((p) => p !== 'agy');
+  const providersSupported = Boolean(status.version) && !olderVersion(status.version!, '0.40.0');
+  const keyProviders = ALL_PROVIDERS;
 
   return (
     <Space direction="vertical" size="middle" style={{ width: '100%' }}>
@@ -167,20 +165,20 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
             description={`${status.tls.error}　请确认服务商安全组放行了 TCP 80 和 443；网关每 20 分钟自动重试。`}
           />
         )}
-        {status.installed && status.version && olderVersion(status.version, '0.18.0') && (
-          <Alert type="warning" showIcon style={{ marginTop: 8 }} message="这台网关是 0.18.0 以前的版本，新版客户端连不上。更新网关后，在下方 Key 列表里重新复制每把 Key，到客户端重新粘贴一次（项目和对话都保留）。" />
+        {status.installed && !providersSupported && (
+          <Alert type="warning" showIcon style={{ marginTop: 8 }} message="请更新到 0.40.0 或更高版本，再签发 Key、设置 Codex 权限与并发。更新会重启网关，请在任务结束后操作。原有 Key 和项目归属保留。" />
         )}
         {!status.cloudcli && !status.installed && <Alert type="warning" showIcon style={{ marginTop: 8 }} message="这台服务器还没有运行 CloudCLI，请先在部署模块中安装 CloudCLI。" />}
         {status.legacy && <Alert type="info" showIcon style={{ marginTop: 8 }} message="检测到手动运行的网关。接管后改由系统服务运行，开机自启、崩溃自动重启；已有的 Key 和项目归属全部保留。" />}
       </Card>
 
-      {usable && status.runtime && <LimitsCard limits={status.runtime.limits} onSave={(limits) => run(() => api.gateway.setLimits(server.id, limits), '限额已保存')} />}
+      {usable && providersSupported && status.runtime && <LimitsCard limits={status.runtime.limits} onSave={(limits) => run(() => api.gateway.setLimits(server.id, limits), '限额已保存')} />}
 
       {usable && (
         <Card size="small" title={`Key（${keys.filter((k) => !k.revokedAt).length} 把有效）`} extra={
             <Space>
               <Button onClick={() => setKeyIdsOpen(true)} disabled={!keys.length}>Key ID</Button>
-              <Button type="primary" onClick={() => setIssuing(true)}>签发 Key</Button>
+              <Button type="primary" disabled={!providersSupported} onClick={() => setIssuing(true)}>签发 Key</Button>
             </Space>
           }
         >
@@ -198,9 +196,9 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
                 render: (_, k) => (
                   <KeyProviders
                     available={keyProviders}
-                    value={k.providers ?? keyProviders}
+                    value={k.providers?.filter((p) => p === 'codex') ?? keyProviders}
                     disabled={busy || !providersSupported}
-                    hint={providersSupported ? undefined : '网关 0.31.0 起可以设置，请先更新网关'}
+                    hint={providersSupported ? undefined : '请先更新网关到 0.40.0'}
                     onChange={(providers, done) => void run(() => api.gateway.updateKey(server.id, k.id, { providers }), done)}
                   />
                 ),
@@ -252,7 +250,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
         </Card>
       )}
 
-      {usable && status.version && !olderVersion(status.version, '0.4.0') && <UsageCard serverId={server.id} />}
+      {usable && status.version && !olderVersion(status.version, '0.4.0') && <UsageCard serverId={server.id} canReset={providersSupported} />}
 
       {usable && (
         <Card
@@ -315,39 +313,23 @@ function NoteEditor({ value, onSave }: { value: string; onSave(v: string): void 
   );
 }
 
-/** 并发与排队：Claude、Codex 的并发数分开设（网关 0.28.0 起），Antigravity 也单独设（0.35.0 起）；更早的网关只有一组合算的并发数 */
+/** 服务端仍会将 Codex 限额镜像到旧协议的 total 和 perKey。 */
 function LimitsCard({ limits, onSave }: { limits: GatewayLimits; onSave(l: GatewayLimits): void }) {
   const [form] = Form.useForm<GatewayLimits>();
-  const split = limits.codexTotal !== undefined;
-  const agy = limits.agyTotal !== undefined;
-  useEffect(() => form.setFieldsValue(limits), [limits.total, limits.perKey, limits.codexTotal, limits.codexPerKey, limits.agyTotal, limits.agyPerKey, limits.queue]);
-  const row = (label: string, total: 'total' | 'codexTotal' | 'agyTotal', perKey: 'perKey' | 'codexPerKey' | 'agyPerKey') => (
-    <Space size={0} wrap>
-      <span style={{ display: 'inline-block', width: 84 }}>{label}</span>
-      <Form.Item label="整机同时运行" name={total} rules={[{ required: true }]}><InputNumber min={1} max={100} /></Form.Item>
-      <Form.Item label="单 Key 同时运行" name={perKey} rules={[{ required: true }]}><InputNumber min={1} max={100} /></Form.Item>
-    </Space>
-  );
+  const codexTotal = limits.codexTotal ?? limits.total;
+  const codexPerKey = limits.codexPerKey ?? limits.perKey;
+  useEffect(() => form.setFieldsValue({ codexTotal, codexPerKey, queue: limits.queue }), [form, codexTotal, codexPerKey, limits.queue]);
   return (
-    <Card size="small" title="并发与排队">
-      <Form form={form} layout="inline" initialValues={limits} onFinish={onSave}>
-        <Space direction="vertical" size={8}>
-          {split ? (
-            <>
-              {row('Claude', 'total', 'perKey')}
-              {row('Codex', 'codexTotal', 'codexPerKey')}
-              {agy && row('Antigravity', 'agyTotal', 'agyPerKey')}
-            </>
-          ) : (
-            <>
-              {row('全部对话', 'total', 'perKey')}
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>这台网关早于 0.28.0，Claude 和 Codex 合算并发；更新网关后可以分开设置。</Typography.Text>
-            </>
-          )}
-          <Space wrap>
-            <Form.Item label="排队上限" name="queue" rules={[{ required: true }]} extra={split ? (agy ? 'Claude、Codex、Antigravity 共用一个队列' : 'Claude、Codex 共用一个队列') : undefined}><InputNumber min={0} max={1000} /></Form.Item>
-            <Form.Item><Button htmlType="submit">保存</Button></Form.Item>
-          </Space>
+    <Card size="small" title="Codex 并发与排队">
+      <Form form={form} layout="inline" onFinish={(values) => onSave({
+        total: values.codexTotal!, perKey: values.codexPerKey!, codexTotal: values.codexTotal,
+        codexPerKey: values.codexPerKey, queue: values.queue,
+      })}>
+        <Space wrap>
+          <Form.Item label="整机同时运行" name="codexTotal" rules={[{ required: true }]}><InputNumber min={1} max={100} precision={0} /></Form.Item>
+          <Form.Item label="单 Key 同时运行" name="codexPerKey" rules={[{ required: true }]}><InputNumber min={1} max={100} precision={0} /></Form.Item>
+          <Form.Item label="排队上限" name="queue" rules={[{ required: true }]}><InputNumber min={0} max={1000} precision={0} /></Form.Item>
+          <Form.Item><Button htmlType="submit">保存</Button></Form.Item>
         </Space>
       </Form>
     </Card>
@@ -524,9 +506,7 @@ function tlsTag(tls: NonNullable<GatewayStatusView['tls']>) {
 }
 
 const PROVIDER_ITEMS: Array<{ id: KeyProvider; label: string; icon: ReactNode }> = [
-  { id: 'claude', label: 'Claude', icon: <ClaudeFilled /> },
   { id: 'codex', label: 'Codex', icon: <OpenAIOutlined /> },
-  { id: 'agy', label: 'Antigravity', icon: <GeminiFilled /> },
 ];
 const ALL_PROVIDERS: KeyProvider[] = PROVIDER_ITEMS.map((p) => p.id);
 
@@ -595,20 +575,17 @@ function DailyBars({ days }: { days: Array<UsageTotals & { date: string }> }) {
 }
 
 type UsageKey = GatewayUsageView['keys'][number];
-type UsageRow = { rid: string; key: UsageKey; provider: KeyProvider; first: boolean; totals: UsageTotals; byDay?: Array<UsageTotals & { date: string }> };
+type UsageRow = { rid: string; key: UsageKey; totals: UsageTotals; byDay?: Array<UsageTotals & { date: string }> };
 const ZERO: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0, costUsd: 0, costCny: 0 };
 
-/** 每把 Key 拆成 Claude、Codex、Antigravity 各一行（网关还不统计的那一家没有这一行）。 */
 function usageRows(data: GatewayUsageView): UsageRow[] {
-  return data.keys.flatMap((k) => [
-    { rid: `${k.id}:claude`, key: k, provider: 'claude' as const, first: true, totals: k.totals, byDay: k.byDay },
-    ...(data.codex ? [{ rid: `${k.id}:codex`, key: k, provider: 'codex' as const, first: false, totals: k.codex?.totals ?? ZERO, byDay: k.codex?.byDay }] : []),
-    ...(data.agy ? [{ rid: `${k.id}:agy`, key: k, provider: 'agy' as const, first: false, totals: k.agy?.totals ?? ZERO, byDay: k.agy?.byDay }] : []),
-  ]);
+  if (!data.codex) return [];
+  return data.keys.map((key) => ({
+    rid: key.id, key, totals: key.codex?.totals ?? ZERO, byDay: key.codex?.byDay,
+  }));
 }
-
 /** 这台服务器的 Token 用量：按 Key 汇总，按官方 API 标准价折算人民币（1 美元 = 7 元）。 */
-function UsageCard({ serverId }: { serverId: string }) {
+function UsageCard({ serverId, canReset }: { serverId: string; canReset: boolean }) {
   const { message } = AntApp.useApp();
   const [days, setDays] = useState(30);
   const [data, setData] = useState<GatewayUsageView>();
@@ -643,27 +620,18 @@ function UsageCard({ serverId }: { serverId: string }) {
       {data && (
         <>
           {data.codex ? (
-            <Descriptions size="small" column={data.agy ? 3 : 2}>
-              <Descriptions.Item label="Claude 费用">{yuan(data.totals.costCny)}</Descriptions.Item>
-              <Descriptions.Item label="Codex 费用">{yuan(data.codex.totals.costCny)}</Descriptions.Item>
-              {data.agy && <Descriptions.Item label="Antigravity 费用">{yuan(data.agy.totals.costCny)}</Descriptions.Item>}
+            <Descriptions size="small" column={2}>
+              <Descriptions.Item label="Codex 预估费用">{yuan(data.codex.totals.costCny)}</Descriptions.Item>
+              <Descriptions.Item label="请求数">{data.codex.totals.requests}</Descriptions.Item>
             </Descriptions>
-          ) : (
-            <Descriptions size="small" column={3}>
-              <Descriptions.Item label="合计费用">{yuan(data.totals.costCny)}</Descriptions.Item>
-              <Descriptions.Item label="Token">{tok(all(data.totals))}</Descriptions.Item>
-              <Descriptions.Item label="请求">{data.totals.requests}</Descriptions.Item>
-            </Descriptions>
-          )}
+          ) : <Alert type="info" message="请更新网关后查看 Codex 用量。" />}
           <Table<UsageRow>
             size="small"
             rowKey="rid"
             pagination={false}
             dataSource={usageRows(data)}
-            rowClassName={(r) => (r.first && data.codex ? 'key-usage-first' : '')}
             expandable={{
-              // 每行（Claude / Codex）的每日费用柱状图，默认收起；只看"今天"时只有一天，不画
-              rowExpandable: (r) => data.days > 1 && (r.provider === 'claude' || r.totals.requests > 0),
+              rowExpandable: (r) => data.days > 1 && r.totals.requests > 0,
               expandedRowRender: (r) =>
                 r.byDay ? <DailyBars days={r.byDay} /> : <Typography.Text type="secondary">网关更新到 0.23.0 后才能显示每日用量</Typography.Text>,
             }}
@@ -672,7 +640,7 @@ function UsageCard({ serverId }: { serverId: string }) {
                 title: 'Key',
                 width: 140,
                 render: (_, r) =>
-                  r.first && (
+                  (
                     <Space direction="vertical" size={0}>
                       <Space size={4}>
                         <Typography.Text style={{ maxWidth: 120 }} ellipsis={{ tooltip: r.key.note || r.key.id }}>{r.key.note || r.key.id}</Typography.Text>
@@ -682,46 +650,30 @@ function UsageCard({ serverId }: { serverId: string }) {
                     </Space>
                   ),
               },
-              ...(data.codex
-                ? [
-                    {
-                      title: '类型',
-                      render: (_: unknown, r: UsageRow) =>
-                        r.provider === 'claude' ? (
-                          <span className="usage-provider"><ClaudeFilled style={{ color: '#d97757' }} />Claude</span>
-                        ) : r.provider === 'agy' ? (
-                          <span className="usage-provider"><GeminiFilled style={{ color: '#4a8af4' }} />Antigravity</span>
-                        ) : (
-                          <span className="usage-provider"><OpenAIOutlined />Codex</span>
-                        ),
-                    },
-                  ]
-                : []),
               { title: '输入', render: (_, r) => tok(r.totals.input) },
               { title: '输出', render: (_, r) => tok(r.totals.output) },
               { title: '缓存读', render: (_, r) => tok(r.totals.cacheRead) },
               { title: '缓存写', render: (_, r) => tok(r.totals.cacheWrite) },
               { title: '请求', render: (_, r) => r.totals.requests },
-              { title: '费用', render: (_, r) => (r.provider !== 'claude' && !r.totals.requests ? '—' : yuan(r.totals.costCny)) },
+              { title: '费用', render: (_, r) => (!r.totals.requests ? '—' : yuan(r.totals.costCny)) },
               {
                 title: '',
                 render: (_, r) =>
-                  r.first && (
+                  (
                     <Popconfirm
                       title="把这把 Key 的已用额度归零？"
                       description="之前的用量不再计入（对话记录不受影响），客户端里这把 Key 看到的用量也从零开始。"
                       onConfirm={() => void reset(r.key.id)}
                     >
-                      <Button size="small">归零</Button>
+                      <Button size="small" disabled={!canReset} title={canReset ? undefined : "请先更新网关到 0.40.0"}>归零</Button>
                     </Popconfirm>
                   ),
               },
             ]}
           />
           <Typography.Paragraph type="secondary" style={{ marginTop: 8, fontSize: 12, marginBottom: 0 }}>
-            {data.codex ? `Claude 按 Anthropic、Codex 按 OpenAI 的官方 API 标准价折算${data.agy ? '，Antigravity 里的 Gemini 模型按 Google、Claude 模型按 Anthropic 的价格' : ''}` : '按 Claude 官方 API 标准价折算'}，汇率固定 1 美元 = {data.rate} 元。只统计划给各 Key 的项目；归零过的 Key 只算归零之后的用量。
-            {data.codex && ` 每把 Key 分 ${data.agy ? 'Claude、Codex、Antigravity 三' : 'Claude、Codex 两'}行，点行首的加号看每日费用。实际用的是订阅，并不按此计费，数字用于了解用量规模。`}
-            {[...data.unpricedModels, ...(data.codex?.unpricedModels ?? []), ...(data.agy?.unpricedModels ?? [])].length > 0 && ` 未知价格的模型：${[...data.unpricedModels, ...(data.codex?.unpricedModels ?? []), ...(data.agy?.unpricedModels ?? [])].join('、')}。`}
+            费用按 OpenAI API 标准价估算，1 美元兑 {data.rate} 元。仅统计分配给各 Key 的项目，归零后从新记录开始统计。点行首的加号可查看每日费用。订阅实际费用以账单为准。
+            {!!data.codex?.unpricedModels?.length && <span> 未定价模型有 {data.codex.unpricedModels.join('、')}。</span>}
           </Typography.Paragraph>
         </>
       )}

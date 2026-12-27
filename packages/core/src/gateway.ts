@@ -109,6 +109,11 @@ export interface GatewayTls {
   error?: string;
 }
 
+export function supportsCodexAdmin(version?: string): boolean {
+  const match = /^(\d+)\.(\d+)\.\d+$/.exec(version ?? '');
+  return !!match && (Number(match[1]) > 0 || Number(match[2]) >= 40);
+}
+
 export interface GatewayInfo {
   version: string;
   origin: string | null;
@@ -130,6 +135,7 @@ export function makeTicket(origin: string, secret: string, name: string): string
 export async function issueKey(ssh: SshSupervisor, prefix: string, manifest: GatewayManifest, note: string, name: string): Promise<{ id: string; ticket: string }> {
   const info = await gatewayAdmin<GatewayInfo>(ssh, prefix, manifest, { op: 'gateway.info' }, { idempotent: true });
   if (!info.tls) throw new GatewayOpError('gateway_outdated', '这台网关版本过旧（0.18.0 以前），新版客户端连不上。请先点"更新网关"，再签发 Key。');
+  if (!supportsCodexAdmin(info.version)) throw new GatewayOpError('gateway_outdated', '请更新网关到 0.40.0 或更高版本，再签发 Codex Key。');
   const origin = info.origin ?? manifest.origin;
   if (!origin) throw new GatewayOpError('origin_missing', '网关没有配置公网地址，请重新安装网关。');
   const secret = randomBytes(32).toString('base64url');
@@ -137,7 +143,7 @@ export async function issueKey(ssh: SshSupervisor, prefix: string, manifest: Gat
   let record: { id: string } | undefined;
   for (let attempt = 0; attempt < 3 && !record; attempt++) {
     try {
-      record = await gatewayAdmin<{ id: string }>(ssh, prefix, manifest, { op: 'keys.issue', digest, note }, { idempotent: true });
+      record = await gatewayAdmin<{ id: string }>(ssh, prefix, manifest, { op: 'keys.issue', digest, note, providers: ['codex'] }, { idempotent: true });
     } catch (error) {
       if (!(error instanceof SshError) || attempt === 2) throw error;
     }

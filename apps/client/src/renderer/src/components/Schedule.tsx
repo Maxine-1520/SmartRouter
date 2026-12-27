@@ -1,13 +1,13 @@
 // 定时发送：对接 CloudCLI 的定时消息（/api/scheduled-messages）。时间按绝对时刻保存，到点由服务器上的 CloudCLI 发出，
-// 本机关机也会照常发送；但 Claude 要通过本机远程控制操作你电脑上的文件夹，所以到点时客户端最好在线。
+// 本机关机也会照常发送；但 Codex 要通过本机远程控制操作你电脑上的文件夹，所以到点时客户端最好在线。
 import { ClockCircleOutlined, DeleteOutlined } from '@ant-design/icons';
 import { App as AntApp, Button, DatePicker, Empty, List, Modal, Popover, Space, Tooltip, Typography } from 'antd';
 import { IconTip } from './IconTip';
 import dayjs, { type Dayjs } from 'dayjs';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Project, ScheduledMessage, SendOptions } from '@shared/types';
 import { cleanError } from '../util';
-import { sessionTitle } from './Sidebar';
+import { sessionTitle } from '../shell/model';
 
 const cf = window.claudefans;
 
@@ -19,11 +19,14 @@ const when = (iso: string) => {
 /** 一个对话的定时消息：CloudCLI 有变动时（新建、取消、已发送、失败）自动刷新。 */
 export function useScheduled(sessionId: string | undefined) {
   const [list, setList] = useState<ScheduledMessage[]>([]);
+  const current = useRef(sessionId);
+  current.current = sessionId;
   const load = useCallback(() => {
     if (!sessionId) return;
-    void cf.api.scheduled(sessionId).then(setList, () => undefined);
+    void cf.api.scheduled(sessionId).then((items) => { if (current.current === sessionId) setList(items); }, () => undefined);
   }, [sessionId]);
   useEffect(() => {
+    setList([]);
     load();
     return cf.chat.onFrame((f) => {
       if (f.kind === 'scheduled_messages_changed' && f.sessionId === sessionId) load();
@@ -47,6 +50,7 @@ export function ScheduleBanner({ sessionId, list, reload }: { sessionId: string;
       {shown.map((m) => (
         <div key={m.id} className={`schedule-item${m.status === 'failed' ? ' failed' : ''}`}>
           <ClockCircleOutlined />
+                    {m.fullAccess && <span title="旧版定时任务，请取消后重新安排" className="when">旧版完全访问</span>}
           <span className="when">{m.status === 'failed' ? '未能发送' : `${when(m.scheduledFor)} 发送`}</span>
           <Tooltip title={m.status === 'failed' ? m.failureReason || '原因未知' : m.content}>
             <span className="text">{m.status === 'failed' ? `${m.content}（${m.failureReason || '原因未知'}）` : m.content}</span>
@@ -69,8 +73,8 @@ export function SchedulePicker({ sessionId, draft, options, disabled, onSchedule
     if (at.isBefore(dayjs().add(30, 'second'))) return message.warning('请选择一个将来的时间');
     setSaving(true);
     try {
-      const { model, effort, permissionMode } = options;
-      await cf.api.schedule(sessionId, draft.trim(), at.toISOString(), { model, effort, permissionMode });
+      const { model, effort } = options;
+      await cf.api.schedule(sessionId, draft.trim(), at.toISOString(), { model, effort, permissionMode: "acceptEdits" });
       message.success(`已定时：${when(at.toISOString())} 发送`);
       setOpen(false);
       setTime(null);
@@ -89,7 +93,7 @@ export function SchedulePicker({ sessionId, draft, options, disabled, onSchedule
   const content = (
     <div style={{ width: 260 }}>
       <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
-        到点由服务器发送，期间本机可以关机；但要操作你电脑上的文件夹，到点时客户端最好在线。
+        到点会中断此对话正在执行的任务，并以 VPS 工作区写入权限发送。
       </Typography.Paragraph>
       <Space wrap style={{ marginBottom: 8 }}>
         {quick.map(([label, at]) => (

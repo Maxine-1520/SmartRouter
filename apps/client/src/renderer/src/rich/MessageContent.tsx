@@ -6,6 +6,7 @@ import markdownit from 'markdown-it';
 import texmath from 'markdown-it-texmath';
 import { memo, useCallback, useMemo, useRef } from 'react';
 import { splitStreamText } from './streamText';
+import { projectLink } from '../conversation/pathLink';
 
 // html:false —— 模型输出里的 HTML 一律按文本显示，不会被执行。
 const md = markdownit({
@@ -86,7 +87,10 @@ export function renderRich(content: string): string {
   if (cached) return cached;
   const rendered = md
     .render(preprocess(content))
-    .replace(/<pre>(<code(?: class="[^"]*")?>)/g, (_m, codeTag: string) => '<div class="code-block-wrapper"><button type="button" class="code-copy-btn">复制</button><pre>' + codeTag)
+    .replace(/<pre>(<code(?: class="[^"]*")?>)/g, (_m, codeTag: string) => {
+      const language = /class="language-([a-zA-Z0-9_.+#-]{1,32})"/.exec(codeTag)?.[1] ?? '代码';
+      return '<div class="code-block-wrapper" data-language="' + language + '"><button type="button" class="code-copy-btn" aria-label="复制代码">复制</button><pre>' + codeTag;
+    })
     .replace(/<\/pre>/g, '</pre></div>');
   remember(content, rendered);
   return rendered;
@@ -97,6 +101,15 @@ function MessageContentImpl({ content, copyable = false, className }: { content:
   const ref = useRef<HTMLDivElement>(null);
   const onClick = useCallback((e: React.MouseEvent) => {
     if (!(e.target instanceof Element) || e.button !== 0) return;
+    const link = e.target.closest<HTMLAnchorElement>('a[href]');
+    if (link) {
+      const href = link.getAttribute('href') ?? '';
+      if (/^https:\/\//i.test(href)) return;
+      e.preventDefault();
+      const target = projectLink(href, link.closest<HTMLElement>('[data-cx-folder]')?.dataset.cxFolder);
+      if (target && window.smartWorkspace) window.dispatchEvent(new CustomEvent('codex:open-file', { detail: target }));
+      return;
+    }
     const button = e.target.closest<HTMLButtonElement>('.code-copy-btn');
     if (!button) return;
     const code = button.closest('.code-block-wrapper')?.querySelector('pre code') ?? button.closest('.code-block-wrapper')?.querySelector('pre');
@@ -106,6 +119,9 @@ function MessageContentImpl({ content, copyable = false, className }: { content:
       setTimeout(() => {
         if (button.isConnected) button.textContent = '复制';
       }, 1500);
+    }, () => {
+      button.textContent = '复制失败';
+      setTimeout(() => { if (button.isConnected) button.textContent = '复制'; }, 1_500);
     });
   }, []);
   return <div className={`msg-md${className ? ' ' + className : ''}`} data-chat-copy={copyable ? 'true' : undefined} ref={ref} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;

@@ -2,29 +2,24 @@ import { CheckCircleFilled, ClockCircleOutlined } from '@ant-design/icons';
 import { Alert, App as AntApp, Button, Checkbox, Drawer, Form, Input, List, Modal, Select, Space, Spin, Tag, Typography } from 'antd';
 import { useEffect, useState } from 'react';
 import type { JobView, ServerInfoView, ServerView } from '@shared/types';
+import { codexUpdateAvailable, deploymentAvailable, deploymentSelection, stepDone, stepReady } from '@shared/deployment';
 import { JobLog } from './JobLog';
 
 const api = window.claudefans;
 const clean = (e: unknown) => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
-/** 部署步骤：原 Safe Code 的步骤，CloudCLI 一步额外安装 python3-websocket；Codex、Antigravity 各单独一步。检查并更新 GPT 模型在维护模块。 */
+/** 安装远程 Codex 所需的服务，模型更新在维护模块。 */
 const STEPS = [
   { id: 'account', title: '更新系统并设置工作用户', desc: '先完成系统更新，再创建开发账户和配置机器名称。' },
   { id: 'localization', title: '本土化设置', desc: '选择服务器所在地的时区与系统语言。' },
   { id: 'desktop', title: '安装虚拟桌面', desc: '安装 XFCE 与 xrdp，只能经 SSH 隧道访问。' },
   { id: 'chrome', title: '安装 Chrome', desc: '使用 Google 官方软件源安装浏览器。' },
   { id: 'input', title: '安装中文输入法', desc: '安装拼音输入法与中文字体。' },
-  { id: 'claude', title: '安装 Claude Code', desc: '安装官方原生程序（校验 SHA-256）、Git 和 tmux；所有项目默认上下文 300k 自动压缩、提示缓存 5 分钟。' },
-  { id: 'cloud', title: '安装 CloudCLI', desc: '安装 CloudCLI 网页界面与 python3-websocket，作为系统服务运行；自动创建网页账户（在维护模块查看）。' },
+  { id: 'cloud', title: '安装 CloudCLI', desc: '安装 CloudCLI 和配套的目标、上下文组件。服务会重启，现有工作账户与对话保留。' },
   {
     id: 'codex',
     title: '安装 Codex',
-    desc: '直接安装 npm 上最新版的 Codex（约 400 MB，与 CloudCLI 共用一份），终端输入 codex 即可使用；装完实际运行一次确认。已装好且能正常运行时跳过（升级在维护模块）。装好后在服务器上运行 codex login 登录，再到维护模块"检查并更新 GPT 模型"。',
-  },
-  {
-    id: 'agy',
-    title: '安装 Antigravity',
-    desc: '用 Google 官方安装脚本给工作用户安装 Antigravity CLI（agy，约 400 MB，下载经 SHA-512 校验），之后它自己在后台更新；已装好时跳过。装好后在远程桌面的终端输入 agy，用 Google 账号登录一次，网关即可调用（不用重启网关）。',
+    desc: '安装或更新 Codex 和 SDK，保留已有模型清单。首次安装后请用工作账户运行 codex login，再到维护模块更新 GPT 模型。',
   },
 ] as const;
 
@@ -38,17 +33,17 @@ const LOCALES = [
   { value: 'kr', label: '韩国', timezone: 'Asia/Seoul', locale: 'ko_KR.UTF-8' },
 ];
 
-/** 各步骤是否已完成。CloudCLI 不在 statuses 里，部署端单独用 cloudReady（safe-code-cloudcli 服务在运行）报告；
- *  Codex 的 statuses.codex 是"终端用的 codex 找得到平台程序"（旧版部署端没有这一项，按未完成显示）。 */
-const stepDone = (info: ServerInfoView, id: string) => (id === 'cloud' ? info.cloudReady : Boolean(info.statuses[id]));
+const order = STEPS.map((s) => s.id);
+const blankAccount = { username: '', password: '', hostname: '' };
 
 export function DeployDrawer({ server, open, onClose }: { server: ServerView; open: boolean; onClose(): void }) {
-  const { message } = AntApp.useApp();
+  const { message, modal } = AntApp.useApp();
   const [info, setInfo] = useState<ServerInfoView>();
   const [error, setError] = useState<string>();
   const [job, setJob] = useState<JobView>();
   const [selected, setSelected] = useState<string[]>([]);
-  const [account, setAccount] = useState({ username: 'workspace', password: '', hostname: '' });
+  const [account, setAccount] = useState(blankAccount);
+  const [draft, setDraft] = useState(blankAccount);
   const [region, setRegion] = useState<string>();
   const [accountOpen, setAccountOpen] = useState(false);
 
@@ -57,7 +52,8 @@ export function DeployDrawer({ server, open, onClose }: { server: ServerView; op
     api.ops.inspect(server.id).then(setInfo, (e) => setError(clean(e)));
   };
   useEffect(() => {
-    if (!open) return;
+    if (!open) { setAccount(blankAccount); setDraft(blankAccount); setAccountOpen(false); setSelected([]); return; }
+    setInfo(undefined);
     load();
     void api.ops.job(server.id).then(setJob);
     return api.ops.onJob((id, j) => {
@@ -69,7 +65,7 @@ export function DeployDrawer({ server, open, onClose }: { server: ServerView; op
 
   const running = job?.running ?? false;
   const optionsFor = (step: string): Record<string, unknown> | null => {
-    if (step === 'account') return { username: account.username, password: account.password, hostname: account.hostname };
+    if (step === 'account') return { ...account, replaceUsername: account.username && account.username !== info?.username ? info?.username : undefined };
     if (step === 'localization') {
       const l = LOCALES.find((x) => x.value === region);
       return l ? { timezone: l.timezone, locale: l.locale } : null;
@@ -77,10 +73,31 @@ export function DeployDrawer({ server, open, onClose }: { server: ServerView; op
     return {};
   };
 
+  const reinstallCloud = async () => {
+    if (!info || running || !stepReady(info, 'cloud')) return;
+    if (!await modal.confirm({
+      title: '完整重装 CloudCLI？', okText: '确认重装', cancelText: '取消', okButtonProps: { danger: true },
+      content: '会重新检查系统依赖、执行初始化、重建标准服务单元并重启 CloudCLI。正在运行的任务会中断，自定义启动参数和资源限制可能被覆盖。请先备份自定义配置。只需更新目标和上下文时，请使用“更新组件”。',
+    })) return;
+    try { await api.ops.deploy(server.id, 'cloud', { fullInstall: true }); }
+    catch (e) { message.error(clean(e)); }
+  };
+
   const start = async (steps: string[]) => {
+    if (!info || !steps.length || deploymentSelection(info, order, steps).length !== steps.length) {
+      return void message.warning('请先选择工作用户和所需组件，或刷新部署状态');
+    }
     const needsLocale = steps.includes('localization') && !region;
     if (needsLocale) return void message.warning('请先选择服务器所在地（本土化设置）');
     if (steps.includes('account') && account.password && account.password.length < 12) return void message.warning('工作密码至少 12 位');
+    const changingUser = steps.includes('account') && info.username && account.username && info.username !== account.username;
+    if (changingUser && !(await modal.confirm({
+      title:'切换 VPS 工作用户？', okText:'创建并切换', cancelText:'取消', okButtonProps:{danger:true},
+      content:'从 ' + info.username + ' 切换为 ' + account.username + ' 会停止原有 CloudCLI。新用户有独立的服务和工作目录，原项目和会话不会自动迁移。只想更新现有环境时请保留原用户名。',
+    }))) return;
+    if (!changingUser && info.cloudReady && (steps.includes('cloud') || steps.includes('codex')) &&
+        !(await modal.confirm({ title:'继续更新服务器组件？', okText:'继续', cancelText:'取消',
+          content:'更新服务程序或 Codex 可能会重启 CloudCLI，正在运行的任务会中断。请在任务结束后操作。' }))) return;
     try {
       if (steps.length === 1) await api.ops.deploy(server.id, steps[0]!, optionsFor(steps[0]!)!);
       else await api.ops.deployAll(server.id, steps.map((step) => ({ step, options: optionsFor(step)! })));
@@ -89,7 +106,7 @@ export function DeployDrawer({ server, open, onClose }: { server: ServerView; op
     }
   };
 
-  const accountReady = info?.statuses.account;
+  const plan = info ? deploymentSelection(info, order, selected) : [];
   return (
     <Drawer open={open} onClose={onClose} title={`#${server.index} ${server.host} · 部署模块`} width={760} destroyOnHidden>
       {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />}
@@ -105,36 +122,51 @@ export function DeployDrawer({ server, open, onClose }: { server: ServerView; op
             dataSource={[...STEPS]}
             renderItem={(s) => {
               const ok = stepDone(info, s.id);
+              const available = deploymentAvailable(info, s.id);
+              const updating = s.id === 'cloud' && info.cloudNeedsUpdate && info.cloudReady;
+              const adapter = s.id === 'cloud' && info.cloudReady && !updating && info.codexAdapterCurrent === false;
+              const codexUpdate = s.id === 'codex' && info.statuses.codex && codexUpdateAvailable(info);
+              const unverified = s.id === 'codex' && ok && info.codexTargetVersion &&
+                (info.codexVersion !== info.codexTargetVersion || info.codexSdkVersion !== info.codexTargetVersion);
               return (
                 <List.Item
                   actions={[
-                    s.id === 'account' && <Button key="c" size="small" onClick={() => setAccountOpen(true)}>自定义</Button>,
+                    s.id === 'account' && <Button key="c" size="small" onClick={() => { setDraft(account); setAccountOpen(true); }}>自定义</Button>,
                     s.id === 'localization' && <Select key="r" size="small" style={{ width: 140 }} placeholder="选择所在地" value={region} onChange={setRegion} options={LOCALES} />,
+                    s.id === 'cloud' && (info.cloudReady || info.cloudVersion) &&
+                      <Button key="full" type="text" size="small" disabled={running || !stepReady(info, s.id)} onClick={() => void reinstallCloud()}>完整重装</Button>,
                     <Button
                       key="i"
                       size="small"
                       type={ok ? 'default' : 'primary'}
-                      disabled={running || (s.id !== 'account' && !accountReady) || (s.id === 'codex' && !info.cloudReady)}
+                      disabled={running || !stepReady(info, s.id)}
                       onClick={() => void start([s.id])}
                     >
-                      {ok ? '重新安装' : '安装'}
+                      {updating ? '更新' : adapter ? '更新组件' : codexUpdate ? '更新 Codex' : ok ? s.id === 'cloud' ? '检查组件' : '重新安装' : '安装'}
                     </Button>,
                   ].filter(Boolean)}
                 >
                   <List.Item.Meta
-                    avatar={<Checkbox disabled={running || (s.id !== 'account' && !accountReady && !selected.includes('account'))} checked={selected.includes(s.id)} onChange={(e) => setSelected((v) => (e.target.checked ? [...v, s.id] : v.filter((x) => x !== s.id)))} />}
-                    title={<Space>{ok ? <CheckCircleFilled style={{ color: '#52c41a' }} /> : <ClockCircleOutlined style={{ color: '#bbb' }} />}{s.title}{ok && <Tag color="green">已完成</Tag>}{s.id === 'agy' && ok && info.agyLoggedIn === false && <Tag color="orange">未登录</Tag>}</Space>}
-                    description={s.desc}
+                    avatar={<Checkbox disabled={running || !stepReady(info, s.id, plan)} checked={plan.includes(s.id)}
+                      onChange={(e) => setSelected(deploymentSelection(info, order, e.target.checked ? [...plan,s.id] : plan.filter((x) => x !== s.id))) } />}
+                    title={<Space>{ok ? <CheckCircleFilled style={{ color: '#52c41a' }} /> : <ClockCircleOutlined style={{ color: '#bbb' }} />}{s.title}
+                      {!available && <Tag>当前架构不支持</Tag>}
+                      {s.id === 'cloud' && info.cloudVersion && <Tag color={updating ? 'gold' : undefined}>{info.cloudVersion}{updating && info.cloudTargetVersion ? ' → ' + info.cloudTargetVersion : ''}</Tag>}
+                      {adapter && <Tag color="gold">目标与上下文组件可更新</Tag>}
+                      {codexUpdate && <Tag color="gold">更新至 {info.codexTargetVersion}</Tag>}
+                      {unverified && <Tag>保留自管版本</Tag>}
+                      {ok && !unverified && <Tag color="green">已完成</Tag>}</Space>}
+                    description={s.id === 'codex' && !info.cloudReady ? '请先安装或同时选中 CloudCLI。' + s.desc : s.desc}
                   />
                 </List.Item>
               );
             }}
           />
           <Space>
-            <Button type="primary" disabled={running || selected.length === 0} onClick={() => void start(STEPS.map((s) => s.id).filter((id) => selected.includes(id)))}>
-              一键部署所选（{selected.length}）
+            <Button type="primary" disabled={running || plan.length === 0} onClick={() => void start(plan)}>
+              一键部署所选（{plan.length}）
             </Button>
-            <Button onClick={() => setSelected(STEPS.filter((s) => !stepDone(info, s.id)).map((s) => s.id))} disabled={running}>选中未完成的</Button>
+            <Button onClick={() => setSelected(deploymentSelection(info, order))} disabled={running}>选中未完成的</Button>
             <Button onClick={load}>刷新状态</Button>
           </Space>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -143,16 +175,16 @@ export function DeployDrawer({ server, open, onClose }: { server: ServerView; op
           <JobLog job={job} />
         </Space>
       )}
-      <Modal open={accountOpen} title="工作用户设置" onCancel={() => setAccountOpen(false)} onOk={() => setAccountOpen(false)} okText="保存">
+      <Modal open={accountOpen} title="工作用户设置" onCancel={() => setAccountOpen(false)} onOk={() => { setAccount(draft); setAccountOpen(false); }} okText="保存">
         <Form layout="vertical">
-          <Form.Item label="工作用户名" extra="2–31 位小写字母、数字、下划线或短横线">
-            <Input value={account.username} onChange={(e) => setAccount((a) => ({ ...a, username: e.target.value.trim() }))} />
+          <Form.Item label="工作用户名" extra="留空沿用现有工作用户。新建时默认 workspace，限 2–31 位小写字母、数字、下划线或短横线。">
+            <Input placeholder={info?.username || "workspace"} value={draft.username} onChange={(e) => setDraft((a) => ({ ...a, username: e.target.value.trim() }))} />
           </Form.Item>
-          <Form.Item label="工作密码" extra="至少 12 位；留空则自动生成（可在维护模块查看/修改）">
-            <Input.Password value={account.password} onChange={(e) => setAccount((a) => ({ ...a, password: e.target.value }))} autoComplete="off" />
+          <Form.Item label="工作密码" extra="至少 12 位。留空保留现有密码，新建账户时自动生成。">
+            <Input.Password value={draft.password} onChange={(e) => setDraft((a) => ({ ...a, password: e.target.value }))} autoComplete="off" />
           </Form.Item>
           <Form.Item label="机器名称" extra="留空则自动生成">
-            <Input value={account.hostname} onChange={(e) => setAccount((a) => ({ ...a, hostname: e.target.value.trim() }))} />
+            <Input value={draft.hostname} onChange={(e) => setDraft((a) => ({ ...a, hostname: e.target.value.trim() }))} />
           </Form.Item>
         </Form>
       </Modal>

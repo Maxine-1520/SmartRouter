@@ -2,104 +2,8 @@ import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { priceNanos, priceOpenAiNanos } from '../src/pricing.js';
-import { CodexUsageIndex, UsageIndex, encodeProjectDir, summarize } from '../src/usage.js';
-
-const line = (id: string, model: string, usage: Record<string, unknown>, ts = '2026-11-29T02:00:00.000Z') =>
-  JSON.stringify({ type: 'assistant', timestamp: ts, message: { id, model, usage } }) + '\n';
-
-describe('pricing', () => {
-  it('prices opus 5.5 with 5m and 1h cache writes', () => {
-    // 1000 输入×4000 + 100 输出×20000 + 1000 读×200 + 写：600(5m)×5000 + 400(1h)×8000
-    const n = priceNanos('claude-opus-5-5', { input: 1000, output: 100, cacheRead: 1000, cacheWrite: 1000, cacheWrite1h: 400 });
-    expect(n).toBe(4_000_000 + 2_000_000 + 200_000 + 3_000_000 + 3_200_000);
-  });
-  it('prices the 5.6 models', () => {
-    const t = { input: 1000, output: 100, cacheRead: 1000, cacheWrite: 1000, cacheWrite1h: 400 };
-    expect(priceNanos('claude-opus-5-6', t)).toBe(4_000_000 + 2_000_000 + 200_000 + 3_000_000 + 3_200_000);
-    expect(priceNanos('claude-sonnet-5-6[1m]', t)).toBe(2_000_000 + 1_000_000 + 100_000 + 1_500_000 + 1_600_000);
-  });
-  it('handles suffixes and unknown models', () => {
-    expect(priceNanos('claude-sonnet-5-5[1m]', { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 })).toBe(2000);
-    expect(priceNanos('gpt-x', { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 })).toBeNull();
-  });
-});
-
-describe('UsageIndex', () => {
-  it('dedups repeated message lines, reads appended lines incrementally, and buckets by local day', () => {
-    const root = mkdtempSync(join(tmpdir(), 'cfusage-'));
-    const project = '/home/u/claudefans-projects/abc/论文';
-    const dir = join(root, encodeProjectDir(project));
-    mkdirSync(join(dir, 'sess', 'subagents'), { recursive: true });
-    const file = join(dir, 'sess.jsonl');
-    writeFileSync(file, line('m1', 'claude-opus-5-5', { input_tokens: 10, output_tokens: 1 }) + line('m1', 'claude-opus-5-5', { input_tokens: 10, output_tokens: 50 }) + '{bad json\n');
-    writeFileSync(join(dir, 'sess', 'subagents', 'a.jsonl'), line('m2', 'claude-haiku-5-5', { input_tokens: 1000, output_tokens: 100 }));
-    const index = new UsageIndex(root);
-    expect(index.records([project]).map((r) => [r.id, r.output]).sort()).toEqual([['m1', 50], ['m2', 100]]);
-    appendFileSync(file, line('m3', 'claude-opus-5-5', { input_tokens: 5, output_tokens: 5 }, '2026-11-28T15:30:00.000Z'));
-    const records = index.records([project]);
-    expect(records).toHaveLength(3);
-    const s = summarize(records, { days: 7, rate: 7, tzOffsetMinutes: -480, now: Date.parse('2026-11-29T03:00:00Z') });
-    expect(s.totals.requests).toBe(3);
-    // 北京时间 11-28 23:30 之后才算 11-29：m3 是 11-28 15:30Z = 11-28 23:30 北京时间，归入 28 日
-    expect(s.byDay.find((d) => d.date === '2026-11-28')?.requests).toBe(1);
-    expect(s.today.requests).toBe(2);
-    expect(s.totals.costCny).toBeCloseTo(s.totals.costUsd * 7, 10);
-    expect(s.byModel.map((m) => m.model)).toContain('opus-5-5');
-  });
-
-  it('also counts Claude started in a subfolder of the project, confirmed by the working directory it recorded', () => {
-    const root = mkdtempSync(join(tmpdir(), 'cfusage-'));
-    const rec = (cwd: string, id: string) => JSON.stringify({ type: 'user', cwd, message: { role: 'user', content: 'hi' } }) + '\n' + line(id, 'claude-opus-5-5', { input_tokens: 10, output_tokens: 1 });
-    const put = (dir: string, file: string, body: string) => {
-      mkdirSync(join(root, dir), { recursive: true });
-      writeFileSync(join(root, dir, file), body);
-    };
-    put(encodeProjectDir('/w/p'), 's.jsonl', rec('/w/p', 'main'));
-    // Codex 在子目录里调用 claude -p，以及它的子智能体
-    put(encodeProjectDir('/w/p/frontend'), 's.jsonl', rec('/w/p/frontend', 'sub'));
-    put(join(encodeProjectDir('/w/p/frontend'), 's', 'subagents'), 'agent-a.jsonl', rec('/w/p/frontend', 'subagent'));
-    // 目录名前缀相同、但不在项目里的隔壁目录；以及没有记下工作目录的文件
-    put(encodeProjectDir('/w/p-other'), 's.jsonl', rec('/w/p-other', 'other'));
-    put(encodeProjectDir('/w/p/x'), 'nocwd.jsonl', line('nocwd', 'claude-opus-5-5', { input_tokens: 1, output_tokens: 1 }));
-    writeFileSync(join(root, encodeProjectDir('/w/p') + '-stray.jsonl'), rec('/w/p', 'stray'));
-    const index = new UsageIndex(root);
-    expect(index.records(['/w/p']).map((r) => r.id).sort()).toEqual(['main', 'sub', 'subagent']);
-    expect(index.records(['/w/p/']).map((r) => r.id).sort()).toEqual(['main', 'sub', 'subagent']);
-    expect(index.records(['/w/p-other']).map((r) => r.id)).toEqual(['other']);
-    expect(index.records(['/w/p', '/w/p/frontend'])).toHaveLength(3);
-  });
-
-  it('bills Claude WebSearch at $0.01 per search from the recorded search count', () => {
-    const root = mkdtempSync(join(tmpdir(), 'cfusage-'));
-    const project = '/w/search';
-    const dir = join(root, encodeProjectDir(project));
-    mkdirSync(dir, { recursive: true });
-    const result = (toolUseId: string, searchCount: unknown) =>
-      JSON.stringify({
-        type: 'user',
-        timestamp: '2026-12-18T02:00:00.000Z',
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: 'Web search results…' }] },
-        toolUseResult: { query: 'q', results: [], durationSeconds: 3, searchCount },
-      }) + '\n';
-    writeFileSync(
-      join(dir, 's1.jsonl'),
-      line('m1', 'claude-opus-5-5', { input_tokens: 10, output_tokens: 1 }, '2026-12-18T02:00:00.000Z') +
-        result('toolu_a', 1) +
-        result('toolu_b', 2) +
-        // 没搜到（0 次）、次数缺失的不计
-        result('toolu_c', 0) +
-        result('toolu_d', undefined),
-    );
-    // 续聊时旧记录被复制到新会话文件：同一个工具调用只算一次
-    writeFileSync(join(dir, 's2.jsonl'), result('toolu_a', 1));
-    const s = summarize(new UsageIndex(root).records([project]), { days: 7, rate: 7, tzOffsetMinutes: -480, now: Date.parse('2026-12-18T03:00:00Z') });
-    const search = s.byModel.find((m) => m.model === '联网搜索');
-    expect(search).toMatchObject({ requests: 2, priced: true, input: 0, output: 0 });
-    expect(search?.costUsd).toBeCloseTo(0.03, 12);
-    expect(s.totals.requests).toBe(3);
-  });
-});
+import { priceOpenAiNanos } from '../src/pricing.js';
+import { CodexUsageIndex, summarize } from '../src/usage.js';
 
 describe('CodexUsageIndex', () => {
   const ev = (type: string, payload: Record<string, unknown>, ts = '2026-12-12T03:00:00.000Z') => JSON.stringify({ timestamp: ts, type, payload }) + '\n';
@@ -130,6 +34,9 @@ describe('CodexUsageIndex', () => {
         ev('event_msg', { type: 'token_count', info: { total_token_usage: usage(300, 0, 30, 330), last_token_usage: usage(200, 0, 20, 220) } }),
     );
     const index = new CodexUsageIndex(root);
+    expect(index.records(['/w/项目一'], ['/w/项目一/子目录'])).toHaveLength(1);
+    expect(index.records(['/w/项目一/子目录'], ['/w/项目一'])).toHaveLength(2);
+    expect(index.records(['/w'], ['/w/项目一', '/w/项目二'])).toEqual([]);
     const records = index.records(['/w/项目一']);
     expect(records).toHaveLength(3);
     const first = records.find((r) => r.id === 'codex:resp_1')!;

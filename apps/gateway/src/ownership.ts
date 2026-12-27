@@ -1,8 +1,34 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { UpstreamError, type CloudCli } from './cloudcli.js';
 import type { GatewayState, KeyRecord } from './state.js';
+
+interface SessionSummary {
+  id: string;
+  provider: 'codex';
+  summary?: string;
+  lastActivity?: string;
+  messageCount?: number;
+}
+
+interface SessionPage {
+  sessions?: unknown[];
+  sessionMeta?: { hasMore: boolean; total: number };
+  hasMore?: boolean;
+  total?: number;
+}
+
+const validSessionId = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{8,80}$/.test(value);
+function codexSummary(value: unknown): value is SessionSummary {
+  const row = value as Partial<SessionSummary> | null;
+  return row?.provider === 'codex' && validSessionId(row.id);
+}
+
+/** 旧数据里同一项目可有不同服务的记录。必须先按明确的 provider 过滤，再计算分页。 */
+function visibleSessions(rows: unknown[]) {
+  return rows.filter(codexSummary);
+}
 
 export interface CloudProject {
   projectId: string;
@@ -34,16 +60,14 @@ export function validProjectName(name: unknown): string {
  */
 export class Ownership {
   private projectsCache: { at: number; list: CloudProject[] } | undefined;
-  private readonly sessionPaths = new Map<string, string | null>();
-  /** 会话 → 对话类型（claude / codex），新建后不变 */
-  private readonly sessionProviders = new Map<string, string>();
+  /** CloudCLI 会话一经创建，所属项目与 provider 均不会改变。只缓存已验证的 Codex 会话。 */
+  private readonly sessionPaths = new Map<string, string>();
+  private readonly pages = new WeakMap<CloudProject, Promise<SessionSummary[]>>();
 
   constructor(
     private readonly cloud: CloudCli,
     private readonly state: GatewayState,
     private readonly workRoot: string,
-    /** 不在 CloudCLI 里的会话（Antigravity 对话由网关自己记录）：所在项目与类型 */
-    private readonly local?: (sessionId: string) => { path: string; provider: string } | undefined,
   ) {}
 
   async allProjects(maxAgeMs = 3_000): Promise<CloudProject[]> {
@@ -59,11 +83,15 @@ export class Ownership {
 
   /** 这把 Key 的项目，新建的在前（Key 按划归顺序记录项目路径：客户端新建即划归，管理端划过来的按划入时间算）。 */
   async ownedProjects(key: KeyRecord): Promise<CloudProject[]> {
-    const order = new Map(this.state.byId(key.id).projects.map((path, i) => [path, i]));
-    return (await this.allProjects()).filter((p) => order.has(p.path)).sort((a, b) => order.get(b.path)! - order.get(a.path)!);
+    const projects = await this.allProjects();
+    const current = this.state.byDigest(key.digest);
+    if (current?.id !== key.id) return [];
+    const order = new Map(current.projects.map((path, i) => [path, i]));
+    return projects.filter((p) => order.has(p.path)).sort((a, b) => order.get(b.path)! - order.get(a.path)!);
   }
 
   async project(key: KeyRecord, projectId: string): Promise<CloudProject> {
+    if (!/^[\w-]{1,512}$/.test(projectId)) throw new NotFound('项目');
     const found = (await this.ownedProjects(key)).find((p) => p.projectId === projectId);
     if (found) return found;
     // 缓存可能过期，强制刷新一次再判定。
@@ -73,23 +101,63 @@ export class Ownership {
     return retry;
   }
 
-  async createProject(key: KeyRecord, rawName: unknown): Promise<CloudProject> {
+  async createProject(key: KeyRecord, rawName: unknown, mode?: 'serverOnly' | 'standalone'): Promise<CloudProject> {
     const name = validProjectName(rawName);
     const dir = this.newProjectDir(key, name);
-    mkdirSync(dir, { recursive: true, mode: 0o755 });
+    mkdirSync(dirname(dir), { recursive: true, mode: 0o755 });
+    // 最后一层独占创建，任何已存在的目录都不能被新聊天复用。
+    mkdirSync(dir, { mode: 0o755 });
     const result = await this.cloud.request<{ project?: CloudProject }>('POST', '/api/projects/create-project', { path: dir, customName: name });
-    this.state.assignProject(key.id, dir);
     this.invalidate();
-    return result.project ?? (await this.ownedProjects(key)).find((p) => p.path === dir)!;
+    const project = result.project ?? (await this.allProjects(0)).find((p) => p.path === dir);
+    if (project?.path !== dir || !/^[\w-]{1,512}$/.test(project.projectId)) throw new UpstreamError(502, 'CloudCLI 没有返回有效项目', 'INVALID_PROJECT');
+    if (!this.state.byDigest(key.digest)) throw new NotFound('项目');
+    this.state.assignProject(key.id, dir, mode);
+    return project;
   }
 
-  /**
-   * 新项目在服务器上的目录：<workRoot>/<keyId>/<英文部分>-<随机 6 位>。
-   * 项目显示名另存在 CloudCLI 里，目录名只用字母数字，原因有二：
-   * 1. 同名项目（包括改名、归档后再建同名）各用各的目录，文件不会混在一起；
-   * 2. Claude Code 按目录路径把非字母数字都换成 "-" 来存对话与记忆（~/.claude/projects），
-   *    纯中文名（例如「论文」「测试」）只要字数相同就会撞到同一处，记忆会互相串。
-   */
+  /** 分页偏移量只计算 Codex 会话。缓存依附 3 秒项目快照，避免翻页时跨服务混排、漏项或重复。 */
+  async page(project: CloudProject, offset: number, limit: number) {
+    let pending = this.pages.get(project);
+    if (!pending) {
+      pending = this.loadSummaries(project);
+      this.pages.set(project, pending);
+      pending.catch(() => this.pages.delete(project));
+    }
+    const all = await pending;
+    const sessions = all.slice(offset, offset + limit);
+    const sessionMeta = { hasMore: offset + sessions.length < all.length, total: all.length };
+    return { projectId: project.projectId, sessions, sessionMeta, ...sessionMeta };
+  }
+
+  private async loadSummaries(project: CloudProject) {
+    const rows = new Map<string, SessionSummary>();
+    let page: SessionPage = project;
+    let offset = 0;
+    for (;;) {
+      const items = Array.isArray(page.sessions) ? page.sessions : [];
+      for (const item of visibleSessions(items)) rows.set(item.id, item);
+      offset += items.length;
+      const total = page.sessionMeta?.total ?? page.total;
+      const more = page.sessionMeta?.hasMore ?? page.hasMore ?? (total !== undefined && total > offset);
+      if (!more || !items.length || (total !== undefined && offset >= total)) break;
+      if (offset > 1_000_000) throw new UpstreamError(502, 'CloudCLI 分页异常', 'INVALID_PAGE');
+      // CloudCLI 最大页长 200。排除已归档或其他服务的会话时也必须递增原始偏移。
+      page = await this.cloud.request<SessionPage>('GET', `/api/projects/${encodeURIComponent(project.projectId)}/sessions?limit=200&offset=${offset}`);
+    }
+    return [...rows.values()];
+  }
+
+  async archivedProjects(key: KeyRecord): Promise<CloudProject[]> {
+    const { projects: rows } = await this.cloud.data<{ projects: CloudProject[] }>('GET', '/api/projects/archived');
+    const owned = new Set(this.state.byId(key.id).projects);
+    return rows.filter((project) => owned.has(project.path)).map((project) => {
+      const sessions = visibleSessions(project.sessions ?? []);
+      return { ...project, sessions, sessionMeta: { total: sessions.length, hasMore: false } };
+    });
+  }
+
+  /** 目录前缀便于识别，随机后缀避免同名、中文或已归档项目复用工作目录。 */
   private newProjectDir(key: KeyRecord, name: string): string {
     const slug = name
       .normalize('NFKD')
@@ -99,53 +167,41 @@ export class Ownership {
       .replace(/-+$/, '');
     for (;;) {
       const dir = resolve(join(this.workRoot, key.id, `${slug || 'p'}-${randomBytes(3).toString('hex')}`));
-      if (!existsSync(dir)) return dir;
+      if (!existsSync(dir) && !this.state.ownerOfProject(dir) && !this.state.isStandalone(dir)) return dir;
     }
   }
 
-  /** 会话所在项目路径；会话不存在返回 null。项目路径不会变，结果可永久缓存。 */
+  /** 不接受内部 thread id 作为应用会话 id，也不把缺少 provider 的旧记录推断成 Codex。 */
   async sessionPath(sessionId: string): Promise<string | null> {
-    if (!/^[A-Za-z0-9-]{8,80}$/.test(sessionId)) return null;
-    const local = this.local?.(sessionId);
-    if (local) return local.path;
-    if (this.sessionPaths.has(sessionId)) return this.sessionPaths.get(sessionId)!;
-    return (await this.details(sessionId))?.path ?? null;
-  }
-
-  /** 会话是 Claude、Codex 还是 Antigravity（新建时定下，之后不变，可永久缓存）；查不到按 Claude 算。 */
-  async sessionProvider(sessionId: string): Promise<string> {
-    if (!/^[A-Za-z0-9-]{8,80}$/.test(sessionId)) return 'claude';
-    const local = this.local?.(sessionId);
-    if (local) return local.provider;
-    const cached = this.sessionProviders.get(sessionId);
+    if (!validSessionId(sessionId)) return null;
+    const cached = this.sessionPaths.get(sessionId);
     if (cached) return cached;
-    return (await this.details(sessionId))?.provider ?? 'claude';
-  }
-
-  private async details(sessionId: string): Promise<{ path: string | null; provider: string } | null> {
     try {
       const details = await this.cloud.data<{ sessionId: string; provider?: string; project?: { path?: string } | null }>('GET', `/api/providers/sessions/${sessionId}`);
-      // 只接受应用会话 ID 本身，不接受 provider 内部 ID 的别名查询。
-      if (details.sessionId !== sessionId) return null;
-      const path = details.project?.path ?? null;
-      const provider = details.provider === 'codex' ? 'codex' : 'claude';
-      if (path) this.sessionPaths.set(sessionId, path);
-      this.sessionProviders.set(sessionId, provider);
-      return { path, provider };
+      const path = details?.project?.path;
+      if (details?.sessionId !== sessionId || details.provider !== 'codex' || !path) return null;
+      this.rememberSession(sessionId, path);
+      return path;
     } catch (error) {
       if (error instanceof UpstreamError && error.status === 404) return null;
       throw error;
     }
   }
 
-  rememberSession(sessionId: string, projectPath: string, provider?: string) {
+  knownPath(sessionId: string) {
+    return this.sessionPaths.get(sessionId);
+  }
+
+  rememberSession(sessionId: string, projectPath: string) {
+    if (!validSessionId(sessionId)) throw new UpstreamError(502, 'CloudCLI 未返回有效的会话 ID', 'INVALID_SESSION');
+    if (this.sessionPaths.size >= 10_000) this.sessionPaths.clear();
     this.sessionPaths.set(sessionId, projectPath);
-    if (provider) this.sessionProviders.set(sessionId, provider);
   }
 
   async ownsSession(key: KeyRecord, sessionId: string): Promise<boolean> {
     const path = await this.sessionPath(sessionId);
-    return path !== null && this.state.byId(key.id).projects.includes(path);
+    const current = this.state.byDigest(key.digest);
+    return path !== null && current?.id === key.id && current.projects.includes(path);
   }
 
   async assertSession(key: KeyRecord, sessionId: string): Promise<void> {

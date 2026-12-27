@@ -23,9 +23,7 @@ export function parseImageDataUrl(dataUrl: string): { type: string; base64: stri
 }
 
 /**
- * Claude 对话记录里的图片是整张 Base64（CloudCLI 从会话文件原样读出），每拉一次记录就整张再传一遍，
- * 贴过截图的对话每轮结束都要重新下载几 MB。网关把它们存成文件，记录里只给路径，客户端按路径取一次、缓存起来。
- * 文件名是图片内容的 sha256：知道文件名就等于已经有这张图，不会泄露别人的图片。
+ * 把 CloudCLI 内嵌图片转换为可按需读取的路径。磁盘缓存按 Key 隔离，不能用别人的路径读取内容。
  */
 export class HistoryImages {
   constructor(
@@ -35,11 +33,11 @@ export class HistoryImages {
   ) {}
 
   /** 存下一张图（已存过就只刷新时间），返回给客户端的路径；不是认得的图片格式返回 undefined。 */
-  stash(type: string, base64: string, digest = imageDigest(base64)): string | undefined {
+  stash(type: string, base64: string, digest = imageDigest(base64), keyId = ''): string | undefined {
     const ext = EXT[type];
     if (!ext) return undefined;
     const name = `${digest}.${ext}`;
-    const file = join(this.dir, name);
+    const file = join(this.dir, keyId ? `${keyId}-${name}` : name);
     try {
       if (existsSync(file)) {
         touch(file);
@@ -54,10 +52,10 @@ export class HistoryImages {
   }
 
   /** 按客户端给的路径读图；路径不合规或文件已删返回 undefined。 */
-  read(path: string): { type: string; data: Buffer } | undefined {
+  read(path: string, keyId = ''): { type: string; data: Buffer } | undefined {
     const m = NAME.exec(path);
     if (!m) return undefined;
-    const file = join(this.dir, `${m[1]}.${m[2]}`);
+    const file = join(this.dir, `${keyId ? keyId + '-' : ''}${m[1]}.${m[2]}`);
     try {
       const data = readFileSync(file);
       touch(file);

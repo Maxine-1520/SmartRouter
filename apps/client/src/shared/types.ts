@@ -1,3 +1,5 @@
+import type { NewGoal, GoalUpdate, ThreadGoal } from './goal';
+import type { CodexContextOptions } from '../../../../packages/core/src/codexContext';
 /** 客户端主进程与界面之间的数据结构。秘密（Key 本身）永不进入界面。 */
 
 export type Frame = Record<string, unknown> & { kind?: string; sessionId?: string | null; seq?: number };
@@ -12,13 +14,15 @@ export interface SavedKey {
 export type ConnStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
 export interface HostControlState {
-  /** ready=服务器上的 Claude 可以通过 SSH 操作这台电脑 */
+  /** ready=服务器上的 Codex 可以通过 SSH 操作这台电脑 */
   state: 'ready' | 'preparing' | 'needs-install' | 'installing' | 'failed' | 'offline';
   message?: string;
   alias?: string;
 }
 
 export interface ConnState {
+  /** Public endpoint identity. Replacing a saved Key's gateway remounts its workspace. */
+  gatewayOrigin?: string;
   status: ConnStatus;
   keyId: string | null;
   error?: string;
@@ -33,15 +37,42 @@ export interface SessionSummary {
   summary?: string | null;
   title?: string | null;
   lastActivity?: string | null;
-  /** 这段对话属于哪一家（新建时定下，之后不变）；没有即 Claude */
+  /** 旧网关可能省略 provider。未明确标记的对话不能当作 Codex 对话。 */
   provider?: string;
 }
 
-/** 对话的类型：Claude Code、Codex（网关 0.24.0 起）或 Antigravity（网关 0.35.0 起） */
-export type Provider = 'claude' | 'codex' | 'agy';
+/** 仅支持网关明确标识的 Codex 会话 */
+export type Provider = 'codex';
+export type ProjectAccessMode = 'default' | 'acceptEdits' | 'bypassPermissions';
 
+
+export interface CodexCapabilities {
+  fork?: boolean;
+  edit?: boolean;
+  archiveRestore?: boolean;
+  serverOnly?: boolean;
+  standalone?: boolean;
+  skills?: boolean;
+  codexQuota?: boolean;
+  contextWindow?: boolean;
+  goals?: boolean;
+  compact?: boolean;
+  mcpStatus?: boolean;
+  nativeSteer?: boolean;
+}
+
+export interface ArchivedSession {
+  sessionId: string;
+  projectId: string;
+  provider: 'codex';
+  projectDisplayName: string;
+  sessionTitle?: string;
+  lastActivity?: string;
+  isProjectArchived: boolean;
+}
 
 export interface ProviderOption {
+  capabilities?: CodexCapabilities;
   id: Provider;
   label: string;
   /** 服务器上可以用（Codex 要装好并已登录） */
@@ -51,12 +82,14 @@ export interface ProviderOption {
 }
 
 export interface Project {
+  serverOnly?: boolean;
+  standalone?: boolean;
   projectId: string;
   path: string;
   displayName: string;
   sessions?: SessionSummary[];
-  sessionMeta?: { hasMore: boolean; total: number };
-  /** 绑定的本机文件夹；未绑定不能发消息 */
+  sessionMeta?: { hasMore: boolean; total: number; nextOffset?: number };
+  /** 本机项目绑定的工作目录。仅在 VPS 上运行的项目无需绑定。 */
   localFolder?: string | null;
 }
 
@@ -67,7 +100,13 @@ export interface HistoryPage {
   tokenUsage?: { used?: number; total?: number; inputTokens?: number; outputTokens?: number };
 }
 
+export interface McpReport {
+  servers: Array<{name:string; authStatus:string; tools:string[]; toolCount:number}>;
+  truncated?: boolean;
+}
+
 export interface ModelOption {
+  fast?: boolean;
   value: string;
   label: string;
   description?: string;
@@ -101,10 +140,7 @@ export interface UsageSummary {
   byModel: Array<UsageTotals & { model: string; priced: boolean }>;
   byDay: Array<UsageTotals & { date: string }>;
   unpricedModels: string[];
-  /** Codex 的用量（网关 0.24.0 起）：ChatGPT 订阅不按 token 计费，费用恒为 0。顶层各字段只含 Claude */
-  codex?: Omit<UsageSummary, 'codex' | 'agy'>;
-  /** Antigravity 的用量（网关 0.35.0 起）：Gemini 模型按 Gemini API 价格、Claude 模型按 Claude API 价格折算（Gemini 从 0.36.0 起计价） */
-  agy?: Omit<UsageSummary, 'codex' | 'agy'>;
+
 }
 
 export interface Attachment {
@@ -115,38 +151,7 @@ export interface Attachment {
   kind: 'image' | 'file';
 }
 
-export interface QuotaView {
-  state: 'available' | 'unavailable';
-  fiveHourUsed?: number;
-  sevenDayUsed?: number;
-  fiveHourResetsAt?: number;
-  sevenDayResetsAt?: number;
-  reason?: string;
-  at: number;
-  /** 最近一次查询失败，数值是更早的采样 */
-  stale?: boolean;
-  /** 服务器上 Codex 的额度（网关 0.25.0 起；服务器上没有 Codex 时缺省） */
-  codex?: CodexQuotaView;
-  /** 服务器上 Antigravity 的额度（网关 0.35.0 起）：按模型分组，各有 5 小时与每周两个窗口 */
-  agy?: AgyQuotaView;
-}
-
-export interface AgyQuotaGroup {
-  /** 例如 Gemini、Claude and GPT */
-  name: string;
-  fiveHourUsed?: number;
-  fiveHourResetsAt?: number;
-  weeklyUsed?: number;
-  weeklyResetsAt?: number;
-}
-
-export interface AgyQuotaView {
-  state: 'available' | 'unavailable';
-  groups?: AgyQuotaGroup[];
-  reason?: string;
-  at: number;
-  stale?: boolean;
-}
+export type QuotaView = CodexQuotaView;
 
 /** Codex 额度：主窗口通常 5 小时，次窗口通常 1 周，以窗口长度为准 */
 export interface CodexQuotaView {
@@ -164,6 +169,7 @@ export interface CodexQuotaView {
 }
 
 export interface ScheduledMessage {
+  fullAccess?: boolean;
   id: string;
   sessionId: string;
   content: string;
@@ -184,9 +190,10 @@ export interface RunningSession {
 }
 
 export interface Interjection {
+  native?: boolean;
   id: string;
   text: string;
-  /** Claude 在运行中看到这条插话的时间（毫秒） */
+  /** Codex 在运行中看到这条插话的时间（毫秒） */
   deliveredAt: number;
 }
 
@@ -195,7 +202,21 @@ export interface SearchResult {
   sessions: Array<{ sessionId: string; snippet?: string }>;
 }
 
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  scope: string;
+  enabled: boolean;
+  canToggle: boolean;
+  displayName?: string;
+  shortDescription?: string;
+  defaultPrompt?: string;
+}
+
 export interface AppSettings {
+  /** 正在工作时的默认发送行为 */
+  followUp?: 'steer' | 'queue';
   /** 对话正文字号（px） */
   fontSize: number;
   /** 代码块字号（px） */
@@ -206,9 +227,19 @@ export interface AppSettings {
   notifyOnDone: boolean;
   /** 界面使用显卡加速（电脑端）。个别显卡驱动下会卡死或不刷新，关掉后重启生效 */
   hardwareAcceleration: boolean;
+  /** 在支持的模型旁显示持续模式开关。 */
+  persistentMode?: boolean;
+  searchShortcut?: string;
 }
 
-export interface SendOptions {
+export interface CompactRequest extends CodexContextOptions { model: string; confirmed: true }
+
+export interface SendOptions extends CodexContextOptions {
+  /** Per-turn Codex collaboration mode. Never inherited by a timer or a follow-up. */
+  planMode?: true;
+  serviceTier?: 'priority' | 'default';
+  /** Only attached by an explicit /goal request. */
+  goal?: NewGoal;
   model?: string;
   effort?: string;
   permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
@@ -243,13 +274,25 @@ export interface ClientApi {
   conn: {
     connect(): Promise<void>;
     installHostControl(): Promise<void>;
+    retryHost?(keyId: string): Promise<void>;
     disconnect(): Promise<void>;
     state(): Promise<ConnState>;
     onState(listener: (state: ConnState) => void): () => void;
   };
   api: {
     me(): Promise<Me>;
+    skills?(projectId?: string): Promise<Skill[]>;
+    skill?(id: string, projectId?: string): Promise<{ skill: Skill; content: string }>;
+    toggleSkill?(id: string, enabled: boolean, projectId?: string): Promise<Skill>;
+    createSkill?(projectId: string, input: { name: string; description: string; instructions: string }): Promise<Skill>;
     projects(): Promise<Project[]>;
+    createServerProject?(name: string): Promise<Project>;
+    createStandalone?(): Promise<Project>;
+    fork?(sessionId: string, upToAnchorId?: string): Promise<{ sessionId: string }>;
+    archivedSessions?(): Promise<ArchivedSession[]>;
+    restoreSession?(sessionId: string): Promise<void>;
+    archivedProjects?(): Promise<Project[]>;
+    restoreProject?(projectId: string): Promise<void>;
     /** folder：电脑上必填（本机文件夹）；手机不传 */
     createProject(name: string, folder?: string): Promise<Project>;
     setFolder(projectId: string, folder: string): Promise<Project>;
@@ -264,24 +307,32 @@ export interface ClientApi {
      * onUpload：手机版选好文件、开始上传时调用（选择过程中不算上传）；电脑版不调用。
      * 手机版部分文件失败时抛出的错误带 attachments（已上传成功的附件）。
      */
-    pickAndUpload(onUpload?: (count: number) => void): Promise<Attachment[]>;
-    uploadBytes(name: string, type: string, data: Uint8Array): Promise<Attachment>;
+    pickAndUpload(onUpload: ((count: number) => void) | undefined, owner: string | null): Promise<Attachment[]>;
+    uploadBytes(name: string, type: string, data: Uint8Array, owner: string | null): Promise<Attachment>;
     /** 聊天记录里图片的缩略图（data URL）；图片已清理或网关太旧时为 null */
-    assetImage(path: string): Promise<string | null>;
+    assetImage(path: string, owner: string | null): Promise<string | null>;
     /** 用手机相机拍一张照片并上传（只有手机版提供）；取消时返回空数组 */
     capturePhoto?(onUpload?: (count: number) => void): Promise<Array<Attachment & { preview?: string }>>;
     /** 手机：从相册选图片（压缩后上传，带本地预览） */
     pickImages?(onUpload?: (count: number) => void): Promise<Array<Attachment & { preview?: string }>>;
-    pickFolder(): Promise<string | null>;
-    sessions(projectId: string, offset?: number): Promise<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>;
-    /** provider：Claude Code（默认）、Codex 或 Antigravity，新建后不能再改 */
-    createSession(projectId: string, provider?: Provider): Promise<{ sessionId: string }>;
-    /** 新建对话时可选的类型（旧网关只有 Claude） */
+    pickFolder(owner: string | null): Promise<string | null>;
+    sessions(projectId: string, offset?: number): Promise<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number; nextOffset?: number }>;
+    /** 显式传入 Codex，防止旧网关使用其默认引擎 */
+    createSession(projectId: string, provider?: Provider, initialMessage?: string): Promise<{ sessionId: string }>;
+    /** Codex 登录与授权状态 */
     providers(): Promise<ProviderOption[]>;
     /** 这段对话的类型（列表里没有这段对话时用） */
     sessionProvider(sessionId: string): Promise<Provider>;
     /** 分页读取：offset=0 是最新的 limit 条，offset 越大越早 */
     history(sessionId: string, page?: { limit?: number; offset?: number }): Promise<HistoryPage>;
+    mcp?(): Promise<McpReport>;
+    compact?(sessionId: string, options: CompactRequest): Promise<void>;
+    cancelCompact?(sessionId: string): Promise<boolean>;
+    projectAccess?(keyId: string, projectId: string, folder: string): Promise<ProjectAccessMode|null>;
+    setProjectAccess?(keyId: string, projectId: string, folder: string, mode: ProjectAccessMode|null): Promise<void>;
+    getGoal?(sessionId: string): Promise<ThreadGoal | null>;
+    setGoal?(sessionId: string, update: GoalUpdate): Promise<ThreadGoal | null>;
+    clearGoal?(sessionId: string): Promise<ThreadGoal | null>;
     renameSession(sessionId: string, summary: string): Promise<void>;
     archiveSession(sessionId: string): Promise<void>;
     models(provider?: Provider): Promise<ModelOption[]>;
@@ -304,6 +355,10 @@ export interface ClientApi {
   app: {
     /** 隐藏到托盘；没有托盘图标时返回 false */
     hideToTray(): Promise<boolean>;
+    windowAction?(action: 'fullscreen' | 'close' | 'quit'): Promise<void>;
+    takeChatLink?(): Promise<import('./chatLink').ChatLink | undefined>;
+    onCloseRequest?(listener: (action:boolean|'toggleGpu') => void): () => void;
+    onChatLink?(listener: () => void): () => void;
     /** 点击完成通知时，主进程请界面打开对应对话 */
     onOpenSession(listener: (sessionId: string) => void): () => void;
     /** 把对话标题告诉主进程，用于完成通知 */
@@ -312,12 +367,13 @@ export interface ClientApi {
     /** 在资源管理器里显示诊断记录（仅电脑端） */
     openDiagnostics?(): Promise<void>;
     /** 重启客户端（仅电脑端，改显卡加速后用） */
-    relaunch?(): Promise<void>;
+    relaunch?(action?:'toggleGpu'): Promise<void>;
   };
   chat: {
     watch(sessionId: string): void;
     unwatch(sessionId: string): void;
     send(sessionId: string, content: string, options: SendOptions): Promise<string>;
+    editSend?(sessionId: string, anchorId: string, content: string, options: SendOptions): Promise<string>;
     abort(sessionId: string): void;
     /** 停止一个后台任务（这一轮结束后仍在运行的后台命令、子代理、工作流） */
     stopTask(sessionId: string, taskId: string): void;

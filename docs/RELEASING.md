@@ -27,7 +27,7 @@ node scripts/release.mjs publish           # 打标签、推送、建 GitHub Rel
 | `apps/gateway/src/version.ts` 与 `apps/gateway/package.json` | 自上次发布的标签以来网关相关代码有改动时加一；`--gateway` / `--no-gateway` 可强制 |
 | `CHANGELOG.md` | 顶部加这一版的表格和"待写"占位 |
 
-给 Claude 的说明文字有改动时，记得手动改 `apps/gateway/src/chat.ts` 里的 `GUIDANCE_VERSION`。
+给 Codex 的说明文字有改动时，记得手动改 `apps/gateway/src/chat.ts` 里的 `GUIDANCE_VERSION`。
 
 ## 安装包
 
@@ -50,7 +50,7 @@ node scripts/release.mjs publish           # 打标签、推送、建 GitHub Rel
 - 各处版本号一致，版本号比上次发布的新，网关代码改了网关版本也升了；
 - `CHANGELOG.md` 有这一版且没有"待写"；
 - `release/v<版本>/` 里的安装包齐全、校验值对得上、比版本号改动新；
-- 自上次发布以来新增的内容里没有 Claude / GitHub 令牌、私钥、Key、签名口令、`keystore.properties`、`*.jks`、`.env` 等。
+- 自上次发布以来新增的内容里没有模型服务或 GitHub 令牌、私钥、Key、签名口令、`keystore.properties`、`*.jks`、`.env` 等。
 
 通过后：给当前提交打标签 `v<版本>`，推送 `main` 和这个标签（不会强推），在 GitHub 上建草稿 Release、上传三个安装包，全部传完才正式发布。中途失败可以直接重跑，已经传好的文件不会重传。
 
@@ -59,4 +59,4 @@ node scripts/release.mjs publish           # 打标签、推送、建 GitHub Rel
 发布前再手动确认：
 
 - [ ] 在一台全新的 VPS 上走一遍 README 的"快速开始"。
-- [ ] 用新管理端升级已有服务器的网关，确认旧客户端仍能连上。
+- [ ] 用新管理端升级已有服务器的网关，在隔离测试环境确认桌面客户端能连接，原有 Codex 会话能继续使用。

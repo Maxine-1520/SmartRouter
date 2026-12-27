@@ -7,22 +7,25 @@ export type UserAttachment = { name: string; kind: 'image' | 'file'; preview?: s
 export type ChatItem =
   | {
       type: 'user';
+      planMode?: true;
       id: string;
       text: string;
       pending?: boolean;
+      /** 编辑和分支必须使用服务器返回的 turn id，历史行 id 每次读取都可能不同。 */
+      anchorId?: string;
       clientMessageId?: string;
       attachments?: UserAttachment[];
-      /** 插话：运行中补充的信息（pending 表示还没送到 Claude） */
+      /** 插话：运行中补充的信息（pending 表示还没送到 Codex） */
       interject?: boolean;
       at?: number;
     }
   | { type: 'assistant'; id: string; text: string; model?: string; at?: number }
-  | { type: 'thinking'; id: string; text: string }
-  | { type: 'tool'; id: string; toolId?: string; name: string; input: unknown; result?: { content: string; isError: boolean } }
+  | { type: 'thinking'; id: string; text: string; at?: number }
+  | { type: 'tool'; id: string; toolId?: string; name: string; input: unknown; at?: number; status?: string; result?: { content: string; isError: boolean } }
   | { type: 'notice'; id: string; text: string; level: 'info' | 'error' }
   /** 上下文压缩（/compact 或自动压缩）：进行中 / 完成 / 失败 */
   | { type: 'compact'; id: string; phase: 'running' | 'done' | 'failed'; trigger?: 'manual' | 'auto'; preTokens?: number; postTokens?: number; durationMs?: number; error?: string }
-  /** 压缩后 Claude 接着用的摘要（CloudCLI 以助手消息形式给出） */
+  /** 压缩后 Codex 接着用的摘要（CloudCLI 以助手消息形式给出） */
   | { type: 'summary'; id: string; text: string };
 
 export interface PendingPermission {
@@ -49,7 +52,7 @@ export interface ChatState {
   /** 需要重新读取历史（例如重连时这一轮已经结束） */
   needsReload: boolean;
   tokenUsage?: { used?: number; total?: number };
-  /** 仍在运行的后台任务：Claude Code 会在它们结束后自己再开一轮 */
+  /** 仍在运行的后台任务：Codex 会在它们结束后自己再开一轮 */
   background: BackgroundTask[];
 }
 
@@ -59,6 +62,25 @@ const TASK_DONE = new Set(['completed', 'complete', 'failed', 'error', 'stopped'
 
 let counter = 0;
 const localId = () => `local-${Date.now()}-${counter++}`;
+
+function atOf(m: Frame) {
+  const at = typeof m.timestamp === 'string' ? Date.parse(m.timestamp) : m.timestamp;
+  return typeof at === 'number' && Number.isFinite(at) ? at : undefined;
+}
+
+/** The gateway appends instructions on a folder change. Hide only a recognizable envelope, never user prose alone. */
+export function userText(m: Frame) {
+  const text = textOf(m.displayText ?? m.content);
+  if (!text.includes('你的回复会在 SmartRouter 图形界面里渲染') && !text.includes('把它当作本次会话的项目根目录')) return text;
+  const at = text.search(/\r?\n\r?\n(?:本机是 [^\n]+（`Windows`），项目文件夹是 `|这台服务器（VPS）的硬盘不大|用户正在手机上对话，用户的电脑当前不在线)/);
+  return at < 0 ? text : text.slice(0, at);
+}
+
+/** Live Codex sends objects. The same input is often JSON-encoded in stored transcripts. */
+export function toolInputOf(input: unknown): unknown {
+  if (typeof input !== 'string' || !/^\s*[\[{]/.test(input)) return input;
+  try { return JSON.parse(input); } catch { return input; }
+}
 
 function textOf(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -73,6 +95,7 @@ function textOf(value: unknown): string {
 }
 
 function toolResultOf(raw: unknown): { content: string; isError: boolean } | undefined {
+  if (typeof raw === 'string') return { content: raw, isError: false };
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as { content?: unknown; isError?: boolean };
   return { content: textOf(r.content), isError: Boolean(r.isError) };
@@ -100,8 +123,8 @@ function special(m: Frame, id: string): ChatItem | undefined {
 }
 
 /**
- * 历史消息里的附件。图片：Claude 的记录里存着图片本身（data URL，一直能显示）；
- * Codex、Antigravity 只记服务器上的路径，界面按路径向网关要缩略图，图片到期清理后退回文件图标。
+ * 部分历史记录携带 data URL，可直接显示。
+ * 普通记录只记服务器上的路径，界面按路径向网关要缩略图，图片到期清理后退回文件图标。
  */
 function historyAttachments(list: unknown, kind: 'image' | 'file'): UserAttachment[] {
   return (Array.isArray(list) ? list : []).map((raw) => {
@@ -114,12 +137,35 @@ function historyAttachments(list: unknown, kind: 'image' | 'file'): UserAttachme
   });
 }
 
+function toolItem(m: Frame, id: string): Extract<ChatItem, { type: 'tool' }> {
+  return {
+    type: 'tool', id,
+    toolId: typeof m.toolId === 'string' ? m.toolId : id,
+    name: String(m.toolName ?? '工具'),
+    input: toolInputOf(m.toolInput),
+    status: typeof m.status === 'string' ? m.status : undefined,
+    result: toolResultOf(m.toolResult),
+    at: atOf(m),
+  };
+}
+
+function userItem(m: Frame, id: string): Extract<ChatItem, { type: 'user' }> {
+  const attachments = [...historyAttachments(m.images, 'image'), ...historyAttachments(m.files, 'file')];
+  return {
+    type: 'user', id, text: userText(m), at: atOf(m),
+    ...(m.planMode === true ? { planMode: true as const } : {}),
+    ...(typeof m.transcriptAnchorId === 'string' && m.transcriptAnchorId ? { anchorId: m.transcriptAnchorId } : {}),
+    ...(attachments.length ? { attachments } : {}),
+  };
+}
+
 /** 把 CloudCLI 历史消息转为界面条目。 */
 export function fromHistory(messages: Frame[]): ChatItem[] {
   const items: ChatItem[] = [];
+  const tools = new Map<string, Extract<ChatItem, { type: 'tool' }>>();
   for (const m of messages) {
     const id = String(m.id ?? localId());
-    const at = typeof m.timestamp === 'string' ? Date.parse(m.timestamp) || undefined : typeof m.timestamp === 'number' ? m.timestamp : undefined;
+    const at = atOf(m);
     const sp = special(m, id);
     if (sp) {
       // 历史里不会留下"进行中"；万一有，同一段里后来的结果会替换它
@@ -130,21 +176,29 @@ export function fromHistory(messages: Frame[]): ChatItem[] {
       items.push(sp);
     } else if (m.kind === 'text' && m.role === 'user') {
       if (m.isLocalCommandStdout) continue;
-      const attachments = [...historyAttachments(m.images, 'image'), ...historyAttachments(m.files, 'file')];
-      items.push({ type: 'user', id, text: textOf(m.displayText ?? m.content), at, ...(attachments.length ? { attachments } : {}) });
+      items.push(userItem(m, id));
     } else if (m.kind === 'text') items.push({ type: 'assistant', id, text: textOf(m.content), model: m.model as string | undefined, at });
-    else if (m.kind === 'thinking') items.push({ type: 'thinking', id, text: textOf(m.content) });
+    else if (m.kind === 'thinking') items.push({ type: 'thinking', id, text: textOf(m.content), at });
     else if (m.kind === 'tool_use') {
-      items.push({ type: 'tool', id, toolId: m.toolId as string | undefined, name: String(m.toolName ?? '工具'), input: m.toolInput, result: toolResultOf(m.toolResult) });
+      const tool = toolItem(m, id);
+      if (tool.toolId) tools.set(tool.toolId, tool);
+      items.push(tool);
     } else if (m.kind === 'tool_result') {
-      const tool = [...items].reverse().find((i) => i.type === 'tool' && i.toolId === m.toolId);
+      const tool = tools.get(String(m.toolId));
       if (tool && tool.type === 'tool') tool.result = toolResultOf(m.toolResult ?? m) ?? { content: textOf(m.content), isError: Boolean(m.isError) };
-    } else if (m.kind === 'error') items.push({ type: 'notice', id, text: textOf(m.content), level: 'error' });
+    } else if (m.kind === 'task_notification' && m.summary) items.push({ type: 'notice', id, text: textOf(m.summary), level: 'info' });
+    else if (m.kind === 'error') items.push({ type: 'notice', id, text: textOf(m.content), level: 'error' });
+  }
+  // CloudCLI emits an empty synthetic result for a saved proposed plan.
+  // It proves no approval. Keep the suggestion actionable after a reload.
+  for (const item of items) {
+    if (item.type === 'tool' && item.name === 'ExitPlanMode' && item.result &&
+        !item.result.isError && !item.result.content) delete item.result;
   }
   return items;
 }
 
-const settlePending = (items: ChatItem[]) => items.map((i) => (i.type === 'user' && i.pending ? { ...i, pending: false } : i));
+const settlePending = (items: ChatItem[]) => items.map((i) => (i.type === 'user' && i.pending && !i.interject ? { ...i, pending: false } : i));
 
 /** 处理一条实时事件。纯函数：返回新状态。 */
 export function applyFrame(state: ChatState, f: Frame): ChatState {
@@ -156,6 +210,14 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
   };
   const id = String(f.id ?? localId());
   switch (f.kind) {
+    case 'status': {
+      const budget = f.tokenBudget as { used?: unknown; total?: unknown } | undefined;
+      if (f.text !== 'token_budget' || typeof budget?.used !== 'number' || typeof budget.total !== 'number') return s;
+      return { ...s, tokenUsage: { used: budget.used, total: budget.total } };
+    }
+    case 'task_notification':
+      if (f.summary) push({ type: 'notice', id, text: textOf(f.summary), level: 'info' });
+      return s;
     case 'cf_queued':
       return { ...s, queuePosition: Number(f.position) || 1 };
     case 'cf_dispatched':
@@ -180,7 +242,7 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
     }
     case 'cf_interject_delivered':
     case 'cf_interject_fallback': {
-      // delivered：Claude 已在这一轮中看到；fallback：这一轮已结束，改作下一条消息发出（回显后去掉"发送中"）
+      // delivered：Codex 已在这一轮中看到；fallback：这一轮已结束，改作下一条消息发出（回显后去掉"发送中"）
       const ids = new Set(Array.isArray(f.clientMessageIds) ? (f.clientMessageIds as unknown[]).map(String) : []);
       const delivered = f.kind === 'cf_interject_delivered';
       return {
@@ -198,7 +260,8 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
       return { ...s, items: [...s.items, { type: 'notice', id: nid, text, level: f.state === 'forcing' ? 'info' : 'error' }] };
     }
     case 'cf_canceled':
-      return { ...s, queuePosition: null, running: false, items: settlePending(s.items) };
+      return { ...s, queuePosition: null, running: false, streaming: '', permissions: [],
+        items: s.items.filter((i) => !(i.type === 'user' && i.pending && (!f.clientMessageId || i.clientMessageId === f.clientMessageId))) };
     case 'chat_subscribed': {
       const permissions = Array.isArray(f.pendingPermissions)
         ? (f.pendingPermissions as Frame[]).map((p) => ({ requestId: String(p.requestId), toolName: String(p.toolName ?? p._toolName ?? ''), input: p.input ?? p._input }))
@@ -219,7 +282,7 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
         // 实时回显的用户消息：已有本地乐观条目则只去掉"发送中"标记（还在等待送达的插话不算）
         const pending = s.items.findIndex((i) => i.type === 'user' && i.pending && !i.interject);
         if (pending >= 0) return { ...s, items: s.items.map((i, n) => (n === pending ? { ...i, pending: false } : i)) };
-        push({ type: 'user', id, text: textOf(f.content) });
+        push(userItem(f, id));
         return s;
       }
       {
@@ -235,17 +298,31 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
           return { ...s, streaming: '', items: settlePending(s.items) };
         }
       }
-      push({ type: 'assistant', id, text: textOf(f.content), model: f.model as string | undefined });
+      const reply: ChatItem = { type: 'assistant', id, text: textOf(f.content), model: f.model as string | undefined, at: atOf(f) ?? Date.now() };
+      if (s.items.some((i) => i.id === id && i.type === 'assistant')) {
+        s.items = s.items.map((i) => i.id === id && i.type === 'assistant' ? reply : i);
+      } else push(reply);
       return { ...s, streaming: '', running: true, items: settlePending(s.items) };
     case 'thinking': {
       const last = s.items[s.items.length - 1];
-      if (last?.type === 'thinking' && last.id === id) return { ...s, items: [...s.items.slice(0, -1), { ...last, text: last.text + textOf(f.content) }] };
-      push({ type: 'thinking', id, text: textOf(f.content) });
+      if (last?.type === 'thinking' && last.id === id) {
+        const incoming = textOf(f.content);
+        const text = incoming.startsWith(last.text) ? incoming : last.text.endsWith(incoming) ? last.text : last.text + incoming;
+        return { ...s, items: [...s.items.slice(0, -1), { ...last, text }] };
+      }
+      push({ type: 'thinking', id, text: textOf(f.content), at: atOf(f) });
       return { ...s, running: true };
     }
-    case 'tool_use':
-      push({ type: 'tool', id, toolId: f.toolId as string | undefined, name: String(f.toolName ?? '工具'), input: f.toolInput, result: toolResultOf(f.toolResult) });
-      return { ...s, running: true, streaming: '' };
+    case 'tool_use': {
+      const next = toolItem(f, id);
+      const prev = s.items.find((i) => i.type === 'tool' && (i.id === id || (!!next.toolId && i.toolId === next.toolId)));
+      if (prev?.type === 'tool') {
+        // 同一个 SDK item 的后续更新需要替换原行，保留运行中已显示的 stdout。
+        const updated = { ...next, id: prev.id, at: prev.at ?? next.at, result: next.result ?? prev.result, input: next.input ?? prev.input };
+        s.items = s.items.map((i) => i === prev ? updated : i);
+      } else push(next);
+      return { ...s, running: true, streaming: '', items: settlePending(s.items) };
+    }
     case 'tool_result': {
       const result = toolResultOf(f.toolResult) ?? { content: textOf(f.content), isError: Boolean(f.isError) };
       return { ...s, items: s.items.map((i) => (i.type === 'tool' && i.toolId === f.toolId ? { ...i, result } : i)) };
@@ -265,13 +342,24 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
       // 没发出去的那条消息从对话里拿掉（界面会把它放回输入框），不留一个看似发出去了的气泡
       if (typeof f.clientMessageId === 'string') s.items = s.items.filter((i) => !(i.type === 'user' && i.clientMessageId === f.clientMessageId));
       push({ type: 'notice', id, text: protocolErrorText(f), level: 'error' });
+      if (f.code === 'INVALID_ANSWER' || f.code === 'UNKNOWN_REQUEST') return s;
+      if (f.code === 'INVALID_INTERJECTION' || f.code === 'TIER_UNAVAILABLE' || f.code === 'INVALID_TIER' || f.code === 'INVALID_PLAN' || f.code === 'PLAN_UNAVAILABLE') {
+        // These can be preflight failures for a supplement or "send now".
+        // Keep a real active turn even when a different message was refused.
+        const live = f.code === 'INVALID_INTERJECTION' || !state.items.some(i =>
+          i.type === 'user' && i.pending && !i.interject && i.clientMessageId === f.clientMessageId);
+        if (live) return s;
+      }
       return { ...s, queuePosition: null, running: f.code === 'RUN_IN_PROGRESS' ? s.running : false, items: settlePending(s.items) };
     case 'complete':
       // 一轮结束：以服务器历史记录为准重新读取，保证显示与实际记录一致
       // 用户停止（aborted）时进程已被结束，后台任务也随之停止
       return { ...s, running: false, streaming: '', queuePosition: null, permissions: [], needsReload: true, background: f.aborted ? [] : s.background };
-    case 'history_truncated':
-      return { ...s, needsReload: true };
+    case 'history_truncated': {
+      const start = typeof f.anchorId === 'string' ? s.items.findIndex((i) => i.type === 'user' && i.anchorId === f.anchorId) : -1;
+      const kept = start < 0 ? s.items : [...s.items.slice(0, start), ...s.items.slice(start).filter((i) => i.type === 'user' && i.pending)];
+      return { ...s, streaming: '', items: kept, needsReload: true };
+    }
     case 'session_upserted':
       // 对话记录在服务器上有了变化（别的设备或 CloudCLI 网页发的消息、定时消息）：
       // 本机没在跟这一轮的实时输出时重读历史，保证各端看到的内容一致（很快结束、没来得及推过来的一轮也能补上）
@@ -297,15 +385,15 @@ function protocolErrorText(f: Frame): string {
 /**
  * 重读历史后，本地还在"发送中"的消息里哪些仍要显示：服务器记录里新出现了同样内容的用户消息，
  * 说明它已经送到，再显示就成了一亮一暗两个气泡。fresh 是这次重读新出现的记录 ID；
- * 服务器上的内容可能在后面附了说明，所以按"包含"比较。还没送达的插话不进对话记录，照旧保留。
+ * 服务器可能在正文后附加说明；不对任意子串匹配。还没送达的插话不进对话记录，照旧保留。
  */
 export function keepPending(local: ChatItem[], history: ChatItem[], fresh: ReadonlySet<string>): ChatItem[] {
   const arrived = history.flatMap((i) => (i.type === 'user' && fresh.has(i.id) ? [i.text.trim()] : []));
   return local.filter((i) => {
     if (i.type !== 'user' || !i.pending) return false;
-    if (i.interject) return true;
+    if (i.interject) return !history.some((h) => h.type === 'user' && h.interject && h.id === 'ij-' + i.clientMessageId);
     const text = i.text.trim();
-    const at = arrived.findIndex((h) => h.includes(text));
+    const at = arrived.findIndex((h) => h === text || h.startsWith(text + '\n\n'));
     if (at < 0) return true;
     arrived.splice(at, 1);
     return false;
@@ -314,14 +402,28 @@ export function keepPending(local: ChatItem[], history: ChatItem[], fresh: Reado
 
 /** 本地乐观添加用户消息。 */
 export function addUserMessage(state: ChatState, text: string, clientMessageId: string, attachments?: UserAttachment[], interject = false): ChatState {
-  const item: ChatItem = { type: 'user', id: clientMessageId, text, pending: true, clientMessageId, ...(attachments?.length ? { attachments } : {}), ...(interject ? { interject: true } : {}) };
+  const item: ChatItem = { type: 'user', id: clientMessageId, text, at: Date.now(), pending: true, clientMessageId, ...(attachments?.length ? { attachments } : {}), ...(interject ? { interject: true } : {}) };
   return { ...state, items: [...state.items, item], running: interject ? state.running : true };
 }
 
-/** 把已送达的插话按时间插回历史记录（插话不在 CloudCLI 的对话记录里，由网关记下）。 */
-export function mergeInterjections(items: ChatItem[], list: Array<{ id: string; text: string; deliveredAt: number }>): ChatItem[] {
+/** Native steers already have a user row in the rollout. Match one receipt
+ * to one unanchored user message, and never append a native receipt outside
+ * its page or bring a truncated message back after editing an earlier turn. */
+export function mergeInterjections(items: ChatItem[], list: Array<{ id: string; text: string; deliveredAt: number; native?:boolean }>): ChatItem[] {
   const out = [...items];
   for (const ij of [...list].sort((a, b) => a.deliveredAt - b.deliveredAt)) {
+    if (ij.native) {
+      let at = -1;
+      let gap = Number.POSITIVE_INFINITY;
+      for (const [index,row] of out.entries()) {
+        if (row.type !== 'user' || row.interject || row.anchorId || row.text.trim() !== ij.text.trim()) continue;
+        const diff = typeof row.at === 'number' ? Math.abs(ij.deliveredAt - row.at) : 0;
+        if (diff < gap) { gap = diff; at = index; }
+      }
+      const existing = out[at];
+      if (existing?.type === 'user') out[at] = { ...existing, id:'ij-' + ij.id, interject:true };
+      continue;
+    }
     const item: ChatItem = { type: 'user', id: 'ij-' + ij.id, text: ij.text, interject: true, at: ij.deliveredAt };
     const index = out.findIndex((i) => 'at' in i && typeof i.at === 'number' && i.at > ij.deliveredAt);
     if (index < 0) out.push(item);
@@ -338,14 +440,28 @@ export function mergeInterjections(items: ChatItem[], list: Array<{ id: string; 
  */
 export function mergeTail(loaded: Frame[], page: Frame[]): { raw: Frame[]; reset: boolean } {
   if (!loaded.length || !page.length) return { raw: page, reset: true };
-  const first = page[0]!.id;
-  const at = first == null ? -1 : loaded.findIndex((m) => m.id === first);
+  const first = page[0]!;
+  const at = loaded.findIndex((m) => sameRecord(m, first));
   if (at >= 0) return { raw: [...loaded.slice(0, at), ...page], reset: false };
   return { raw: page, reset: true };
 }
 
+// Codex 的正文行 id 可能重读后重建。优先匹配稳定锚点和工具 id；其次匹配同一时间的同类正文。
+export function historyIdentity(m: Frame) {
+  if (m.transcriptAnchorId && m.role === 'user') return 'turn:' + m.transcriptAnchorId;
+  if (m.toolId) return `tool:${m.kind}:${m.toolId}`;
+  if (m.timestamp && typeof m.content === 'string' && m.content) return `at:${m.timestamp}:${m.kind}:${m.role}:${m.content}`;
+  return m.id == null ? undefined : 'id:' + m.id;
+}
+
+function sameRecord(a: Frame, b: Frame) {
+  if (a.id != null && a.id === b.id) return true;
+  const ka = historyIdentity(a);
+  return ka !== undefined && ka === historyIdentity(b);
+}
+
 /** 往前加载的一页接到已加载记录前面（两页可能重叠，按 ID 去重）。 */
 export function prependOlder(loaded: Frame[], older: Frame[]): Frame[] {
-  const ids = new Set(loaded.map((m) => m.id).filter((id) => id != null));
-  return [...older.filter((m) => m.id == null || !ids.has(m.id)), ...loaded];
+  const ids = new Set(loaded.map(historyIdentity).filter(Boolean));
+  return [...older.filter((m) => !ids.has(historyIdentity(m))), ...loaded];
 }

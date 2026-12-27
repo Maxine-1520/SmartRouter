@@ -5,6 +5,7 @@ import {
   gatewayAdmin,
   installGateway,
   issueKey,
+  supportsCodexAdmin,
   probeGateway,
   readSessionFacts,
   refreshTicket,
@@ -72,7 +73,15 @@ export class GatewayService {
   private admin<T>(id: string, request: Record<string, unknown>, idempotent = false): Promise<T> {
     return this.serial(id, async () => {
       const prefix = await this.prefix(id);
-      return gatewayAdmin<T>(this.fleet.connection(id).ssh, prefix, await this.manifest(id), request, { idempotent });
+      const manifest = await this.manifest(id);
+      if (request.op === 'limits.set' || request.op === 'keys.resetUsage' || (request.op === 'keys.update' && 'providers' in request)) {
+        // A manifest may outlive the binary on a rolled-back or interrupted deployment.
+        const live = await gatewayAdmin<GatewayInfo>(this.fleet.connection(id).ssh, prefix, manifest, { op:'gateway.info' }, { idempotent:true });
+        if (!supportsCodexAdmin(live?.version)) {
+          throw new GatewayOpError('gateway_outdated', '请更新网关到 0.40.0 或更高版本，再修改 Codex 的设置。');
+        }
+      }
+      return gatewayAdmin<T>(this.fleet.connection(id).ssh, prefix, manifest, request, { idempotent });
     });
   }
 
@@ -90,9 +99,11 @@ export class GatewayService {
       view.needsUpdate = probe.legacy || (probe.installed && olderThan(probe.manifest?.version ?? '0', BUNDLED_GATEWAY_VERSION));
       if (probe.installed && probe.active) {
         const [status, keys] = await Promise.all([
-          this.admin<{ active: number; queued: number; limits: GatewayLimits; tls?: GatewayStatusView['tls']; perKey?: Record<string, KeyRuntime> }>(id, { op: 'status' }, true),
+          this.admin<{ version?: string; active: number; queued: number; limits: GatewayLimits; tls?: GatewayStatusView['tls']; perKey?: Record<string, KeyRuntime> }>(id, { op: 'status' }, true),
           this.admin<GatewayKeyView[]>(id, { op: 'keys.list' }, true),
         ]);
+        view.version = typeof status.version === 'string' && /^\d+\.\d+\.\d+$/.test(status.version) ? status.version : undefined;
+        view.needsUpdate = probe.legacy || !supportsCodexAdmin(view.version) || olderThan(view.version ?? '0', BUNDLED_GATEWAY_VERSION);
         view.runtime = { active: status.active, queued: status.queued, limits: status.limits, perKey: status.perKey };
         view.tls = status.tls;
         // 本机是否保存了这把 Key 的完整凭证（以前签发的、或在别的电脑上签发的没有）
@@ -128,7 +139,10 @@ export class GatewayService {
   }
 
   async updateKey(id: string, keyId: string, patch: KeyPatch) {
-    const updated = await this.admin<GatewayKeyView>(id, { op: 'keys.update', id: keyId, ...patch });
+    if (patch.providers?.some((p) => p !== 'codex')) throw new Error('只支持 Codex');
+    const { note, revoked, providers } = patch;
+    const updated = await this.admin<GatewayKeyView>(id, { op:'keys.update', id:keyId,
+      ...(note !== undefined ? {note} : {}), ...(revoked !== undefined ? {revoked} : {}), ...(providers !== undefined ? {providers} : {}) });
     // 0.31.0 以前的网关不认识 providers，会直接忽略：不能让界面以为已经改好了
     if (patch.providers && !Array.isArray(updated?.providers)) throw new Error('这台服务器的网关版本过旧，不支持设置 Key 的可用类型，请先更新网关');
     return updated;

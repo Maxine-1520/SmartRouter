@@ -142,3 +142,87 @@ describe('waking from sleep', () => {
     c.stop();
   });
 });
+
+describe('Windows registration retry', () => {
+  it('surfaces gateway refusal separately from chat errors and recovers on retry', async () => {
+    const attempts = ['HOST_FAILED', 'HOST_INVALID', 'PROVIDER_DENIED'];
+    const errors: string[] = [];
+    const leaked: Frame[] = [];
+    const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {
+      wss.on('connection', (ws) => {
+        ws.send(JSON.stringify({ kind:'cf_hello', keyId:'x', host:{} }));
+        ws.on('message', (data) => {
+          if (JSON.parse(String(data)).type !== 'cf.host.register') return;
+          const code = attempts[errors.length];
+          if (code) ws.send(JSON.stringify({ kind:'protocol_error', sessionId:null, code, error:code }));
+          else {
+            ws.send(JSON.stringify({ kind:'protocol_error', sessionId:'chat', code:'PROVIDER_DENIED', error:'chat error' }));
+            ws.send(JSON.stringify({ kind:'cf_host_ready', alias:'test' }));
+          }
+        });
+      });
+    });
+    const c = new GatewayClient(parseTicket(ticket(`https://127.0.0.1:${port}`)), [ROOT]);
+    c.on('host-hello', () => c.registerHost({port:22, username:'user', hostname:'test',hostKey:'fake'}));
+    c.on('host-failed', (error: string) => { errors.push(error); c.retryHost(); });
+    c.on('frame', (frame: Frame) => { if (frame.kind === 'protocol_error') leaked.push(frame); });
+    try {
+      await new Promise<void>((done, fail) => {
+        const timer = setTimeout(() => fail(new Error('timed out waiting for registration')), 12000);
+        c.once('host-ready', () => { clearTimeout(timer); done(); });
+        c.start();
+      });
+      expect(errors).toEqual(attempts);
+      expect(leaked).toEqual([expect.objectContaining({sessionId:'chat', code:'PROVIDER_DENIED'})]);
+      expect(c.state().status).toBe('connected');
+    } finally {
+      c.stop();
+    }
+  }, 15000);
+});
+
+describe('WebSocket HTTP handshake failures', () => {
+  it.each([503, 401])('handles an initial HTTP %i without getting stuck', async (code) => {
+    const server = createServer({cert:fx('le/leaf-127.0.0.1.pem'), key:fx('le/leaf-127.0.0.1.key')});
+    servers.push(server);
+    const wss = new WebSocketServer({noServer:true});
+    let requests = 0;
+    server.on('upgrade', (req, socket, head) => {
+      if (++requests === 1) {
+        socket.end(`HTTP/1.1 ${code} Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => ws.send(JSON.stringify({kind:'cf_hello',keyId:'test'})));
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', () => done()));
+    const port = (server.address() as {port:number}).port;
+    const c = new GatewayClient(parseTicket(ticket(`https://127.0.0.1:${port}`)), [ROOT]);
+    const observed: string[] = [];
+    try {
+      await new Promise<void>((done, fail) => {
+        const timer = setTimeout(() => fail(new Error('unexpected HTTP handshake timeout')), 8000);
+        c.on('state', () => {
+          const {status,error} = c.state();
+          observed.push(status + ' ' + (error ?? ''));
+          if (status === (code === 401 ? 'disconnected' : 'connected')) {
+            clearTimeout(timer);
+            done();
+          }
+        });
+        c.start();
+      });
+      if (code === 401) {
+        await new Promise((done) => setTimeout(done, 1500));
+        expect(requests).toBe(1);
+        expect(c.state()).toMatchObject({status:'disconnected',error:'Key 无效或已被撤销'});
+      } else {
+        expect(requests).toBe(2);
+        expect(observed.some((message) => message.includes('reconnecting') && message.includes('503'))).toBe(true);
+        expect(c.state()).toMatchObject({status:'connected',error:undefined});
+      }
+    } finally {
+      c.stop();
+      wss.close();
+    }
+  }, 12000);
+});

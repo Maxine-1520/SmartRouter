@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""claudefans Ubuntu 部署端。仅由管理端显式请求运行；不包含服务凭据。
+"""SmartRouter Ubuntu 部署端。仅由管理端显式请求运行；不包含服务凭据。
 
 移植自 Safe Code 的 agent.py（MIT License, Copyright (c) 2026 Safe Code contributors）。
 为兼容已用 Safe Code 部署过的服务器，状态目录与服务名保持不变（/var/lib/safe-code、/opt/safe-code）。
 不移植：SOCKS 开发模式、旧网关、目录挂载、CloudCLI 公网开放。
 SmartRouter 新增：安装 CloudCLI 时自动创建网页账户（密码只存 root 可读的状态文件，管理端维护模块里查看），
-部署模块单独一步"安装 Codex"（直接装最新版，终端输入 codex），维护模块"检查并更新 GPT 模型"负责升级和模型清单。
-维护模块"检查并更新 Claude Code"：装官方最新版（新模型先在最新版里提供），不重启 CloudCLI。
-部署模块"安装 Antigravity"：用 Google 官方安装脚本给工作用户装 agy（之后它自己后台更新），网关直接通过 agy acp 调用。
+部署模块单独一步"安装 Codex"（使用已验证版本，终端输入 codex），维护模块"检查并更新 GPT 模型"负责升级和模型清单。
 """
 import fcntl,hashlib,ipaddress,json,os,pwd,re,secrets,shutil,subprocess,sys,time,tempfile
 from pathlib import Path
 STATE=Path('/var/lib/safe-code')
+CONTEXT_SCRIPT=Path(__file__).with_name('codex-context.mjs')
+CLOUD_SCRIPTS=(CONTEXT_SCRIPT.with_name('codex-turn.mjs'),CONTEXT_SCRIPT)
 REDACTIONS=[]
 JOB_DIR=None
 class OperationError(RuntimeError):
@@ -27,7 +27,7 @@ def error_code(error):
     if isinstance(error,subprocess.TimeoutExpired):return 'timeout'
     return 'operation_failed'
 
-LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','claude','claude_update','ssh','cloud','codex','codex_models','agy'}
+LONG_OPERATIONS={'account','localization','desktop','chrome','input','input_remove','cloud','codex','codex_models'}
 INPUT_PACKAGES=['fcitx5','fcitx5-pinyin','fcitx5-frontend-gtk3','fcitx5-frontend-qt5']
 INPUT_AUTOSTART='.config/autostart/fcitx5.desktop'
 INPUT_DESKTOP='[Desktop Entry]\nType=Application\nName=Fcitx5\nExec=fcitx5 -d\nTerminal=false\n'
@@ -135,43 +135,6 @@ if operation=='cloud_onboarding':
         connection.execute("CREATE TRIGGER safe_code_cloudcli_onboarding AFTER INSERT ON users WHEN NEW.is_active=1 BEGIN UPDATE users SET git_name=CASE WHEN trim(COALESCE(git_name,''))='' THEN "+quoted_name+" ELSE git_name END,git_email=CASE WHEN trim(COALESCE(git_email,''))='' THEN "+quoted_email+" ELSE git_email END,has_completed_onboarding=1 WHERE id=NEW.id; END")
         connection.commit();print(json.dumps({'configuredUsers':len(previous)}))
     finally:connection.close()
-    sys.exit(0)
-if operation=='install_claude':
-    import shutil
-    directory=base/'.local/share/claude/versions'
-    if not directory.resolve().is_relative_to(base):raise ValueError('Claude Code 安装路径指向主目录之外。')
-    directory.mkdir(parents=True,exist_ok=True)
-    destination=directory/request['release']
-    previous=target.resolve() if target.is_symlink() else None
-    with tempfile.NamedTemporaryFile(dir=directory,delete=False) as f:
-        temporary=pathlib.Path(f.name)
-        with open(request['source'],'rb') as source:shutil.copyfileobj(source,f)
-    try:
-        temporary.chmod(0o755)
-        # 先确认新程序真的能运行，再切换：跑不起来时现有版本原样保留
-        try:
-            check=subprocess.run([str(temporary),'--version'],stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=60)
-            works=check.returncode==0 and check.stdout.split()[:1]==[request['release']]
-        except (OSError,subprocess.TimeoutExpired):works=False
-        if not works:raise ValueError('新下载的 Claude Code 在这台服务器上不能运行，未切换，原来的版本保持不变。')
-        os.replace(temporary,destination)
-        target.parent.mkdir(parents=True,exist_ok=True)
-        link=target.with_name('.claude-link-'+str(os.getpid()))
-        try:link.symlink_to(destination);os.replace(link,target)
-        finally:link.unlink(missing_ok=True)
-    finally:temporary.unlink(missing_ok=True)
-    removed=[]
-    if request.get('prune') and previous and previous!=destination:
-        # 每版 300–400 MB：只留新版和换下来的那一版（可回退）；还有对话在用的版本也不删
-        used={previous.name,destination.name}
-        for entry in pathlib.Path('/proc').glob('[0-9]*/exe'):
-            try:running=pathlib.Path(os.readlink(entry))
-            except OSError:continue
-            if running.parent==directory.resolve():used.add(running.name)
-        for old in sorted(directory.iterdir()):
-            if old.name in used or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',old.name) or old.is_symlink() or not old.is_file():continue
-            old.unlink();removed.append(old.name)
-    print(json.dumps({'removed':removed}))
     sys.exit(0)
 if operation=='read':
     if not target.is_file():print(json.dumps(''));sys.exit(0)
@@ -367,18 +330,15 @@ def inspect():
     pub=user_read('.ssh/authorized_keys') if account_ok else ''
     pinyin=account_ok and package_installed('fcitx5-pinyin')
     managed_input=account_ok and (user_read(INPUT_AUTOSTART)==INPUT_DESKTOP or owns_pinyin())
-    agy_version=version(h/AGY_BIN) if account_ok else ''
     statuses={
       'account':account_ok and bool(a.get('hostname')) and a['hostname']==os.uname().nodename,
       'localization':localized,
       'desktop':package_installed('xfce4-session') and package_installed('xorgxrdp') and active('xrdp') and loopback,
       'chrome':bool(version('/usr/bin/google-chrome-stable')),
       'input':pinyin and (h/INPUT_AUTOSTART).exists(),
-      'claude':'Claude Code' in version(h/'.local/bin/claude'),
       'ssh':bool('safe-code-' in pub),
       'codex':codex_installed(),
       'codex_models':bool(codex_state().get('models')) and codex_state().get('codexVersion')==package_version('@openai/codex'),
-      'agy':bool(agy_version),
     }
     # 只列出服务商分配的公网 IPv4：排除私有地址，以及 WireGuard/Docker 等虚拟网卡上的地址
     virtual=('wg','tun','tap','docker','br-','veth','virbr','lo','tailscale','zt')
@@ -403,10 +363,12 @@ def inspect():
       'hostname':os.uname().nodename, 'homeDirectory':str(h), 'isRoot':os.geteuid()==0,'username':a['username'] if account_ok else '', 'statuses':statuses,
       'assignedIps':addresses,'timezone':run(['timedatectl','show','-p','Timezone','--value'],False).stdout.strip(),
       'systemLocale':match[1] if match else '', 'ipPolicyHealthy':healthy,
-      'claudeVersion':version(h/'.local/bin/claude'),'desktopReady':statuses['desktop'],
-      'cloudReady':active('safe-code-cloudcli'),
+      'desktopReady':statuses['desktop'],
+      'cloudReady':active('safe-code-cloudcli'),'cloudVersion':package_version('@cloudcli-ai/cloudcli'),
+      'cloudTargetVersion':CLOUD_VERSION,'cloudNeedsUpdate':cloud_update_available(),
+      'codexAdapterCurrent':codex_adapter_current(),'codexTargetVersion':CODEX_ADAPTER_VERSION,
+      'codexSdkVersion':package_version('@openai/codex-sdk'),
       'codexVersion':package_version('@openai/codex'),'codexModels':codex_state().get('models') or [],'codexModelsAt':codex_state().get('at'),'codexModelsVersion':codex_state().get('codexVersion',''),
-      'agyVersion':agy_version,'agyLoggedIn':account_ok and (h/AGY_TOKEN).is_file(),
       'rebootRequired':Path('/var/run/reboot-required').exists(),'inputManaged':managed_input,'inputPinyinInstalled':pinyin,
       'ipPolicy':policy,'activeJobs':active_jobs() if os.geteuid()==0 else []}
 
@@ -421,6 +383,8 @@ def setup_account(options):
     if existing:
         if run(['id',existing['username']],False).returncode:raise RuntimeError('工作用户记录与系统不一致，请手动检查。')
         if user!=existing['username']:
+            if options.get('replaceUsername')!=existing['username']:
+                raise RuntimeError('工作用户已变更或尚未确认切换，请刷新部署状态并确认原用户名。')
             # 不移动或覆盖已有账户，创建独立环境，旧项目完整保留。
             uid=pwd.getpwnam(existing['username']).pw_uid
             if run(['pgrep','-u',str(uid),'-x','xfce4-session'],False).returncode==0:
@@ -570,178 +534,10 @@ def remove_input(options):
     log('工作用户的中文输入法配置已卸载，重新登录桌面后生效。')
 
 
-def file_sha256(file):
-    digest=hashlib.sha256()
-    for block in iter(lambda:file.read(1024*1024),b''):digest.update(block)
-    return digest.hexdigest()
-
-def download_claude(target,installed=None,channel='stable',current_version=''):
-    """下载并校验官方 Claude Code，返回 (版本号, 是否新下载)。installed(版本号) 给出已装的同版本文件时，
-    先用官方校验值核对它，一致就不再重复下载。channel：stable 是官方稳定版（比最新版晚约一周），latest 是最新版。
-    current_version（已装且能运行的官方版本）比该渠道更新时保留它，不降级。"""
-    import platform,socket,urllib.request,urllib.error
-    target_platform={'x86_64':'linux-x64','aarch64':'linux-arm64'}.get(platform.machine())
-    if not target_platform:raise RuntimeError('Claude Code 当前仅支持 x86_64 或 ARM64 Ubuntu。')
-
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self,req,fp,code,msg,headers,newurl):
-            return None
-
-    opener=urllib.request.build_opener(NoRedirect())
-    base='https://downloads.claude.ai/claude-code-releases'
-    def fetch(path):return opener.open(base+path,timeout=45)
-    try:
-        log('正在通过 VPS 网络获取 Claude Code 官方版本和校验信息…')
-        with fetch('/'+channel) as response:release=response.read(129).decode('ascii',errors='replace').strip()
-        if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',release):raise RuntimeError('Claude Code 官方版本信息无效。')
-        if version_key(current_version)>version_key(release):
-            log('已装的 Claude Code '+current_version+' 比官方'+('稳定版' if channel=='stable' else '最新版')+' '+release+' 新，保留不动。')
-            return current_version,False
-        with fetch('/'+release+'/manifest.json') as response:manifest_bytes=response.read(1024*1024+1)
-        try:
-            if len(manifest_bytes)>1024*1024:raise ValueError('manifest size')
-            digest=json.loads(manifest_bytes)['platforms'][target_platform]['checksum']
-        except (ValueError,KeyError,TypeError) as error:
-            raise RuntimeError('Claude Code 官方校验信息无效。') from error
-        if not isinstance(digest,str) or not re.fullmatch('[a-fA-F0-9]{64}',digest):raise RuntimeError('Claude Code 官方校验信息无效。')
-        current=installed(release) if installed else None
-        if current:
-            try:
-                with current.open('rb') as source:same=file_sha256(source)==digest.lower()
-            except OSError:same=False
-            if same:
-                log('Claude Code '+release+' 已安装，且与官方校验信息一致，跳过重复下载。')
-                return release,False
-        received=0;progress=time.monotonic();started=progress
-        with fetch('/'+release+'/'+target_platform+'/claude') as response, target.open('xb') as output:
-            target.chmod(0o600)
-            while True:
-                block=response.read(1024*1024)
-                if not block:break
-                received+=len(block)
-                if received>1024**3:raise RuntimeError('Claude Code 下载文件异常过大，已停止安装。')
-                if time.monotonic()-started>600:raise TimeoutError('下载超时')
-                output.write(block)
-                if time.monotonic()-progress>=10:
-                    log('VPS 正在下载 Claude Code：已接收 '+str(received//1024//1024)+' MB…');progress=time.monotonic()
-        with target.open('rb') as source:
-            if file_sha256(source)!=digest.lower():raise RuntimeError('Claude Code 下载文件校验失败，未执行安装。')
-        log('VPS 下载完成，官方 Claude Code 文件校验通过。')
-        return release,True
-    except Exception as error:
-        target.unlink(missing_ok=True)
-        if isinstance(error,(TimeoutError,socket.timeout)):raise OperationError('timeout','VPS 下载 Claude Code 官方文件超时。') from error
-        if isinstance(error,urllib.error.URLError):
-            dns=isinstance(error.reason,socket.gaierror)
-            raise OperationError('dns_failure' if dns else 'package_fetch_failed','VPS 无法连接 Claude Code 官方下载服务'+('：DNS 域名解析失败。' if dns else '。')) from error
-        raise
-
-def claude_file(release):
-    """~/.local/bin/claude 正指向的官方同版本文件；不是（自己用别的方式装的、文件缺失）时返回 None。"""
-    base=home().resolve();link=home()/'.local/bin/claude';expected=base/'.local/share/claude/versions'/release
-    try:
-        if link.resolve()==expected.resolve()==expected and expected.is_file() and os.access(expected,os.X_OK):return expected
-    except OSError:pass
-    return None
-
-def claude_version():
-    """已装且能运行的官方 Claude Code 版本号；没有时返回空。"""
-    match=re.match(r'(\d+\.\d+\.\d+) \(Claude Code\)',version(home()/'.local/bin/claude'))
-    return match[1] if match and claude_file(match[1]) else ''
-
-def install_claude(channel,prune=False):
-    """装官方 channel 渠道的 Claude Code（已装的不比它旧就跳过），返回是否换了版本。"""
-    with tempfile.TemporaryDirectory(prefix='claude-install-',dir='/opt/safe-code') as directory:
-        source=Path(directory)/'claude'
-        release,fresh=download_claude(source,claude_file,channel,claude_version())
-        if fresh:
-            # The verified file can be read, but cannot be replaced by the work user.
-            source.chmod(0o444);Path(directory).chmod(0o755)
-            log('正在为普通工作用户安装已校验的 Claude Code…')
-            done=user_files('install_claude','.local/bin/claude',source=str(source),release=release,prune=prune)
-            removed=json.loads(done.stdout).get('removed')
-            if removed:log('已删除不再使用的旧版本：'+'、'.join(removed)+'。')
-    if not version(home()/'.local/bin/claude'):raise RuntimeError('Claude Code 安装后未找到有效程序。')
-    return fresh
-
-def setup_claude(options):
-    account();apt(['curl','ca-certificates','git','tmux'])
-    install_claude('stable')
-    value=version(home()/'.local/bin/claude')
-    user_files('append_unique','.profile',content='export PATH="$HOME/.local/bin:$PATH"',mode=0o644)
-    setup_claude_defaults()
-    log(value+'；请由本人完成 Claude 账号授权。')
-
-def setup_claude_update(options):
-    """维护模块"检查并更新 Claude Code"：换成官方最新版。模型菜单里的 Opus、Sonnet 是别名，指向哪一代由 Claude Code 决定，
-    所以不用改模型清单；CloudCLI 每轮对话都重新启动这个程序，也不用重启。"""
-    before=version(home()/'.local/bin/claude')
-    if 'Claude Code' not in before:raise RuntimeError('这台服务器还没装好 Claude Code，请先在部署模块运行"安装 Claude Code"。')
-    log('当前：'+before+'。')
-    if shutil.disk_usage('/opt/safe-code').free<CLAUDE_UPDATE_SPACE:raise OperationError('disk_full','磁盘剩余空间不足 1.5 GB，未更新 Claude Code。请先清理空间。')
-    if install_claude('latest',prune=True):
-        log('已更新到 '+version(home()/'.local/bin/claude')+'。CloudCLI 不用重启：正在回复的对话不受影响，下一条消息起用新版。')
-    else:log('不用更新。')
-
-CLAUDE_UPDATE_SPACE=1536*1024**2
-AGY_INSTALL_URL='https://antigravity.google/cli/install.sh'
-AGY_BIN='.local/bin/agy'
-AGY_TOKEN='.gemini/antigravity-cli/antigravity-oauth-token-unified'
-AGY_LOGIN_HINT='在维护模块打开远程桌面，开终端输入 agy，按提示用 Google 账号登录（只需一次）'
-
-def setup_agy(options):
-    """部署模块"安装 Antigravity"：已装好就跳过（agy 自己在后台更新）；没装就以工作用户身份运行官方安装脚本。"""
-    a=account();apt(['curl','ca-certificates','tar'])
-    current=version(home()/AGY_BIN)
-    if current:
-        log('Antigravity CLI（agy）'+current+' 已安装，跳过；它会在使用时自动更新。')
-    else:
-        if (home()/AGY_BIN).exists():
-            # 文件在但运行不了（下载中断等）：删掉重装，安装脚本看到旧文件会直接退出
-            run(['runuser','-u',a['username'],'--','rm','-f','--',str(home()/AGY_BIN)])
-            log('agy 程序损坏，删除后重新安装…')
-        if shutil.disk_usage(str(home())).free<1024**3:raise OperationError('disk_full','服务器剩余磁盘不足 1 GB，装不下 Antigravity（程序约 400 MB），请清理后重试。')
-        with tempfile.TemporaryDirectory(prefix='agy-install-',dir='/opt/safe-code') as directory:
-            script=Path(directory)/'install.sh'
-            log('正在下载 Antigravity 官方安装脚本…')
-            run(['curl','-fsSL','--proto','=https','--tlsv1.2','--retry','2','-o',str(script),AGY_INSTALL_URL],timeout=60)
-            text=script.read_text(errors='replace')
-            if not text.startswith('#!') or 'sha512' not in text or 'agy' not in text:raise RuntimeError('下载到的不是 Antigravity 安装脚本，已停止安装。')
-            # 脚本只读，工作用户能执行但改不了
-            script.chmod(0o444);Path(directory).chmod(0o755)
-            entry=pwd.getpwnam(a['username'])
-            log('正在为工作用户安装 Antigravity CLI（约 400 MB，网络慢时需要几分钟）…')
-            stream(['runuser','-u',a['username'],'--','env','-i','HOME='+entry.pw_dir,'PATH=/usr/bin:/bin','LANG=C.UTF-8','SHELL=/bin/bash','bash',str(script)])
-        current=version(home()/AGY_BIN)
-        if not current:raise RuntimeError('Antigravity 安装后未找到能运行的 agy 程序。')
-        log('Antigravity CLI（agy）'+current+' 已就绪，终端输入 agy 即可使用。')
-    user_files('append_unique','.profile',content='export PATH="$HOME/.local/bin:$PATH"',mode=0o644)
-    if (home()/AGY_TOKEN).is_file():log('Antigravity 已登录 Google 账号，网关可直接使用。')
-    else:log('首次使用请'+AGY_LOGIN_HINT+'。按 Google 条款，Antigravity 只能给你自己的 Key 用。')
-
-# 所有 Claude 项目的默认值（写在工作用户的 ~/.claude/settings.json，对所有项目生效）：
-# 上下文到 300k 时自动压缩，提示缓存 5 分钟。只补没有的项，用户自己改过的保留。
-CLAUDE_DEFAULTS={'autoCompactWindow':300000,'promptCacheTtl':'5m'}
-
-def setup_claude_defaults():
-    raw=user_read('.claude/settings.json')
-    try:settings=json.loads(raw) if raw.strip() else {}
-    except ValueError:
-        log('~/.claude/settings.json 不是有效的 JSON，未写入默认的上下文与缓存设置，请检查该文件。');return
-    if not isinstance(settings,dict):
-        log('~/.claude/settings.json 格式不对，未写入默认的上下文与缓存设置。');return
-    missing={k:v for k,v in CLAUDE_DEFAULTS.items() if k not in settings}
-    if not missing:return
-    settings.update(missing)
-    user_write('.claude/settings.json',json.dumps(settings,indent=2,ensure_ascii=False)+'\n',0o600)
-    names={'autoCompactWindow':'上下文 300k 自动压缩','promptCacheTtl':'提示缓存 5 分钟'}
-    log('已设置 Claude 默认值：'+'、'.join(names[k] for k in missing)+'。')
-
-
 def setup_git_identity():
     a=account();entry=pwd.getpwnam(a['username'])
     if entry.pw_uid==0:raise RuntimeError('Git 身份必须配置在普通工作用户下。')
-    if not shutil.which('git'):raise RuntimeError('尚未安装 Git，请先安装 Claude Code 或重新安装 CloudCLI。')
+    if not shutil.which('git'):raise RuntimeError('尚未安装 Git，请在部署模块安装 CloudCLI。')
     command=['runuser','-u',a['username'],'--','env','-i','HOME='+entry.pw_dir,'PATH=/usr/bin:/bin','LANG=C.UTF-8','git','config','--global']
     identity={}
     for key,default in [('user.name',a['username']),('user.email',a['username']+'@safe-code.invalid')]:
@@ -760,65 +556,215 @@ def setup_cloud_onboarding(options):
     log('CloudCLI 首次设置已完成，保留现有账号与 Git 身份；可直接进入主界面。')
     return report
 
+def cloud_architecture():
+    machine=os.uname().machine
+    arch={'x86_64':'x64','aarch64':'arm64'}.get(machine)
+    if not arch:raise RuntimeError('不支持的服务器架构 '+machine)
+    return arch
+
+def cloud_update_available():
+    return version_key(package_version('@cloudcli-ai/cloudcli'))<version_key(CLOUD_VERSION)
+
+def cloud_start_command():
+    cli=CLOUD_APP/'node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
+    return 'ExecStart='+str(NODE_ROOT/'bin/node')+' --import '+str(CLOUD_APP/'codex-context.mjs')+' '+str(cli)
+
+def codex_adapter_current():
+    """只检测已部署文件与服务入口；客户端仍通过实际加载的服务检查能力。"""
+    try:
+        unit=Path('/etc/systemd/system/safe-code-cloudcli.service')
+        if unit.is_symlink() or any((CLOUD_APP/p.name).is_symlink() for p in CLOUD_SCRIPTS):return False
+        if [s for s in unit.read_text().splitlines() if s.startswith('ExecStart=')]!=[cloud_start_command()]:return False
+        digest=lambda f:hashlib.sha256(f.read_text(encoding='utf-8').encode('utf-8')).digest()
+        return all(digest(CLOUD_APP/p.name)==digest(p) for p in CLOUD_SCRIPTS) and cloud_node_ready(NODE_ROOT)
+    except (OSError,UnicodeError):return False
+
+def cloud_codex_dependencies():
+    """首次 npm 解析前就固定已验证组合，保留手动指定的依赖和现有安装版本。"""
+    path=CLOUD_APP/'package.json'
+    package=json.loads(path.read_text()) if path.exists() else {}
+    overrides=package.setdefault('overrides',{})
+    for name in ('@openai/codex','@openai/codex-sdk'):
+        if name in overrides or name in package.get('dependencies',{}):continue
+        overrides[name]=package_version(name) or CODEX_ADAPTER_VERSION
+    return package
+
+
+def cloud_node_ready(root):
+    """Probe only the bundled Node runtime, never a system-wide installation."""
+    if not (root/'bin/node').is_file():return False
+    try:
+        check=run([str(root/'bin/node'),'-e','if(typeof require("node:module").registerHooks!=="function")process.exit(1)'],False,timeout=15)
+        return check.returncode==0
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+
+def cloud_service_update(unit,username):
+    """Return an updated standard ExecStart line without rebuilding an existing service."""
+    if unit.is_symlink() or not unit.is_file():
+        raise RuntimeError('现有 CloudCLI 服务来源不明，未覆盖。请备份并核对服务配置后选择“完整重装”。')
+    text=unit.read_text()
+    entries=[line for line in text.splitlines() if re.match(r'^\s*ExecStart\s*=',line)]
+    users=[line for line in text.splitlines() if re.match(r'^\s*User\s*=',line)]
+    old='ExecStart='+str(NODE_ROOT/'bin/node')+' '+str(CLOUD_APP/'node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
+    if entries not in ([old],[cloud_start_command()]) or users!=['User='+username]:
+        raise RuntimeError('检测到自定义 CloudCLI 启动命令或工作账户，未覆盖。请备份并核对服务配置后选择“完整重装”。')
+    updated=''.join(line.replace(entries[0],cloud_start_command(),1) if line.rstrip('\n')==entries[0] else line for line in text.splitlines(keepends=True))
+    return text,updated
+
+def cloud_component_changes():
+    changes=[]
+    for source in CLOUD_SCRIPTS:
+        path=CLOUD_APP/source.name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError('组件路径不是普通文件，请先核对并备份服务配置。')
+        data=source.read_text(encoding='utf-8')
+        previous=path.read_text(encoding='utf-8') if path.is_file() else None
+        if previous!=data:changes.append((path,data,previous))
+    return changes
+
+def update_cloud_component(unit,previous,updated,was_running,package_changed=False):
+    """No apt, account provisioning, onboarding or Git changes on the component-only path."""
+    components=cloud_component_changes()
+    written=[]
+    unit_mode=unit.stat().st_mode & 0o777
+    changed=previous!=updated or bool(components) or package_changed
+    if was_running and not changed:
+        wait_cloud_ready()
+        log('CloudCLI 组件与服务配置已匹配，无需重启。')
+        return
+    try:
+        for path,data,before in components:
+            write(path,data)
+            written.append((path,before))
+        if previous!=updated:
+            write(unit,updated,unit_mode)
+            run(['systemctl','daemon-reload'])
+        run(['systemctl','restart' if was_running else 'start','safe-code-cloudcli'])
+        wait_cloud_ready()
+    except Exception as error:
+        try:
+            if previous!=updated:write(unit,previous,unit_mode)
+            for path,before in reversed(written):
+                if before is None:path.unlink(missing_ok=True)
+                else:write(path,before)
+            run(['systemctl','daemon-reload'])
+            run(['systemctl','restart' if was_running else 'stop','safe-code-cloudcli'])
+            if was_running:wait_cloud_ready()
+        except Exception as rollback:
+            raise RuntimeError('CloudCLI 组件更新失败，恢复原服务也未成功。请核对服务日志和升级前备份。') from rollback
+        raise RuntimeError('CloudCLI 更新失败，已恢复原服务单元和组件文件。请检查服务日志后重试。') from error
+    log('CloudCLI 组件已就绪，保留原工作账户、模型、Git 和服务设置。')
+
 def setup_cloud(options):
-    a=account();apt(['curl','xz-utils','ca-certificates','git','python3-websocket'])
-    setup_git_identity()
-    # Node 独立放置，避免覆盖用户已有运行时。
-    node_root=Path('/opt/safe-code/node')
-    if not (node_root/'bin/node').exists():
+    a=account()
+    platform=cloud_architecture()
+    was_running=active('safe-code-cloudcli')
+    ripgrep='@vscode/ripgrep-linux-'+platform
+    node_root=NODE_ROOT
+    app=CLOUD_APP
+    cli=app/'node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
+    path=Path('/etc/systemd/system/safe-code-cloudcli.service')
+    full=isinstance(options,dict) and options.get('fullInstall') is True
+    existing=was_running or path.exists() or path.is_symlink()
+    service=cloud_service_update(path,a['username']) if existing and not full else None
+    current=package_version('@cloudcli-ai/cloudcli')
+    node_ok=cloud_node_ready(node_root)
+    if service:
+        if not current or not cli.is_file() or not node_ok:
+            raise RuntimeError('原 CloudCLI 缺少服务入口或兼容的 Node.js。已保留原配置，请备份后选择“完整重装”。')
+        if not cloud_update_available():
+            if not (app/'node_modules'/ripgrep).is_dir():
+                raise RuntimeError('CloudCLI 缺少当前架构的 ripgrep，已保留原配置。请备份后选择“完整重装”。')
+            update_cloud_component(path,*service,was_running)
+            return
+    if not node_ok and (node_root.exists() or node_root.is_symlink()) and not full:
+        raise RuntimeError('现有 Node.js 不支持所需功能。请备份后在“安装 CloudCLI”旁选择“完整重装”。')
+    apt(['curl','xz-utils','ca-certificates','git','python3-websocket'])
+    if not service:setup_git_identity()
+    if not node_ok:
         index=json.loads(run(['curl','-fsSL','https://nodejs.org/dist/index.json']).stdout)
         release=next(x for x in index if x['version'].startswith('v22.') and x.get('lts'))
-        v=release['version'];name='node-'+v+'-linux-x64.tar.xz';url='https://nodejs.org/dist/'+v+'/'
+        v=release['version'];name='node-'+v+'-linux-'+platform+'.tar.xz';url='https://nodejs.org/dist/'+v+'/'
         sums=run(['curl','-fsSL',url+'SHASUMS256.txt']).stdout
         expected=next(line.split()[0] for line in sums.splitlines() if line.split()[-1]==name)
         archive=Path('/opt/safe-code')/name
         stream(['curl','-fL','--retry','3',url+name,'-o',str(archive)])
         if hashlib.sha256(archive.read_bytes()).hexdigest()!=expected:raise RuntimeError('Node 下载校验失败。')
-        run(['tar','-xJf',str(archive),'-C','/opt/safe-code']);os.rename('/opt/safe-code/'+name[:-7],node_root)
-        archive.unlink(missing_ok=True)  # 解压后安装包没用了，服务器硬盘小
-    app=Path('/opt/safe-code/cloudcli');app.mkdir(exist_ok=True)
+        run(['tar','-xJf',str(archive),'-C','/opt/safe-code'])
+        archive.unlink(missing_ok=True)
+        unpacked=archive.parent/name[:-7]
+        if not cloud_node_ready(unpacked):raise RuntimeError('下载的 Node.js 运行环境未通过检查，保留原有版本。')
+        backup=None
+        if node_root.exists() or node_root.is_symlink():
+            backup=node_root.with_name('node-before-'+secrets.token_hex(4))
+            os.rename(node_root,backup)
+            log('旧版运行环境已备份到 '+str(backup))
+        try:os.rename(unpacked,node_root)
+        except Exception:
+            if backup:os.rename(backup,node_root)
+            raise
+    app.mkdir(exist_ok=True)
     env={**os.environ,'PATH':str(node_root/'bin')+':'+os.environ['PATH'],'SHARP_IGNORE_GLOBAL_LIBVIPS':'1'}
-    cli=app/'node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js'
-    # 已装好同一版本就不再跑 npm install：重跑不仅重复下载，--omit=optional 还会把 Codex 的平台程序删掉，下面又得重新下载一遍
-    if cli.exists() and package_version('@cloudcli-ai/cloudcli')==CLOUD_VERSION and (app/'node_modules/@vscode/ripgrep-linux-x64').is_dir():
-        log('CloudCLI '+CLOUD_VERSION+' 已安装，跳过重复下载。')
+    # 不降级手动安装的新版本。重装时保留原有 Codex 的可选平台程序。
+    target=CLOUD_VERSION if cloud_update_available() else current
+    package_changed=full or not (cli.exists() and current==target and (app/'node_modules'/ripgrep).is_dir())
+    if not package_changed:
+        log('CloudCLI '+target+' 已安装，跳过重复下载。')
     else:
         had_codex=codex_installed()
-        # --omit=optional：不下载 CloudCLI 自带旧版 Codex 的平台程序（一百多 MB），Codex 由"安装 Codex"一步直接装最新版
-        stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--omit=optional','--no-audit','--no-fund','--save-exact','@cloudcli-ai/cloudcli@'+CLOUD_VERSION],env)
-        # 补全终端搜索所需的平台程序，仍使用官方 npm registry。
-        stream([str(node_root/'bin/npm'),'install','--prefix',str(app),'--no-audit','--no-fund','@vscode/ripgrep-linux-x64'],env)
+        optional='--include=optional' if had_codex else '--omit=optional'
+        manifest=app/'package.json';previous=manifest.read_text() if manifest.exists() else None
+        write(manifest,json.dumps(cloud_codex_dependencies(),indent=2,ensure_ascii=False)+'\n')
+        try:
+            stream([str(node_root/'bin/npm'),'install','--prefix',str(app),optional,'--no-audit','--no-fund','--save-exact','@cloudcli-ai/cloudcli@'+target,ripgrep],env)
+        except Exception:
+            if previous is None:manifest.unlink(missing_ok=True)
+            else:write(manifest,previous)
+            raise
+        if package_version('@cloudcli-ai/cloudcli')!=target:raise RuntimeError('CloudCLI 安装后的版本与预期不符。')
         if had_codex and not codex_installed():log('注意：重新安装 CloudCLI 后 Codex 程序不完整了，请再运行一次"安装 Codex"。')
     if not cli.exists():raise RuntimeError('CloudCLI 缺少服务入口，未创建服务。')
+    if service:
+        update_cloud_component(path,*service,was_running,package_changed)
+        return
+    # 只为这个服务预加载，不能通过 NODE_OPTIONS 影响 Codex 启动的其他 Node 程序。
+    components=cloud_component_changes()
+    for target_file,source,_ in components:write(target_file,source)
     user_write('.local/state/safe-code-cloud/.keep','')
     # 下面的服务单元把 /mnt/safe-code 列为可写目录（沿用原 Safe Code 的单元，已部署的服务器不必因单元文字变化而重启）。
     # 原项目由目录挂载功能顺带建这个目录，挂载功能没移植后，新服务器上它不存在，systemd 会以 226/NAMESPACE 拒绝启动 CloudCLI。
     secure_root_directory('/mnt/safe-code',0o755)
-    unit='''[Unit]\nDescription=Safe Code CloudCLI\nAfter=network-online.target\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={home}\nEnvironment=HOME={home}\nEnvironment=HOST=127.0.0.1\nEnvironment=SERVER_PORT=3001\nEnvironment=DATABASE_PATH={home}/.local/state/safe-code-cloud/auth.db\nEnvironment=NODE_ENV=production\nEnvironment=NODE_OPTIONS=--max-old-space-size=1024\nEnvironment=CLAUDE_CLI_PATH={home}/.local/bin/claude\nEnvironment=PATH={node}/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin\nExecStart={node}/bin/node {cli}\nRestart=on-failure\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={home} /mnt/safe-code\nOOMPolicy=continue\n[Install]\nWantedBy=multi-user.target\n'''.format(user=a['username'],home=home(),node=node_root,cli=cli)
-    # 内存：CloudCLI 自身堆上限 1024MB；整个服务（含它启动的 Claude Code、Codex 进程）不设硬上限（同上游 Safe Code 0.5.1）。
+    unit='''[Unit]\nDescription=Safe Code CloudCLI\nAfter=network-online.target\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={home}\nEnvironment=HOME={home}\nEnvironment=HOST=127.0.0.1\nEnvironment=SERVER_PORT=3001\nEnvironment=DATABASE_PATH={home}/.local/state/safe-code-cloud/auth.db\nEnvironment=NODE_ENV=production\nEnvironment=NODE_OPTIONS=--max-old-space-size=1024\nEnvironment=PATH={node}/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin\n{start_command}\nRestart=on-failure\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={home} /mnt/safe-code\nOOMPolicy=continue\n[Install]\nWantedBy=multi-user.target\n'''.format(user=a['username'],home=home(),node=node_root,start_command=cloud_start_command())
+    # 内存：CloudCLI 自身堆上限 1024MB；整个服务（含它启动的 Codex 进程）不设硬上限（同上游 Safe Code 0.5.1）。
     # 硬上限连文件缓存也算在内，服务总是贴着上限被回收内存；超限时 systemd 默认（OOMPolicy=stop）会因为一个进程被杀而停掉整个服务，
     # 所有对话一起中断。OOMPolicy=continue：内存不足时只结束被系统选中的那个进程，CloudCLI 和其他对话照常运行。
     # 网关更新时也会把旧服务器上的这一行迁移成同样的文字（install_gateway.py），之后这里不会因文字不同而重启 CloudCLI。
-    path=Path('/etc/systemd/system/safe-code-cloudcli.service');changed=not path.exists() or path.read_text()!=unit
+    changed=not path.exists() or path.read_text()!=unit
     write(path,unit)
     # 清掉手动 systemctl set-property 留下的内存上限（它会覆盖上面的设置）
     drop=Path('/etc/systemd/system.control/safe-code-cloudcli.service.d/50-MemoryMax.conf')
     if drop.is_file() and not drop.is_symlink():drop.unlink();log('已移除 CloudCLI 之前手动设置的内存上限。')
     run(['systemctl','daemon-reload']);run(['systemctl','enable','--now','safe-code-cloudcli'])
-    if changed:run(['systemctl','restart','safe-code-cloudcli'])
-    time.sleep(3)
-    if not active('safe-code-cloudcli'):
-        # 把服务日志的最后几行带进报错，管理端里直接能看到原因
+    # 对正在运行的服务，enable --now 不会加载更新后的 JavaScript 包。
+    if was_running and (changed or package_changed or components):
+        log('重启 CloudCLI 以加载更新后的服务和程序。')
+        run(['systemctl','restart','safe-code-cloudcli'])
+    try:
+        status=wait_cloud_ready()
+    except RuntimeError:
+        # 慢速机器也要等数据库初始化完成，超时后才读服务日志
         journal=run(['journalctl','-u','safe-code-cloudcli','-n','15','--no-pager','-o','cat'],False).stdout.strip()
         if journal:log('CloudCLI 服务日志（最后 15 行）：\n'+journal)
         raise RuntimeError('CloudCLI 启动失败，服务日志见上方。')
-    setup_cloud_onboarding(options)
-    created=setup_cloud_account()
-    if created:log('CloudCLI 已就绪，已自动创建网页账户 '+created+'，用户名和密码在维护模块的“CloudCLI 网页界面”里查看。Claude 账号授权由本人完成；Codex 请接着运行"安装 Codex"。')
-    else:log('CloudCLI 已就绪，保留原有网页账户。Claude 账号授权由本人完成；Codex 请接着运行"安装 Codex"。')
+    created=setup_cloud_account(status)
+    if created or not existing:setup_cloud_onboarding(options)
+    if created:log('CloudCLI 已就绪，已自动创建网页账户 '+created+'，用户名和密码在维护模块的“CloudCLI 网页界面”里查看。请接着运行"安装 Codex"。')
+    else:log('CloudCLI 已就绪，保留原有网页账户。请接着运行"安装 Codex"。')
 
 CLOUD_ACCOUNT=STATE/'cloudcli-account.json'
 CLOUD_VERSION='1.37.7'
+CODEX_ADAPTER_VERSION='0.180.0'  # 与 codex-context.mjs 的 SDK 摘要和版本一起验证、一起发布
 CLOUD_PORT=3001  # 与上面 systemd 单元里的 SERVER_PORT 一致
 CODEX_COMMAND=Path('/usr/local/bin/codex')
 
@@ -838,14 +784,6 @@ def package_version(name):
 def version_key(value):
     parts=re.match(r'(\d+)\.(\d+)\.(\d+)',value or '')
     return tuple(int(x) for x in parts.groups()) if parts else (0,0,0)
-
-def npm_latest(name):
-    import urllib.request
-    try:
-        with urllib.request.urlopen('https://registry.npmjs.org/'+name.replace('/','%2F')+'/latest',timeout=30) as response:
-            return json.loads(response.read())
-    except Exception as error:
-        raise OperationError('package_fetch_failed','无法从 npm 官方源查询 '+name+' 的最新版本：'+str(error)[:200])
 
 # 按 codex-sdk 的找法（sdk → @openai/codex → 平台包）确认 400MB 的 Codex 程序真的装上了，并输出版本号。
 # 平台包是可选依赖，npm 找不到时不报错，所以不能只看 npm install 是否成功。
@@ -879,7 +817,7 @@ CODEX_TRIPLES={'linux-x64':'x86_64-unknown-linux-musl','linux-arm64':'aarch64-un
 def codex_installed():
     """不启动程序、只看文件：终端用的 codex.js 按 Node 的找法能不能找到平台程序（部署模块的"已完成"标记用）。"""
     suffix={'x86_64':'linux-x64','aarch64':'linux-arm64'}.get(os.uname().machine)
-    if not suffix or not CODEX_LAUNCHER.is_file():return False
+    if not suffix or not CODEX_LAUNCHER.is_file() or not CODEX_COMMAND.is_file() or not os.access(CODEX_COMMAND,os.X_OK):return False
     package='@openai/codex-'+suffix
     return any((base/package/'vendor'/CODEX_TRIPLES[suffix]/'bin/codex').is_file()
                for base in (CLOUD_APP/'node_modules/@openai/codex/node_modules',CLOUD_APP/'node_modules'))
@@ -906,13 +844,16 @@ def codex_check(env):
     probe['launcher']=out;probe['top']=package_version('@openai/codex')
     return probe,''
 
-def latest_codex():
-    sdk=npm_latest('@openai/codex-sdk')
-    sdk_version=str(sdk['version']);codex_version=str((sdk.get('dependencies') or {}).get('@openai/codex') or '')
-    # codex-sdk 目前写死配套的 Codex 确切版本；万一以后改成范围（如 ^0.180.0），就取 npm 上 Codex 的最新版
-    if not re.fullmatch(r'\d+\.\d+\.\d+',codex_version):codex_version=str(npm_latest('@openai/codex')['version'])
-    log('npm 上的最新版：codex-sdk '+sdk_version+'，配套 Codex '+codex_version+'。')
-    return sdk_version,codex_version
+def codex_target_versions():
+    """不把已适配的服务自动换成未经验证的新 SDK，也绝不降级更新的自管安装。"""
+    sdk=package_version('@openai/codex-sdk')
+    cli=package_version('@openai/codex')
+    target=version_key(CODEX_ADAPTER_VERSION)
+    if max(version_key(sdk),version_key(cli))>target:
+        log('保留已有更新版本：codex-sdk '+(sdk or '?')+'，Codex '+(cli or '?')+'。此版本尚未验证，原生目标和自定义上下文可能不可用。')
+        return sdk or cli,cli or sdk
+    log('当前 SmartRouter 已验证的 Codex 和 SDK 版本：'+CODEX_ADAPTER_VERSION+'。')
+    return CODEX_ADAPTER_VERSION,CODEX_ADAPTER_VERSION
 
 def finish_codex(env):
     """放好 /usr/local/bin/codex，并实际运行一次；不能用就报错，不让部署显示成功。"""
@@ -924,17 +865,19 @@ def finish_codex(env):
 CODEX_LOGIN_HINT='在服务器上以工作用户运行 codex login 登录（远程桌面的终端里运行会自动打开浏览器；只有 SSH 终端时用 codex login --device-auth）'
 
 def setup_codex(options):
-    """部署模块"安装 Codex"：能正常运行就跳过（升级交给维护模块）；没装或坏了就直接装 npm 上的最新版。"""
+    """按管理员明确选择升级匹配的 CLI 和 SDK，不改变模型清单与用户的登录状态。"""
     env=codex_env()
     current=package_version('@openai/codex');current_sdk=package_version('@openai/codex-sdk')
     probe,reason=codex_check(env)
-    if probe:
-        log(finish_codex(env)+' 已安装且能正常运行，跳过。升级请到维护模块"检查并更新 GPT 模型"。')
+    sdk_version,codex_version=codex_target_versions()
+    newer=version_key(codex_version)>version_key(current) or version_key(sdk_version)>version_key(current_sdk)
+    if probe and codex_installed() and not newer:
+        log(finish_codex(env)+' 已安装且能正常运行，跳过。')
     else:
         # 新服务器上 CloudCLI 自带的 Codex 没有平台程序（安装 CloudCLI 时特意不装），这是正常情况，不说成"不能运行"
-        if codex_installed():log('Codex '+(current or '')+' 不能正常运行（'+reason+'），重新安装 npm 上的最新版…')
-        else:log('还没有安装 Codex，安装 npm 上的最新版…')
-        sdk_version,codex_version=latest_codex()
+        if probe and newer:log('正在更新配套的 Codex 和 SDK…')
+        elif codex_installed():log('Codex '+(current or '')+' 不能正常运行（'+reason+'），按兼容版本重新安装…')
+        else:log('还没有安装 Codex，安装已验证的配套版本…')
         upgrade_codex(sdk_version,codex_version,env)
         # CloudCLI 已载入的 codex-sdk 换了版本，要重启才用得上；版本没变（只是补装）就不打断对话
         if (current,current_sdk)!=(codex_version,sdk_version) and active('safe-code-cloudcli'):restart_cloud()
@@ -951,7 +894,17 @@ def codex_package_json(sdk_version,codex_version):
     # 平台包交给 @openai/codex 自己按别名解析，不写 override（写了 npm 找不到别名版本会静默跳过）
     for name in list(deps):
         if re.fullmatch(r'@openai/codex-(linux|darwin|win32)-.+',name):del deps[name]
-    package['overrides']={**(package.get('overrides') or {}),'@openai/codex':codex_version,'@openai/codex-sdk':sdk_version}
+    # npm refuses an override that differs from a direct dependency (EOVERRIDE).
+    # Older deployments may have installed either package directly.
+    overrides=package.setdefault('overrides',{})
+    for name,target in (('@openai/codex',codex_version),('@openai/codex-sdk',sdk_version)):
+        for section in (deps,overrides):
+            if name not in section or section[name]==target:continue
+            current=section[name]
+            if not isinstance(current,str) or not re.fullmatch(r'[~^]?\d+\.\d+\.\d+',current) or version_key(current.lstrip('~^'))>version_key(target):
+                raise RuntimeError(name+' 使用自定义或更新的依赖配置，未覆盖。请先核对 CloudCLI 的 package.json。')
+        if name in deps:deps[name]=target
+        overrides[name]=target
     return package
 
 def npm_install(env):
@@ -960,13 +913,7 @@ def npm_install(env):
 def restart_cloud():
     log('正在重启 CloudCLI，让新的 Codex 生效…')
     run(['systemctl','restart','safe-code-cloudcli'])
-    for _ in range(30):
-        time.sleep(1)
-        try:
-            code,_=cloud_request('status',timeout=5)
-            if code==200 and active('safe-code-cloudcli'):return
-        except Exception:pass
-    raise RuntimeError('CloudCLI 重启后网页接口没有响应，请在维护模块查看服务状态。')
+    wait_cloud_ready()
 
 def upgrade_codex(sdk_version,codex_version,env):
     if shutil.disk_usage(str(CLOUD_APP)).free<1536*2**20:
@@ -1021,6 +968,7 @@ const call=(method,params)=>new Promise((ok,fail)=>{const id=next++;wait.set(id,
   if(!account||!account.account)return out({login:false});
   const models=[];let cursor;
   for(let i=0;i<20;i++){const r=await call('model/list',cursor?{cursor}:{});models.push(...(r.data||[]));cursor=r.nextCursor;if(!cursor)break;}
+  if(cursor)throw new Error('模型清单分页未完成，未改动原有清单');
   out({login:true,models:models.filter((m)=>!m.hidden).map((m)=>({id:m.model||m.id,name:m.displayName||m.model||m.id,isDefault:!!m.isDefault,
     efforts:(m.supportedReasoningEfforts||[]).map((e)=>e&&e.reasoningEffort).filter((e)=>typeof e==='string'&&e),defaultEffort:m.defaultReasoningEffort||null}))});
 })().catch((e)=>out({error:String(e.message)}));
@@ -1039,14 +987,22 @@ if not {'provider','model_id','model_name','sort_order','effort_values','effort_
 os.umask(0o077)
 backup=sqlite3.connect(str(db.with_name('auth.db.before-gpt-models')));connection.backup(backup);backup.close()
 connection.execute('BEGIN IMMEDIATE')
-existing={row[0]:row[1] for row in connection.execute("SELECT model_id,effort_default FROM provider_models WHERE provider='codex'")}
+def rows():
+    return {r[0]:list(r[1:]) for r in connection.execute("SELECT model_id,model_name,effort_values,effort_default FROM provider_models WHERE provider='codex'")}
+before=rows()
+# 同名不等于同一条记录。只修改本工具创建、且名称和推理选项仍与写入时一致的行。
+previous=request.get('managedRows') or {}
+managed={mid for mid in managed if mid in before and previous.get(mid)==before[mid]}
+existing={mid:data[-1] for mid,data in before.items()}
 added=[];updated=[]
 for order,model in enumerate(models):
     efforts=model['efforts'];old=existing.get(model['id'],'')
     # 默认推理强度：保留已有的选择，否则用 medium，再否则用 Codex 的默认
     default=old if old in efforts else 'medium' if 'medium' in efforts else model['defaultEffort'] if model['defaultEffort'] in efforts else None
     values=json.dumps(efforts) if efforts else None
-    if model['id'] in existing:
+    if model['id'] in existing and model['id'] not in managed:
+        connection.execute("UPDATE provider_models SET sort_order=? WHERE provider='codex' AND model_id=?",(order,model['id']))
+    elif model['id'] in existing:
         connection.execute("UPDATE provider_models SET model_name=?,sort_order=?,effort_values=?,effort_default=?,updated_at=CURRENT_TIMESTAMP WHERE provider='codex' AND model_id=?",(model['name'],order,values,default,model['id']));updated.append(model['id'])
     else:
         connection.execute("INSERT INTO provider_models(provider,model_id,model_name,sort_order,effort_values,effort_default) VALUES('codex',?,?,?,?,?)",(model['id'],model['name'],order,values,default));added.append(model['id'])
@@ -1061,8 +1017,9 @@ for model_id in removed:
 for offset,model_id in enumerate(kept):
     connection.execute("UPDATE provider_models SET sort_order=? WHERE provider='codex' AND model_id=?",(len(models)+offset,model_id))
 connection.execute("INSERT INTO app_config(key,value) VALUES('provider_models_custom_only:codex','true') ON CONFLICT(key) DO UPDATE SET value='true'")
+managed_rows={k:v for k,v in rows().items() if k in added or k in updated}
 connection.commit()
-print(json.dumps({'added':added,'updated':updated,'removed':removed,'kept':kept}))
+print(json.dumps({'added':added,'updated':updated,'removed':removed,'kept':kept,'managedRows':managed_rows}))
 """
 
 def as_work_user(args,stdin=None,timeout=180):
@@ -1076,19 +1033,19 @@ def codex_state():
     except Exception:return {}
 
 def setup_codex_models(options):
-    """维护模块"检查并更新 GPT 模型"：有新版就升级 Codex（会重启 CloudCLI），再按已登录账号能用的模型更新清单。"""
+    """维护模块"检查并更新 GPT 模型"：升级至已验证的 Codex（需要时重启 CloudCLI），再按已登录账号能用的模型更新清单。"""
     env=codex_env()
     current=package_version('@openai/codex');current_sdk=package_version('@openai/codex-sdk')
     log('CloudCLI '+(package_version('@cloudcli-ai/cloudcli') or '?')+' 里的 Codex：'+(current or '未安装')+'（codex-sdk '+(current_sdk or '未安装')+'）。')
     probe,reason=codex_check(env)
     if not probe and not codex_installed():raise RuntimeError('这台服务器还没装好 Codex（'+reason+'），请先在部署模块运行"安装 Codex"。')
-    sdk_version,codex_version=latest_codex()
+    sdk_version,codex_version=codex_target_versions()
     if version_key(codex_version)>version_key(current) or version_key(sdk_version)>version_key(current_sdk):
         upgrade_codex(sdk_version,codex_version,env);restart_cloud()
     elif not probe:
         log('Codex 不能正常运行（'+reason+'），重新安装 '+codex_version+'…')
-        upgrade_codex(sdk_version,codex_version,env)
-    else:log('Codex 已是最新，不用升级，CloudCLI 不重启。')
+        upgrade_codex(sdk_version,codex_version,env);restart_cloud()
+    else:log('保留当前 Codex 版本，CloudCLI 不重启。')
     finish_codex(env)
     log('正在向 OpenAI 查询这台服务器上的 Codex 账号可用的模型…')
     listed=as_work_user(['node','-e',CODEX_MODEL_LIST,str(CLOUD_APP/'node_modules/@openai/codex/bin/codex.js')],timeout=150)
@@ -1096,18 +1053,27 @@ def setup_codex_models(options):
     except Exception:raise RuntimeError('查询模型清单失败：'+((listed.stderr or listed.stdout).strip()[-300:] or '没有输出'))
     if answer.get('error'):raise RuntimeError('查询模型清单失败：'+answer['error'][:300])
     if not answer.get('login'):
+        if options.get('deferLogin') is True:
+            log('Codex 安装已完成。请先'+CODEX_LOGIN_HINT+'，再更新模型清单。')
+            return
         raise RuntimeError('服务器上的 Codex 还没登录，拿不到模型清单。请先'+CODEX_LOGIN_HINT+'，再运行这一步。')
-    models=[m for m in answer.get('models') or [] if isinstance(m.get('id'),str) and m['id'] and not re.search(r'\s',m['id'])]
+    models=answer.get('models') or []
+    if not isinstance(models,list) or any(not isinstance(m,dict) or not isinstance(m.get('id'),str) or not m['id'] or re.search(r'\s',m['id']) for m in models):
+        raise RuntimeError('Codex 返回的模型无效，未修改模型清单。')
+    if len({m['id'] for m in models})!=len(models):
+        raise RuntimeError('Codex 返回了重复的模型，未修改模型清单。')
     if not models:raise RuntimeError('Codex 没有返回可用的模型，未修改模型清单。')
     models.sort(key=lambda m:not m.get('isDefault'))  # Codex 的默认模型放第一个，CloudCLI 把第一个当默认
     state=codex_state()
-    written=as_work_user(['python3','-I','-c',CODEX_MODELS_DB],stdin=json.dumps({'models':models,'managed':state.get('models') or []}),timeout=60)
+    written=as_work_user(['python3','-I','-c',CODEX_MODELS_DB],stdin=json.dumps({'models':models,'managed':state.get('managed') or [],'managedRows':state.get('managedRows') or {}}),timeout=60)
     if written.returncode:
         detail=(written.stderr or written.stdout or '').strip().splitlines()
         message=detail[-1] if detail else '写入失败'
         raise RuntimeError('更新模型清单失败：'+(message[len('ValueError: '):] if message.startswith('ValueError: ') else message)[:300])
     change=json.loads(written.stdout.strip().splitlines()[-1])
-    write(CODEX_STATE,json.dumps({'codexVersion':package_version('@openai/codex'),'models':[m['id'] for m in models],'at':int(time.time()*1000)}),0o600)
+    owned=change.get('managedRows') or {}
+    write(CODEX_STATE,json.dumps({'codexVersion':package_version('@openai/codex'),'models':[m['id'] for m in models],
+          'managed':list(owned),'managedRows':owned,'at':int(time.time()*1000)}),0o600)
     log('模型清单（共 '+str(len(models))+' 个，默认 '+models[0]['id']+'）：'+'、'.join(m['id'] for m in models)+'。')
     if change['added']:log('新增：'+'、'.join(change['added'])+'。')
     if change['removed']:log('Codex 不再提供，已移除：'+'、'.join(change['removed'])+'（用着它们的对话改用 '+models[0]['id']+'）。')
@@ -1124,17 +1090,18 @@ def cloud_request(path,body=None,timeout=15):
         try:return error.code,json.loads(error.read() or b'{}')
         except ValueError:return error.code,{}
 
-def setup_cloud_account():
-    """CloudCLI 只有一个网页账户。还没有时自动创建（用户名=工作用户名，密码随机），保存在 root 可读的状态文件里，
-    管理端维护模块显示、网关安装时自动使用。已有账户（用户自己建过）就不动。返回新建的用户名。"""
-    status=None
-    for _ in range(30):
+def wait_cloud_ready():
+    for _ in range(45):
         try:
-            code,status=cloud_request('status',timeout=5)
-            if code==200:break
-        except Exception:pass
+            code,status=cloud_request('status',timeout=3)
+            if code==200 and isinstance(status,dict) and 'needsSetup' in status and active('safe-code-cloudcli'):return status
+        except (OSError,ValueError):pass
         time.sleep(1)
-    else:raise RuntimeError('CloudCLI 启动后网页接口没有响应，请稍后在部署模块重试。')
+    raise RuntimeError('CloudCLI 启动后网页接口没有响应，请检查服务状态后重试。')
+
+def setup_cloud_account(status=None):
+    # 已有网页账户保持原样。首次创建时凭证仅写入 root 可读的状态文件。
+    if status is None:status=wait_cloud_ready()
     if not status.get('needsSetup'):return None
     name=account()['username']
     if len(name)<3:name=name+'-cloud'
@@ -1149,15 +1116,6 @@ def setup_cloud_account():
     return name
 
 
-# A small companion to the installed CloudCLI frontend. Reuse its normal refresh
-# event instead of reloading the page or fabricating a session. Only /ws is used;
-# terminal sockets and streamed model messages are left alone.
-
-
-# Use the installed Safe Code module under the work account so the same private-file and
-# credential checks apply. Print only the outcome and the verified web login over SSH.
-
-
 def start_job(request):
     operation=request.get('op')
     if operation not in LONG_OPERATIONS:raise RuntimeError('此操作不能作为后台安装任务。')
@@ -1165,7 +1123,7 @@ def start_job(request):
     request={**request,'background':False,'jobId':job}
     write(directory/'request.json',json.dumps(request),0o600)
     write(directory/'metadata.json',json.dumps({'jobId':job,'operation':operation,'created':time.time()}),0o600)
-    for name in ['agent.py','network.py']:
+    for name in ['agent.py','network.py',*(p.name for p in CLOUD_SCRIPTS)]:
         shutil.copy2(Path(__file__).parent/name,directory/name);(directory/name).chmod(0o600)
     write(directory/'output.log','',0o600)
     run(['systemd-run','--quiet','--collect','--unit=safe-code-job-'+job,'--property=Type=exec','--property=StandardOutput=append:'+str(directory/'output.log'),'--property=StandardError=append:'+str(directory/'output.log'),'/usr/bin/python3','-u',str(directory/'agent.py'),str(directory/'request.json')])
@@ -1291,10 +1249,10 @@ def main():
             if op=='ip_commit':result(network.commit(options['token']));return
             if op=='ip_rollback':result(network.rollback(options['token']));return
             raise RuntimeError('未知网络操作。')
-        mapping={'account':setup_account,'localization':setup_locale,'desktop':setup_desktop,'chrome':setup_chrome,'input':setup_input,'input_remove':remove_input,'claude':setup_claude,'claude_update':setup_claude_update,'cloud':setup_cloud,'codex':setup_codex,'codex_models':setup_codex_models,'agy':setup_agy}
+        mapping={'account':setup_account,'localization':setup_locale,'desktop':setup_desktop,'chrome':setup_chrome,'input':setup_input,'input_remove':remove_input,'cloud':setup_cloud,'codex':setup_codex,'codex_models':setup_codex_models}
         if op not in mapping:raise RuntimeError('未知部署操作。')
         log('开始部署：'+op)
-        if (op=='account' and not read_config()) or op in ['localization','desktop','chrome','input','claude','cloud']:
+        if (op=='account' and not read_config()) or op in ['localization','desktop','chrome','input','cloud']:
             prepare_system()
         mapping[op](options)
         result(inspect())

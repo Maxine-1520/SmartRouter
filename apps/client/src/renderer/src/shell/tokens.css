@@ -1,0 +1,38 @@
+:root, :root[data-theme='light'] {
+  color-scheme:light;
+  --bg:#fff; --sidebar:#fcfcfc; --chrome:#f7f7f7; --panel:#fff; --surface:#fff;
+  --text:#171717; --text-2:#606060; --text-3:#818181; --rail-icon:#595959; --label:#2d2d2d;
+  --border:#e2e2e2; --hairline:rgba(0,0,0,.065); --hover:rgba(0,0,0,.043); --active:rgba(0,0,0,.065);
+  --accent:#0969da; --accent-soft:#eaf3ff; --green:#12805c; --danger:#c53537; --warning:#a46400;
+  --avatar:#e7e7e7; --bubble:#f3f3f3; --code:#f7f7f8; --soft:#f5f5f5;
+  --code-keyword:#8956a3; --code-string:#177147; --code-number:#98590b; --code-function:#0e63bb; --code-comment:#757575;
+  --shadow:0 10px 36px rgba(0,0,0,.09), 0 1px 6px rgba(0,0,0,.055);
+  --font-size-base:15px; --font-size-code:13px; --font-family-code:'Cascadia Code','SFMono-Regular',Consolas,Menlo,monospace;
+  --font-ui:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+}
+:root[data-theme='dark'] {
+  color-scheme:dark;
+  --bg:#212121; --sidebar:#181818; --chrome:#141414; --panel:#2d2d2d; --surface:#2b2b2b;
+  --text:#f3f3f3; --text-2:#b8b8b8; --text-3:#989898; --rail-icon:#c9c9c9; --label:#e1e1e1;
+  --border:#414141; --hairline:rgba(255,255,255,.075); --hover:rgba(255,255,255,.065); --active:rgba(255,255,255,.1);
+  --accent:#78b5ff; --accent-soft:#23364d; --green:#52c698; --danger:#ff8985; --warning:#edb65c;
+  --avatar:#393939; --bubble:#303030; --code:#181818; --soft:#2c2c2c;
+  --code-keyword:#cc99ee; --code-string:#95cd9d; --code-number:#ffca8b; --code-function:#91c3ff; --code-comment:#9b9b9b;
+  --shadow:0 8px 30px rgba(0,0,0,.35),0 2px 8px rgba(0,0,0,.17);
+}
+html, body, #root, #root > .ant-app { height:100%; margin:0; overflow:hidden; }
+body, #root .ant-app { font-family:var(--font-ui); -webkit-font-smoothing:antialiased; background:var(--bg); color:var(--text); }
+::selection { background:color-mix(in srgb,var(--accent) 23%, transparent); }
+::-webkit-scrollbar { width:10px; height:10px; }
+::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--text) 17%,transparent); border:2px solid transparent; background-clip:padding-box; border-radius:100px; min-height:32px; }
+::-webkit-scrollbar-thumb:hover { background-color:color-mix(in srgb,var(--text) 33%,transparent); }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background:transparent; }
+:where(.st-app) :where(button:not(.ant-btn)) { font:inherit; color:inherit; border:0; padding:0; background:none; cursor:pointer; }
+.ant-app .ant-btn, .ant-modal .ant-btn, .ant-popover .ant-btn { font-weight:500; box-shadow:none; }
+.ant-app .ant-btn-primary:not(:disabled):not(.ant-btn-dangerous), .ant-modal .ant-btn-primary:not(:disabled):not(.ant-btn-dangerous),
+.ant-popover .ant-btn-primary:not(:disabled):not(.ant-btn-dangerous) { background:var(--text); color:var(--bg); border-color:transparent; }
+.ant-modal .ant-btn-primary:not(:disabled):hover, .ant-app .ant-btn-primary:not(:disabled):hover { opacity:.83; }
+.ant-modal .ant-modal-container { border:1px solid var(--hairline); }
+.ant-modal .ant-modal-title { font-size:17px; font-weight:600; }
+.ant-tooltip .ant-tooltip-inner, .ant-tooltip .ant-tooltip-container { font-size:12px; border-radius:8px; }
+.ant-message { top:42px!important; }

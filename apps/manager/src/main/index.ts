@@ -12,8 +12,10 @@ let fleet: Fleet | undefined;
 let window: BrowserWindow | undefined;
 
 // 中文名时期（SmartRouter管理端）的数据目录照旧用；更早改名前（claudefans）保存的服务器与指纹复制过来
-keepLegacyDataDir('SmartRouter管理端');
-migrateUserData('claudefans', 'servers.json');
+if (!app.commandLine.hasSwitch('user-data-dir')) {
+  keepLegacyDataDir('SmartRouter管理端');
+  migrateUserData('claudefans', 'servers.json');
+}
 
 if (!app.requestSingleInstanceLock()) {
   // 两个实例同时写配置、同时连接同一批服务器会互相干扰。
@@ -91,7 +93,7 @@ async function start() {
   handle('ops:job', (id: string) => ops.job(id));
   handle('ops:deploy', (id: string, step: DeployStep, options?: Record<string, unknown>) => ops.deploy(id, step, options));
   handle('ops:deployAll', (id: string, steps: Array<{ step: DeployStep; options?: Record<string, unknown> }>) => ops.deployAll(id, steps));
-  handle('ops:changeAccount', (id: string, options: { username?: string; password?: string; hostname?: string }) => ops.changeAccount(id, options));
+  handle('ops:changeAccount', (id: string, options: { username?: string; password?: string; hostname?: string; replaceUsername?: string }) => ops.changeAccount(id, options));
   handle('ops:rdp', (id: string) => ops.rdp(id));
   handle('ops:openCloud', (id: string) => ops.openCloud(id));
   handle('ops:cloudLogin', (id: string) => ops.cloudLogin(id));

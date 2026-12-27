@@ -1,89 +1,60 @@
-// 移植自 smarttree（src/renderer/src/components/UsageRing.tsx）：输入栏里的上下文小圆环，数字放在提示里；
-// 空闲时点一下等于发送 /compact 压缩对话。
-// 手机上没有悬停：第一次点弹出说明，说明开着时再点一次才压缩，点别处收起说明。
-import { Spin, Tooltip } from 'antd';
-import { useEffect, useRef, useState } from 'react';
+import { Popover } from 'antd';
+import { CircleAlert, Minimize2, SlidersHorizontal } from 'lucide-react';
+import { useState } from 'react';
+import { useModelContext } from '../context/ContextPolicy';
+import { usageDetails } from '../context/limits';
+import '../context/context.css';
 
-const SIZE = 18;
-const STROKE = 2;
-const RADIUS = (SIZE - STROKE) / 2;
-const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
-/** 超过这个比例圆环变红：快到上限，Claude 会自动压缩 */
-const WARN_RATIO = 0.85;
+const radius = 6.5;
+const circumference = 2 * Math.PI * radius;
+const number = (n: number) => n.toLocaleString('en-US');
 
-export function UsageRing({ used, limit, onCompact, compacting, note }: { used: number; limit: number; onCompact?: () => void; compacting?: boolean; note?: string }) {
-  const mobile = window.claudefans.platform === 'mobile';
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (!mobile || !open) return;
-    const away = (e: PointerEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener('pointerdown', away, true);
-    return () => document.removeEventListener('pointerdown', away, true);
-  }, [mobile, open]);
-  const tap = () => {
-    if (!open) return setOpen(true);
-    setOpen(false);
-    onCompact?.();
+export function UsageRing({ used, limit, note, model, compact }: {
+  used?: number; limit?: number; note?: string; model?: string; compact?: () => void;
+}) {
+  const { active, saved, open } = useModelContext(model);
+  const [visible,setVisible] = useState(false);
+  const stats = used != null && limit != null ? usageDetails(used,limit) : undefined;
+  if (!stats && !saved) return null;
+  const suspended = saved && !active;
+  const ratio = stats?.ratio ?? 0;
+  const ink = ratio >= .9 ? 'var(--danger)' : ratio >= .75 ? 'var(--warning)' : 'var(--text-2)';
+  const description = stats ? `已用 ${stats.percent}% 上下文，剩余约 ${stats.remaining} tokens` : '上下文设置';
+  const configure = () => {
+    setVisible(false);
+    open?.({ model, sample:stats && { used:stats.tokens, limit:stats.size } });
   };
-  const tokens = Math.max(0, Math.round(used));
-  const bounded = limit > 0;
-  const percent = bounded ? Math.round((tokens / limit) * 100) : 0;
-  const ratio = bounded ? Math.min(1, tokens / limit) : 0;
-  const color = bounded && ratio >= WARN_RATIO ? '#d1604a' : 'var(--text-3)';
-  const title = (
-    <div style={{ fontSize: 12, lineHeight: 1.65 }}>
-      <div>上下文已用约 {tokens.toLocaleString()} tokens</div>
-      <div>{bounded ? `上限 ${limit.toLocaleString()} tokens（${percent}%）` : '上限未知'}</div>
-      {bounded && <div>剩余约 {Math.max(0, limit - tokens).toLocaleString()} tokens</div>}
-      {note && <div>{note}</div>}
-      {onCompact && <div>{compacting ? '正在压缩对话…' : mobile ? '再点一次圆环立即压缩对话（/compact）' : '点击立即压缩对话（/compact）'}</div>}
-    </div>
-  );
-  const label = `上下文已用约 ${tokens} tokens${bounded ? `，上限 ${limit}，占 ${percent}%` : ''}${onCompact ? '；按下可压缩对话' : ''}`;
-  const ring = (
-    <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} aria-hidden="true">
-      <circle cx={SIZE / 2} cy={SIZE / 2} r={RADIUS} fill="none" stroke="var(--border)" strokeWidth={STROKE} />
-      {bounded && (
-        <circle
-          cx={SIZE / 2}
-          cy={SIZE / 2}
-          r={RADIUS}
-          fill="none"
-          stroke={color}
-          strokeWidth={STROKE}
-          strokeLinecap="round"
-          strokeDasharray={`${CIRCUMFERENCE * ratio} ${CIRCUMFERENCE}`}
-          transform={`rotate(-90 ${SIZE / 2} ${SIZE / 2})`}
-          style={{ transition: 'stroke-dasharray 240ms ease, stroke 240ms ease' }}
-        />
-      )}
-    </svg>
-  );
-  if (mobile) {
-    return (
-      <Tooltip title={title} placement="topRight" open={open} trigger={[]}>
-        <span ref={box} style={{ display: 'inline-flex' }}>
-          <button type="button" className="usage-ring usage-ring-button" aria-label={label} disabled={compacting} onClick={tap}>
-            {compacting ? <Spin size="small" /> : ring}
-          </button>
-        </span>
-      </Tooltip>
-    );
-  }
-  return (
-    <Tooltip title={title} placement="topRight">
-      {onCompact ? (
-        <button type="button" className="usage-ring usage-ring-button" aria-label={label} disabled={compacting} onClick={onCompact}>
-          {compacting ? <Spin size="small" /> : ring}
-        </button>
-      ) : (
-        <span className="usage-ring" tabIndex={0} aria-label={label}>
-          {ring}
-        </span>
-      )}
-    </Tooltip>
-  );
+  return <Popover arrow={false} placement="topRight" trigger={['hover', 'focus']} mouseEnterDelay={0.24} mouseLeaveDelay={0.15}
+    open={visible} onOpenChange={setVisible} classNames={{ root:'ctx-popover' }}
+    content={<div className="ctx-detail">
+      <div className="ctx-caption"><strong>上下文窗口</strong>{stats && <span>{stats.percent}% 已使用</span>}</div>
+      {stats ? <>
+        <div className="ctx-meter"><i style={{width:ratio*100+'%',background:ink}}/></div>
+        <div className="ctx-caption"><span>{number(stats.tokens)} / {number(stats.size)} tokens</span></div>
+        <div className="ctx-detail-note">剩余约 {number(stats.remaining)} tokens</div>
+        <div className="ctx-detail-note">本对话最近一次回报</div>
+        {active?.modelAutoCompactTokenLimit
+          ? <div className="ctx-detail-note">自动压缩阈值设为 {number(active.modelAutoCompactTokenLimit)} tokens</div>
+          : note && <div className="ctx-detail-note">{note}</div>}
+      </> : <div className="ctx-detail-note">等待 Codex 回报本轮用量</div>}
+      {suspended && <div className="ctx-issue">当前连接未启用自定义窗口，发送时使用服务器默认值。</div>}
+      {active && <div className="ctx-detail-note">当前模型已设置自定义参数</div>}
+      {stats && compact && <button type="button" className="ctx-action" onClick={() => { setVisible(false); compact(); }}>
+        <Minimize2 size={14}/>压缩上下文
+      </button>}
+      {open && <button type="button" className="ctx-action" onClick={configure}><SlidersHorizontal size={14}/>模型与上下文</button>}
+    </div>}>
+    <button type="button" className="usage-ring usage-ring-button" aria-label={description + (suspended ? '，自定义设置已暂停' : '')}
+      onClick={open ? configure : () => setVisible(true)} onKeyDown={(e) => {
+        if (e.key === 'Escape' && visible) { e.preventDefault(); e.stopPropagation(); setVisible(false); }
+      }} onBlur={(e) => { if (!(e.relatedTarget as Element | null)?.closest?.('.ctx-popover')) setVisible(false); }}>
+      {suspended ? <CircleAlert color="var(--warning)" size={16}/> : <svg width={17} height={17} viewBox="0 0 17 17" aria-hidden="true">
+        <circle cx={8.5} cy={8.5} r={radius} fill="none" stroke="var(--border)" strokeWidth={1.8} />
+        {stats && <circle cx={8.5} cy={8.5} r={radius} fill="none" stroke={ink}
+          strokeWidth={1.8} strokeLinecap={ratio ? 'round' : 'butt'} strokeDasharray={circumference}
+          strokeDashoffset={circumference*(1-ratio)} transform="rotate(-90 8.5 8.5)" className="ctx-gauge"/>}
+        {active && !stats && <circle cx={8.5} cy={8.5} r={2.25} fill="var(--text-2)"/>}
+      </svg>}
+    </button>
+  </Popover>;
 }

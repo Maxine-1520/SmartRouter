@@ -75,9 +75,9 @@ export function watchWindow(win: BrowserWindow, opts: WatchOptions): void {
     lastPrompt = Date.now();
     const buttons = opts.gpu ? ['关闭显卡加速并重启', '继续等待', '打开诊断记录'] : ['重新加载界面', '继续等待', '打开诊断记录'];
     const tail = opts.gpu
-      ? '\n\n如果这台电脑经常这样，多半是显卡驱动与界面的显卡加速不兼容，关闭后一般就正常了（以后可以在“设置 → 高级”或托盘菜单里再打开）。'
+      ? '\n\n如果这台电脑经常这样，多半是显卡驱动与界面的显卡加速不兼容，关闭后一般就正常了（以后可以在“设置 → 常规”或托盘菜单里再打开）。'
       : '\n\n显卡加速已经是关闭的。可以重新加载界面试试；如果反复出现，请把诊断记录发给管理员。';
-    const { response } = await dialog.showMessageBox(win, { type: 'warning', title, message: title, detail: detail + tail, buttons, defaultId: 0, cancelId: 1, noLink: true });
+    const { response } = await dialog.showMessageBox(win, { type: 'warning', title, message: title, detail: detail + tail + '\n\n重启或重新加载时，未保存的文件编辑、对话草稿和本机队列可能丢失。', buttons, defaultId: 1, cancelId: 1, noLink: true });
     if (response === 0) {
       diagLog(opts.gpu ? '用户选择：关闭显卡加速并重启' : '用户选择：重新加载界面');
       if (opts.gpu) opts.disableGpuAndRelaunch();

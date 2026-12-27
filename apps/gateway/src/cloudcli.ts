@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import { codexContextError, hasCodexContext } from '../../../packages/core/src/codexContext.js';
 
 export class UpstreamError extends Error {
   constructor(
@@ -8,6 +9,28 @@ export class UpstreamError extends Error {
   ) {
     super(message);
   }
+}
+
+export interface CodexStatus {
+  installedVersion?: unknown;
+  installed?: boolean;
+  authenticated?: boolean;
+  smartRouterContext?: unknown;
+  smartRouterGoals?: unknown;
+  smartRouterTurn?: unknown;
+}
+
+export function supportsNativeTurns(status: CodexStatus | null): boolean {
+  return status?.installed === true && status.authenticated === true &&
+    status.installedVersion === '0.180.0' && status.smartRouterTurn === 1;
+}
+
+export function supportsCodexContext(status: CodexStatus | null): boolean {
+  return status?.installed === true && status.authenticated === true && status.smartRouterContext === 1;
+}
+
+export function supportsCodexGoals(status: CodexStatus | null): boolean {
+  return status?.installed === true && status.authenticated === true && status.smartRouterGoals === 1;
 }
 
 export interface CloudCliOptions {
@@ -23,6 +46,8 @@ export interface CloudCliOptions {
  */
 export class CloudCli {
   private token: string | undefined;
+  private turnReady = false;
+  get nativeTurns() { return this.turnReady; }
   private login: Promise<string> | undefined;
 
   constructor(private readonly opts: CloudCliOptions) {}
@@ -106,11 +131,11 @@ export class CloudCli {
    * CloudCLI 自带的对话全文搜索（ripgrep）。接口以 SSE 逐个项目推送结果，这里读到 done 为止，
    * 最多等 20 秒；超时则返回已收到的部分。
    */
-  async searchSessions(query: string, limit = 100, retried = false): Promise<Array<{ projectId?: string | null; projectName?: string; sessions?: Array<{ sessionId?: unknown; matches?: unknown }> }>> {
+  async searchSessions(query: string, limit = 100, retried = false): Promise<Array<{ projectId?: string | null; projectName?: string; sessions?: Array<{ sessionId?: unknown; provider?: unknown; matches?: unknown }> }>> {
     const token = await this.authenticate();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20_000);
-    const results: Array<{ projectId?: string | null; projectName?: string; sessions?: Array<{ sessionId?: unknown; matches?: unknown }> }> = [];
+    const results: Array<{ projectId?: string | null; projectName?: string; sessions?: Array<{ sessionId?: unknown; provider?: unknown; matches?: unknown }> }> = [];
     try {
       const response = await fetch(`${this.opts.baseUrl}/api/providers/search/sessions?q=${encodeURIComponent(query)}&limit=${limit}`, {
         headers: { authorization: 'Bearer ' + token, accept: 'text/event-stream' },
@@ -158,6 +183,37 @@ export class CloudCli {
   async data<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
     const result = await this.request<{ data?: T } & T>(method, path, body);
     return (result && typeof result === 'object' && 'data' in result ? result.data : result) as T;
+  }
+
+  async codexStatus(): Promise<CodexStatus | null> {
+    const status = await this.data<CodexStatus>('GET', '/api/providers/codex/auth/status').catch(() => null);
+    this.turnReady = supportsNativeTurns(status);
+    return status;
+  }
+
+  /** 不能仅凭网关版本宣布支持。只有实际加载适配器的 CloudCLI 才会回报协议版本。 */
+  async checkCodexOptions(raw: unknown, goal = false): Promise<void> {
+    const options = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+    const context = hasCodexContext(options);
+    if (!context && !goal) return;
+    const error = codexContextError(options);
+    if (error) throw new UpstreamError(400, error, 'INVALID_CONTEXT_WINDOW');
+    const status = await this.codexStatus();
+    if (goal && !supportsCodexGoals(status)) throw new UpstreamError(409, '服务器尚不支持创建原生目标，请更新 CloudCLI 和 Codex', 'GOALS_UNAVAILABLE');
+    if (!context) return;
+    if (!supportsCodexContext(status)) {
+      throw new UpstreamError(409, '服务器暂不支持自定义上下文，请恢复默认值或更新 CloudCLI 和 Codex', 'CONTEXT_WINDOW_UNAVAILABLE');
+    }
+    await this.checkCodexModel(options.model);
+  }
+
+  async checkCodexModel(model: unknown) {
+    // 编辑会在调用 SDK 前截断原会话，必须提前拒绝失效的模型选择。
+    const catalog = await this.data<{ provider?: unknown; models?: { OPTIONS?: Array<{ value?: unknown }> } }>('GET', '/api/providers/codex/models');
+    if ((catalog?.provider !== undefined && catalog.provider !== 'codex') ||
+        !Array.isArray(catalog?.models?.OPTIONS) || !catalog.models.OPTIONS.some(row => row?.value === model)) {
+      throw new UpstreamError(409, '当前模型已不可用，请重新选择模型', 'CONTEXT_MODEL_UNAVAILABLE');
+    }
   }
 
   async openSocket(): Promise<WebSocket> {

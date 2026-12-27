@@ -47,8 +47,13 @@ export class GatewayClient extends EventEmitter {
   /** 正在关注的会话 → 已收到的最大序号 */
   private readonly watched = new Map<string, number>();
   private readonly outbox = new Map<string, Outgoing>();
+  // Retain the text only until the steer is delivered or handed off. Completed
+  // IDs survive reconnects so a replayed receipt cannot trigger a second send.
+  private readonly steers = new Map<string, { sessionId: string; content: string; timer?: NodeJS.Timeout }>();
+  private readonly completedSteers = new Set<string>();
   /** 本机 sshd 端口；登记成功后才接受网关的回连数据流 */
   private hostPort: number | undefined;
+  private registrationTimer: NodeJS.Timeout | undefined;
   /** 回连数据流：编号（32 位十六进制）→ 本机 sshd 连接 */
   private readonly streams = new Map<string, Socket>();
 
@@ -183,6 +188,7 @@ export class GatewayClient extends EventEmitter {
 
   /** 丢弃当前连接且不触发重连（先摘掉监听，免得旧连接的 close 再安排一次重连）。 */
   private dropSocket() {
+    this.resetRegistration();
     const ws = this.ws;
     if (!ws) return;
     this.ws = undefined;
@@ -225,7 +231,12 @@ export class GatewayClient extends EventEmitter {
     const dropped = [...this.outbox.values()];
     this.outbox.clear();
     for (const item of dropped) {
+      if (this.steers.has(item.clientMessageId)) this.finishSteer(item.clientMessageId);
       this.emit('frame', { kind: 'cf_canceled', sessionId: item.frame.sessionId, clientMessageId: item.clientMessageId });
+    }
+    for (const [clientMessageId, item] of [...this.steers].reverse()) {
+      this.finishSteer(clientMessageId);
+      this.emit('frame', { kind: 'cf_canceled', sessionId: item.sessionId, clientMessageId });
     }
     if (dropped.length) this.emit('state', this.state());
     const requestId = randomUUID();
@@ -256,6 +267,7 @@ export class GatewayClient extends EventEmitter {
     });
     this.ws = ws;
     let opened = false;
+    let handshakeError: string | undefined;
     ws.on('open', () => {
       opened = true;
       this.lastTraffic = Date.now();
@@ -274,19 +286,25 @@ export class GatewayClient extends EventEmitter {
     ws.on('ping', () => (this.lastTraffic = Date.now()));
     ws.on('pong', () => (this.lastTraffic = Date.now()));
     ws.on('unexpected-response', (_req, res) => {
-      if (res.statusCode === 401) {
-        // Key 被撤销或无效：重试没有意义。
+      // With this listener ws leaves the HTTP request to us. Explicitly end
+      // the failed handshake so a transient HTTP response enters close/backoff.
+      const unauthorized = res.statusCode === 401;
+      handshakeError = unauthorized ? 'Key 无效或已被撤销' : '网关暂时无法连接（HTTP ' + res.statusCode + '）';
+      if (unauthorized) {
         this.running = false;
-        this.setStatus('disconnected', 'Key 无效或已被撤销');
+        this.setStatus('disconnected', handshakeError);
       }
+      res.destroy();
+      ws.terminate();
     });
-    ws.on('error', (error) => (this.lastError = error.message));
+    ws.on('error', (error) => (this.lastError = handshakeError ?? error.message));
     ws.on('close', (code, reason) => {
       clearInterval(this.watchdog);
       // 回连数据流随主连接一起断开
       for (const local of this.streams.values()) local.destroy();
       this.streams.clear();
       if (this.ws !== ws) return;
+      this.resetRegistration();
       this.ws = undefined;
       if (!this.running) return;
       if (code === 4001) {
@@ -326,7 +344,22 @@ export class GatewayClient extends EventEmitter {
     }
     if (frame.kind === 'cf_tunnel_open' && typeof frame.streamId === 'string') return this.openStream(frame.streamId);
     if (frame.kind === 'cf_tunnel_close' && typeof frame.streamId === 'string') return void this.streams.get(frame.streamId)?.end();
-    if (frame.kind === 'cf_host_ready') this.emit('host-ready', frame);
+    if (frame.kind === 'cf_host_ready') {
+      if (!this.registrationTimer) return;
+      clearTimeout(this.registrationTimer);
+      this.registrationTimer = undefined;
+      this.emit('host-ready', frame);
+      return;
+    }
+    // Registration failures have no conversation. Sending them to every chat
+    // would incorrectly mark unrelated running turns as complete.
+    if (frame.kind === 'protocol_error' && !frame.sessionId &&
+        (frame.code === 'HOST_INVALID' || frame.code === 'HOST_FAILED' ||
+          (this.registrationTimer && frame.code === 'PROVIDER_DENIED' && !frame.clientMessageId))) {
+      this.resetRegistration();
+      this.emit('host-failed', typeof frame.error === 'string' ? frame.error : '网关未能登记本机连接');
+      return;
+    }
     const ack = typeof frame.clientMessageId === 'string' ? frame.clientMessageId : undefined;
     // 已派发、排队、重复、被拒都说明网关已收到这条消息，不必再重发。
     if (ack && ['cf_dispatched', 'cf_queued', 'cf_duplicate', 'protocol_error', 'cf_canceled', 'cf_interject_queued'].includes(frame.kind ?? '')) {
@@ -340,16 +373,90 @@ export class GatewayClient extends EventEmitter {
       else if (typeof frame.seq === 'number') this.watched.set(sessionId, frame.seq);
     }
     if (frame.kind === 'cf_pong') return;
-    // 插话没赶上这一轮：网关请本机把它作为下一条普通消息发出（沿用该会话上次的选项）
-    if (frame.kind === 'cf_interject_fallback' && sessionId && typeof frame.content === 'string' && frame.content.trim()) {
-      this.send(sessionId, frame.content, (frame.options && typeof frame.options === 'object' ? frame.options : {}) as SendOptions);
+    if (ack && this.steers.has(ack) && (frame.kind === 'protocol_error' || frame.kind === 'cf_canceled')) this.finishSteer(ack);
+    const receiptSession = sessionId ?? (ack && this.steers.get(ack)?.sessionId);
+    if (receiptSession && ['cf_interject_fallback', 'cf_interject_delivered', 'cf_interject_redirected', 'cf_interject_unconfirmed'].includes(frame.kind ?? '')) {
+      this.steerReceipt(receiptSession, frame);
+      return;
     }
     this.emit('frame', frame);
+    if (sessionId && (frame.kind === 'complete' || (frame.kind === 'chat_subscribed' && !frame.isProcessing))) {
+      // A disconnected device can miss the final receipt. An uncertain message
+      // may be reviewed by the user, but must never be retried automatically.
+      for (const [id, item] of [...this.steers].reverse()) {
+        if (item.sessionId !== sessionId || this.outbox.has(id)) continue;
+        const unresolved = () => {
+          if (!this.steers.has(id)) return;
+          this.finishSteer(id);
+          this.emit('frame', { kind:'cf_interject_unconfirmed', sessionId, clientMessageId:id });
+        };
+        if (frame.aborted) unresolved();
+        else item.timer ??= setTimeout(unresolved, 60_000);
+      }
+    }
+  }
+
+  private finishSteer(id: string) {
+    clearTimeout(this.steers.get(id)?.timer);
+    this.steers.delete(id);
+    this.completedSteers.add(id);
+    while (this.completedSteers.size > 4096) this.completedSteers.delete(this.completedSteers.values().next().value!);
+  }
+
+  private steerReceipt(sessionId: string, frame: Frame) {
+    const raw = Array.isArray(frame.clientMessageIds) ? frame.clientMessageIds : [frame.clientMessageId];
+    const ids = [...new Set(raw.filter((id): id is string => typeof id === 'string' && !!id))];
+    const fresh = ids.filter((id) => !this.completedSteers.has(id) &&
+      (!this.steers.has(id) || this.steers.get(id)?.sessionId === sessionId));
+    if (!fresh.length) return;
+    const originals = fresh.map((id) => this.steers.get(id)?.content);
+    const before = this.outbox.size;
+    for (const id of fresh) {
+      if (this.outbox.get(id)?.frame.type === 'cf.interject') this.outbox.delete(id);
+      this.finishSteer(id);
+    }
+    if (before !== this.outbox.size) this.emit('state', this.state());
+    if (frame.kind !== 'cf_interject_fallback') {
+      this.emit('frame', { ...frame, sessionId, clientMessageIds: fresh });
+      return;
+    }
+    // A multi-device batch may contain text from another device. If the batch
+    // overlaps one already acknowledged, only retry known, unprocessed IDs.
+    const content = originals.every((s) => !!s) ? originals.join('\n\n')
+      : fresh.length === ids.length && typeof frame.content === 'string' ? frame.content.trim() : '';
+    if (!content) {
+      for (const id of fresh.reverse()) this.emit('frame', { kind:'cf_interject_unconfirmed', sessionId, clientMessageId:id });
+      return;
+    }
+    const options = (frame.options && typeof frame.options === 'object' ? frame.options : {}) as SendOptions;
+    const { model, effort, modelContextWindow, modelAutoCompactTokenLimit } = options;
+    const next: SendOptions = { model, effort, modelContextWindow, modelAutoCompactTokenLimit, permissionMode:'acceptEdits' };
+    const fallbackClientMessageId = this.send(sessionId, content, next);
+    this.emit('frame', { ...frame, clientMessageIds:fresh, content, options:next, fallbackClientMessageId });
+  }
+
+  private resetRegistration() {
+    clearTimeout(this.registrationTimer);
+    this.registrationTimer = undefined;
+    this.hostPort = undefined;
+  }
+
+  /** Refresh the server's host key and permissions without resetting the local workspace or outbox. */
+  retryHost() {
+    if (this.status === 'connected') this.connect();
   }
 
   registerHost(host: { port: number; username: string; hostname: string; hostKey: string }) {
+    this.resetRegistration();
+    if (!this.raw({ type: 'cf.host.register', username: host.username, hostname: host.hostname, hostKey: host.hostKey })) {
+      this.emit('host-failed', '连接已中断，请重新连接服务器');
+      return;
+    }
     this.hostPort = host.port;
-    this.raw({ type: 'cf.host.register', username: host.username, hostname: host.hostname, hostKey: host.hostKey });
+    this.registrationTimer = setTimeout(() => {
+      this.resetRegistration();
+      this.emit('host-failed', '等待网关登记本机连接超时，请重试');
+    }, 15_000);
   }
 
   /**
@@ -398,8 +505,9 @@ export class GatewayClient extends EventEmitter {
   }
 
   private resubscribe() {
-    if (!this.watched.size) return;
-    this.raw({ type: 'chat.subscribe', sessions: [...this.watched].map(([sessionId, lastSeq]) => ({ sessionId, lastSeq })) });
+    const sessions = new Map(this.watched);
+    for (const { sessionId } of this.steers.values()) if (!sessions.has(sessionId)) sessions.set(sessionId, 0);
+    if (sessions.size) this.raw({ type: 'chat.subscribe', sessions: [...sessions].map(([sessionId, lastSeq]) => ({ sessionId, lastSeq })) });
   }
 
   /** 关注会话：立即订阅（获取是否运行中、待审批项），重连后自动重新订阅。 */
@@ -413,8 +521,17 @@ export class GatewayClient extends EventEmitter {
   }
 
   send(sessionId: string, content: string, options: SendOptions): string {
+    return this.submit(sessionId, content, options);
+  }
+
+  editSend(sessionId: string, anchorId: string, content: string, options: SendOptions): string {
+    if (!anchorId || typeof anchorId !== 'string') throw new Error('这条消息还不能编辑');
+    return this.submit(sessionId, content, options, anchorId);
+  }
+
+  private submit(sessionId: string, content: string, options: SendOptions, anchorId?: string): string {
     const clientMessageId = randomUUID();
-    const frame: Frame = { type: 'chat.send', sessionId, content, options, clientMessageId };
+    const frame: Frame = { ...(anchorId ? { type: 'chat.edit-send', anchorId } : { type: 'chat.send' }), sessionId, content, options, clientMessageId };
     this.outbox.set(clientMessageId, { clientMessageId, frame });
     this.watch(sessionId);
     this.raw(frame);
@@ -435,8 +552,11 @@ export class GatewayClient extends EventEmitter {
 
   /** 插话：运行中补充信息。与普通消息一样进发件箱，断线重连后重发，网关按消息 ID 去重。 */
   interject(sessionId: string, content: string): string {
+    const body = content.trim();
+    if (!body || body.length > 20_000) throw new Error('请输入有效的补充消息。超过 20,000 个字符时请改用排队。');
     const clientMessageId = randomUUID();
     const frame: Frame = { type: 'cf.interject', sessionId, content, clientMessageId };
+    this.steers.set(clientMessageId, { sessionId, content: body });
     this.outbox.set(clientMessageId, { clientMessageId, frame });
     this.raw(frame);
     this.emit('state', this.state());

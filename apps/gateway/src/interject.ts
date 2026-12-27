@@ -15,8 +15,6 @@ export interface InterjectContext {
   /** 这一轮已经结束：请客户端把插话作为下一条消息发出（只发给一个在线客户端），没有在线客户端返回 false */
   fallback(keyId: string, frame: Frame): boolean;
   log(message: string): void;
-  /** Claude Code 用户设置文件，默认 ~/.claude/settings.json */
-  settingsPath?: string;
   /** Codex 配置目录，默认 ~/.codex */
   codexHome?: string;
   /** Codex 程序（可执行文件或 codex.js），用来确认钩子已受信任；默认用 CloudCLI 自带的，false 表示不确认 */
@@ -29,33 +27,35 @@ interface Pending {
   text: string;
   keyId: string;
   sessionId: string;
-  /** 收件箱里的文件；null 表示还没拿到 Claude 会话 ID，只能等这一轮结束后作为下一条消息发出 */
+  /** 收件箱里的文件；null 表示还没拿到 Codex 会话 ID，只能等这一轮结束后作为下一条消息发出 */
   file: string | null;
   at: number;
+  closing?: boolean;
 }
 
 export interface DeliveredInterjection {
   id: string;
   text: string;
   deliveredAt: number;
+  native?: true;
 }
 
 const HOOK_TAG = 'smartrouter-interject.py';
 const MAX_LOG = 200;
+// Match interject_hook.py and the desktop size check. Keep room for Codex's
+// hook wrapper and role notice (default output budget ~2500 tokens).
+const fitsLegacyHook = (text: string) =>
+  Buffer.byteLength(JSON.stringify([text.trim()]).replace(/[<>]/g, '000000'), 'utf8') <= 8_000;
 
 /**
- * 插话：Claude 正在工作时用户补充的信息。
- *
- * Codex 有同样的钩子（~/.codex/hooks.json，PostToolUse / Stop，输入输出格式与 Claude Code 相同，session_id 即 Codex 对话 ID），
- * 共用同一个钩子脚本和收件箱；Codex 只运行经过信任确认的钩子，网关登记后用 Codex 自己的接口确认信任。
- *
- * CloudCLI 在运行中会拒绝新消息，所以借助 Claude Code 的钩子送达：网关把每条插话写成收件箱里的一个文件，
- * PostToolUse 钩子在下一次工具调用后、Stop 钩子在 Claude 准备结束这一轮时认领并交给 Claude。
- * 网关每秒检查一次，文件被认领即视为已送达。这一轮结束时仍未送达的，改由客户端作为下一条普通消息发出，
- * 保证不丢。送达记录保存在状态目录（插话不会出现在 CloudCLI 的对话记录里，客户端据此显示）。
+ * 运行期间的补充消息写入该会话的收件箱，由 Codex 在下一次 PostToolUse 或 Stop 钩子取走。
+ * 网关跟踪投递情况。结束时仍没有被认领的消息由在线客户端改为普通消息发送。
+ * Codex 只运行已确认的钩子；登记后通过 app-server 确认网关自己写入的命令。
  */
 export class Interjections {
   private readonly pending = new Map<string, Pending>();
+  private readonly lookups = new Map<string, Promise<string | undefined>>();
+  private sequence = 0;
   private timer: NodeJS.Timeout | undefined;
   readonly inbox: string;
   private readonly logDir: string;
@@ -67,60 +67,20 @@ export class Interjections {
     this.hookPath = join(ctx.stateDir, 'hooks', HOOK_TAG);
   }
 
-  /** 写入钩子脚本，并在 Claude Code 用户设置和 Codex 钩子配置里登记（幂等；配置文件无法解析时不动它）。 */
+  /** 更新 Codex 插话钩子，保留用户自己的钩子；配置无法解析时原样保留。 */
   install(): void {
     mkdirSync(this.inbox, { recursive: true, mode: 0o700 });
     mkdirSync(dirname(this.hookPath), { recursive: true, mode: 0o700 });
     writeFileSync(this.hookPath, INTERJECT_HOOK_PY.replace('__INBOX__', JSON.stringify(this.inbox)), { mode: 0o700 });
-    this.installClaude();
     void this.installCodex().catch((error) => this.ctx.log('登记 Codex 插话钩子失败：' + (error as Error).message));
   }
 
   /**
-   * 钩子命令。结尾的 || true 不能少：退出码 2 在 Claude Code 和 Codex 里都表示"拦下、接着干"，
+   * 保留 || true。Python 找不到脚本时也会退出 2，Codex 会据此错误地继续工作。
    * 脚本万一不在（python3 找不到文件时正是退出码 2）会让这一轮无休止地继续，白白耗光额度。
    */
   private command(event: 'post' | 'stop') {
     return `python3 -I ${JSON.stringify(this.hookPath)} ${event} || true`;
-  }
-
-  private installClaude(): void {
-    const path = this.ctx.settingsPath ?? join(homedir(), '.claude', 'settings.json');
-    let settings: Record<string, unknown> = {};
-    if (existsSync(path)) {
-      try {
-        settings = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
-        if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('不是对象');
-      } catch (error) {
-        this.ctx.log(`Claude Code 设置文件无法解析，未登记插话钩子：${(error as Error).message}`);
-        return;
-      }
-    }
-    const hooks = (settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {}) as Record<string, unknown>;
-    const command = (event: 'post' | 'stop') => this.command(event);
-    let changed = false;
-    const ensure = (name: string, event: 'post' | 'stop', matcher?: string) => {
-      const list = Array.isArray(hooks[name]) ? (hooks[name] as Array<Record<string, unknown>>) : [];
-      // 去掉旧的 SmartRouter 条目（路径可能变过），再加入当前的
-      const others = list
-        .map((group) => ({ ...group, hooks: (Array.isArray(group.hooks) ? group.hooks : []).filter((h) => !String((h as { command?: unknown }).command ?? '').includes(HOOK_TAG)) }))
-        .filter((group) => (group.hooks as unknown[]).length > 0);
-      const ours = { ...(matcher !== undefined ? { matcher } : {}), hooks: [{ type: 'command', command: command(event), timeout: 10 }] };
-      const next = [...others, ours];
-      if (JSON.stringify(next) !== JSON.stringify(list)) {
-        hooks[name] = next;
-        changed = true;
-      }
-    };
-    ensure('PostToolUse', 'post', '*');
-    ensure('Stop', 'stop');
-    if (!changed) return;
-    settings.hooks = hooks;
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = path + '.smartrouter-tmp';
-    writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n', { mode: existsSync(path) ? statSync(path).mode & 0o777 : 0o600 });
-    renameSync(tmp, path);
-    this.ctx.log('已在 Claude Code 用户设置中登记插话钩子');
   }
 
   /**
@@ -148,11 +108,16 @@ export class Interjections {
     let changed = false;
     for (const [name, event] of [['PostToolUse', 'post'], ['Stop', 'stop']] as const) {
       const list = Array.isArray(hooks[name]) ? (hooks[name] as Array<Record<string, unknown>>) : [];
-      const others = list
-        .map((group) => ({ ...group, hooks: (Array.isArray(group.hooks) ? group.hooks : []).filter((h) => !String((h as { command?: unknown }).command ?? '').includes(HOOK_TAG)) }))
-        .filter((group) => (group.hooks as unknown[]).length > 0);
+      // 只替换当前网关登记的命令。用户钩子即使同名或提到脚本，也应保持原样。
+      const command = this.command(event);
+      const others = list.flatMap((group) => {
+        if (!Array.isArray(group?.hooks)) return [group];
+        const filtered = group.hooks.filter((hook) => hook?.command !== command);
+        if (filtered.length === group.hooks.length) return [group];
+        return filtered.length ? [{ ...group, hooks: filtered }] : [];
+      });
       // Codex 的 matcher 是正则；不写即匹配全部工具
-      const next = [...others, { hooks: [{ type: 'command', command: this.command(event), timeout: 10 }] }];
+      const next = [...others, { hooks: [{ type: 'command', command, timeout: 10 }] }];
       if (JSON.stringify(next) !== JSON.stringify(list)) {
         hooks[name] = next;
         changed = true;
@@ -166,29 +131,60 @@ export class Interjections {
       renameSync(tmp, path);
       this.ctx.log('已在 Codex 钩子配置中登记插话钩子');
     }
-    const trusted = await trustCodexHooks(launcher, home, this.ctx.codexHome !== undefined, HOOK_TAG);
+    const trusted = await trustCodexHooks(launcher, home, this.ctx.codexHome !== undefined, [this.command('post'), this.command('stop')]);
     if (trusted > 0) this.ctx.log(`已确认 Codex 信任插话钩子（${trusted} 个）`);
   }
 
-  /** 接收一条插话。Claude 会话 ID 拿不到时（新会话刚启动）只登记，等这一轮结束作为下一条消息发出。 */
+  /** 接收一条插话。Codex 会话 ID 拿不到时（新会话刚启动）只登记，等这一轮结束作为下一条消息发出。 */
   async submit(keyId: string, sessionId: string, text: string, clientMessageId: string): Promise<void> {
-    const id = `${Date.now().toString().padStart(14, '0')}-${Math.random().toString(16).slice(2, 10)}`;
-    let file: string | null = null;
-    const providerId = await this.providerId(sessionId);
-    if (providerId) {
-      const dir = join(this.inbox, providerId);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      file = join(dir, id + '.json');
-      const tmp = join(dir, '.' + id + '.tmp');
-      writeFileSync(tmp, JSON.stringify({ text }), { mode: 0o600 });
-      renameSync(tmp, file);
-    }
-    this.pending.set(id, { id, clientMessageId, text, keyId, sessionId, file, at: Date.now() });
+    // Retries from another device must not create a second hook file.
+    if ([...this.pending.values()].some((p) => p.keyId === keyId && p.sessionId === sessionId && p.clientMessageId === clientMessageId)) return;
+    // A single device can send two steers in one millisecond. Keep lexical
+    // inbox order independent of random suffixes and wall-clock corrections.
+    this.sequence = Math.max(Date.now(), this.sequence + 1);
+    const id = `${this.sequence.toString().padStart(14, '0')}-${Math.random().toString(16).slice(2, 10)}`;
+    // 在查询原生 thread ID 之前登记。查询返回前也可能收到完成、停止或授权撤销。
+    const item: Pending = { id, clientMessageId, text, keyId, sessionId, file: null, at: Date.now() };
+    this.pending.set(id, item);
     this.ensureTimer();
+    // Oversize input from an older client stays intact for the next turn.
+    // Never let a later, shorter message overtake it.
+    if (!fitsLegacyHook(text)) return;
+    let lookup = this.lookups.get(sessionId);
+    if (!lookup) {
+      lookup = this.providerId(sessionId).finally(() => this.lookups.delete(sessionId));
+      this.lookups.set(sessionId, lookup);
+    }
+    const providerId = await lookup;
+    if (providerId && this.pending.has(id) && !item.closing) {
+      for (const previous of this.pending.values()) {
+        if (previous === item) break;
+        if (previous.sessionId === sessionId && !previous.closing && !previous.file) return;
+      }
+      const dir = join(this.inbox, providerId);
+      const file = join(dir, id + '.json');
+      const tmp = join(dir, '.' + id + '.tmp');
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(tmp, JSON.stringify({ text }), { mode: 0o600 });
+        renameSync(tmp, file);
+        item.file = file;
+      } catch {
+        this.ctx.log(`会话 ${sessionId} 暂时无法写入插话，当前轮结束后将作为下一条消息发出`);
+      }
+    }
+  }
+
+  /** Called only after Codex acknowledges turn/steer on the owning server. */
+  recordNative(keyId: string, sessionId: string, clientMessageId: string, text: string): void {
+    if (!this.delivered(sessionId).some((item) => item.id === clientMessageId)) {
+      this.record(sessionId, [{ id: clientMessageId, text, deliveredAt: Date.now(), native: true }]);
+    }
+    this.ctx.notify(keyId, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId] });
   }
 
   private async providerId(sessionId: string): Promise<string | undefined> {
-    // 新会话的第一轮刚启动时 Claude 还没报告会话 ID，稍等重试
+    // 新会话的第一轮刚启动时 Codex 还没报告会话 ID，稍等重试
     for (let i = 0; i < 4; i++) {
       try {
         const id = (await this.ctx.cloud.data<{ sessionId?: string }>('GET', `/api/providers/sessions/${encodeURIComponent(sessionId)}/provider-id`))?.sessionId;
@@ -219,7 +215,9 @@ export class Interjections {
     }
     for (const list of delivered.values()) {
       const first = list[0]!;
-      this.record(first.sessionId, list.map((p) => ({ id: p.id, text: p.text, deliveredAt: Date.now() })));
+      // The random internal ID is exclusively for the hook filename. The
+      // transcript reconciles optimistic messages using their client IDs.
+      this.record(first.sessionId, list.map((p) => ({ id: p.clientMessageId, text: p.text, deliveredAt: Date.now() })));
       this.ctx.notify(first.keyId, { kind: 'cf_interject_delivered', sessionId: first.sessionId, clientMessageIds: list.map((p) => p.clientMessageId) });
     }
     if (!this.pending.size && this.timer) {
@@ -239,10 +237,13 @@ export class Interjections {
       }
       return;
     }
-    // 给正在执行的 Stop 钩子一点时间认领
+    // 只收回本轮已登记的插话，不能把下一轮刚提交的补充消息误当作上一轮遗漏。
+    const ended = [...this.pending.values()].filter((p) => p.sessionId === sessionId && !p.closing);
+    for (const p of ended) p.closing = true;
+    if (!ended.length) return;
     setTimeout(() => {
       this.check();
-      const left = [...this.pending.values()].filter((p) => p.sessionId === sessionId);
+      const left = ended.filter((p) => this.pending.has(p.id));
       if (!left.length) return;
       const taken: Pending[] = [];
       for (const p of left) {
@@ -257,9 +258,15 @@ export class Interjections {
         taken.push(p);
       }
       if (!taken.length) return;
-      const keyId = taken[0]!.keyId;
-      const frame = { kind: 'cf_interject_fallback', sessionId, clientMessageIds: taken.map((p) => p.clientMessageId), content: taken.map((p) => p.text).join('\n\n') };
-      if (!this.ctx.fallback(keyId, frame)) this.ctx.log(`会话 ${sessionId} 有 ${taken.length} 条插话未送达且客户端不在线，已丢弃`);
+      // Fallback is a send request for exactly one connected device. Inform
+      // the other devices with IDs only, never another copy of the request.
+      for (const keyId of new Set(taken.map((p) => p.keyId))) {
+        const batch = taken.filter((item) => item.keyId === keyId);
+        const clientMessageIds = batch.map((item) => item.clientMessageId);
+        const frame = { kind: 'cf_interject_fallback', sessionId, clientMessageIds, content: batch.map((item) => item.text).join('\n\n') };
+        if (this.ctx.fallback(keyId, frame)) this.ctx.notify(keyId, { kind: 'cf_interject_redirected', sessionId, clientMessageIds });
+        else this.ctx.log(`会话 ${sessionId} 有 ${batch.length} 条插话未送达且客户端不在线，已丢弃`);
+      }
     }, 1_500).unref?.();
   }
 
@@ -333,10 +340,10 @@ interface CodexHookInfo {
 }
 
 /**
- * 经 Codex app-server（JSON-RPC，一行一条）列出钩子，把命令里带 tag 的、还没受信任的确认为受信任。返回确认的个数。
+ * 只信任与当前网关生成的命令完全相同且未托管的钩子，避免按文件名误匹配其他命令。
  * 20 秒内没完成就放弃（插话仍可用：这一轮结束后作为下一条消息发出）。
  */
-export function trustCodexHooks(launcher: string[], home: string, setHome: boolean, tag: string, timeoutMs = 20_000): Promise<number> {
+export function trustCodexHooks(launcher: string[], home: string, setHome: boolean, commands: string[], timeoutMs = 20_000): Promise<number> {
   return withCodexAppServer(
     launcher,
     home,
@@ -346,7 +353,7 @@ export function trustCodexHooks(launcher: string[], home: string, setHome: boole
       const value: Record<string, { trusted_hash: string }> = {};
       for (const entry of listed?.data ?? []) {
         for (const hook of entry.hooks ?? []) {
-          if (!hook.key || !hook.currentHash || !String(hook.command ?? '').includes(tag) || hook.isManaged || hook.trustStatus === 'trusted') continue;
+          if (!hook.key || !hook.currentHash || !commands.includes(String(hook.command ?? '')) || hook.isManaged || hook.trustStatus === 'trusted') continue;
           value[hook.key] = { trusted_hash: hook.currentHash };
         }
       }

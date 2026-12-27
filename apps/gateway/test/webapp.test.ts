@@ -1,6 +1,6 @@
 // 0.18.0 起的对外表现：Let's Encrypt 证书的申请与续期、80 端口、iPhone 网页版、没带 Key 的探测只得到普通 404。
 import { X509Certificate } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,8 +44,6 @@ const obtained: AcmeOptions[] = [];
 let challengeSeen = '';
 
 beforeAll(async () => {
-  const settings = join(mkdtempSync(join(tmpdir(), 'cfgw-web-claude-')), 'settings.json');
-  writeFileSync(settings, '{}');
   gateway = new Gateway({
     listen: { host: '127.0.0.1', port: 0 },
     httpPort: 0,
@@ -55,10 +53,9 @@ beforeAll(async () => {
     sshDir: mkdtempSync(join(tmpdir(), 'cfgw-web-ssh-')),
     // 这组测试不需要 CloudCLI：连不上只会记日志
     cloudcli: { baseUrl: 'http://127.0.0.1:9', username: 'u', password: 'p' },
-    claudeSettingsPath: settings,
     codexBin: false,
-    claudeSessionsDir: mkdtempSync(join(tmpdir(), 'cfgw-web-sessions-')),
-    assetsDir: '/assets',
+    codexSessionsDir: mkdtempSync(join(tmpdir(), 'cfgw-web-sessions-')),
+    assetsDir: mkdtempSync(join(tmpdir(), 'cfgw-web-assets-')),
     webAssets: {
       '/index.html': { type: 'text/html; charset=utf-8', gz: gz('<!doctype html><title>SmartRouter</title>') },
       '/assets/index-abc.js': { type: 'text/javascript; charset=utf-8', gz: gz('console.log(1)') },

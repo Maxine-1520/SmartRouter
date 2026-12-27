@@ -1,3 +1,4 @@
+import { adapterHint } from '@shared/deployment';
 import { Alert, App as AntApp, Button, Card, Checkbox, Descriptions, Drawer, Form, Input, Popconfirm, Select, Space, Spin, Typography } from 'antd';
 import { useEffect, useState } from 'react';
 import type { CloudLoginView, JobView, ServerInfoView, ServerView } from '@shared/types';
@@ -6,7 +7,7 @@ import { JobLog } from './JobLog';
 const api = window.claudefans;
 const clean = (e: unknown) => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
-/** 维护模式：更改账密、远程桌面、打开 CloudCLI、检查并更新 Claude Code、检查并更新 GPT 模型、出入口 IP。 */
+/** 维护远程桌面、账户、CloudCLI 与 Codex。 */
 export function MaintenanceDrawer({ server, open, onClose }: { server: ServerView; open: boolean; onClose(): void }) {
   const { message, modal } = AntApp.useApp();
   const [info, setInfo] = useState<ServerInfoView>();
@@ -53,7 +54,7 @@ export function MaintenanceDrawer({ server, open, onClose }: { server: ServerVie
       title: '检查并更新 GPT 模型',
       content: (
         <>
-          <p>Codex 有新版本时会先升级（下载约 400 MB，几分钟），然后重启 CloudCLI：所有正在进行的对话（Claude 和 Codex）都会中断。没有新版本时只更新模型清单，不重启。</p>
+          <p>需要安装或修复配套的 Codex 时，将下载约 400 MB 并重启 CloudCLI，正在执行的任务会中断。已匹配的版本只刷新模型清单，已安装的更高版本会保留。</p>
           {active > 0 && <p style={{ color: '#d4380d' }}>这台服务器上现在有 {active} 个对话正在运行。</p>}
         </>
       ),
@@ -70,7 +71,7 @@ export function MaintenanceDrawer({ server, open, onClose }: { server: ServerVie
       {info && (
         <Space direction="vertical" style={{ width: '100%' }} size="middle">
           {!info.statuses.account && <Alert type="warning" showIcon message="这台服务器还没有部署工作用户，请先在部署模块中完成部署。" />}
-          <AccountCard info={info} disabled={running || !info.statuses.account} onSubmit={(v) => act('account', () => api.ops.changeAccount(server.id, v), '已开始更新工作用户')} />
+          <AccountCard info={info} disabled={running || !info.statuses.account} onSubmit={(v) => act('account', () => api.ops.changeAccount(server.id, { ...v, replaceUsername: info.username }), '已开始更新工作用户')} />
 
           <Card size="small" title="远程桌面">
             <Typography.Paragraph type="secondary">经 SSH 加密隧道连接服务器的 XFCE 桌面，使用 Windows 自带的“远程桌面连接”，自动填入工作用户账号。</Typography.Paragraph>
@@ -90,7 +91,7 @@ export function MaintenanceDrawer({ server, open, onClose }: { server: ServerVie
             </Space>
             {info.cloudReady && (
               <Descriptions size="small" column={1} style={{ marginTop: 12 }}>
-                <Descriptions.Item label="网页用户名">{cloud?.username ? <Typography.Text copyable>{cloud.username}</Typography.Text> : '还没有（在部署模块重新运行“安装 CloudCLI”会自动创建）'}</Descriptions.Item>
+                <Descriptions.Item label="网页用户名">{cloud?.username ? <Typography.Text copyable>{cloud.username}</Typography.Text> : '还没有（可在部署模块选择 CloudCLI 的“完整重装”创建账户）'}</Descriptions.Item>
                 {cloud?.username && (
                   <Descriptions.Item label="网页密码">
                     {cloud.password ? (
@@ -107,26 +108,11 @@ export function MaintenanceDrawer({ server, open, onClose }: { server: ServerVie
             )}
           </Card>
 
-          <Card size="small" title="Claude Code 与 Claude 模型">
-            <Typography.Paragraph type="secondary">
-              把服务器上的 Claude Code 更新到官方最新版。对话里选的 Opus、Sonnet 会自动用上这一版支持的最新模型。不重启 CloudCLI，正在进行的对话不受影响，下一条消息起用新版。
-            </Typography.Paragraph>
-            <Space wrap>
-              <Button type="primary" loading={busy === 'claude'} disabled={running || !info.statuses.claude} onClick={() => void act('claude', () => api.ops.deploy(server.id, 'claude_update', {}), '已开始检查并更新 Claude Code')}>
-                检查并更新 Claude Code
-              </Button>
-              {!info.statuses.claude && <Typography.Text type="secondary">请先在部署模块运行“安装 Claude Code”</Typography.Text>}
-            </Space>
-            {info.statuses.claude && info.claudeVersion && (
-              <div style={{ marginTop: 8 }}>
-                <Typography.Text type="secondary">当前 Claude Code {info.claudeVersion.replace(/\s*\(Claude Code\)$/, '')}</Typography.Text>
-              </div>
-            )}
-          </Card>
-
           <Card size="small" title="Codex 与 GPT 模型">
+            {info.cloudReady && adapterHint(info) && <Alert type={info.codexAdapterCurrent ? 'info':'warning'}
+              showIcon message={adapterHint(info)} style={{marginBottom:10}}/>}
             <Typography.Paragraph type="secondary">
-              把 CloudCLI 里的 Codex 升级到 npm 上的最新版（CloudCLI 本身不升级），再按服务器上已登录的 Codex 账号实际能用的模型，更新对话里的模型清单。需要先在服务器上以工作用户运行 codex login 登录。
+              使用 VPS 工作账户登录 Codex 后，更新该账户可用的模型清单。需要时会安装已验证的 Codex 和 SDK 版本。CloudCLI 由部署模块单独更新。
             </Typography.Paragraph>
             <Space wrap>
               <Button type="primary" loading={busy === 'codex'} disabled={running || !info.cloudReady || !info.statuses.codex} onClick={() => void updateModels()}>
@@ -141,7 +127,7 @@ export function MaintenanceDrawer({ server, open, onClose }: { server: ServerVie
             {info.codexVersion && (
               <div style={{ marginTop: 8 }}>
                 <Typography.Text type="secondary">
-                  当前 Codex {info.codexVersion}
+                  当前 Codex {info.codexVersion}{info.codexSdkVersion && ' · SDK ' + info.codexSdkVersion}
                   {info.codexModels?.length
                     ? ` · ${info.codexModelsAt ? new Date(info.codexModelsAt).toLocaleString() : ''} 更新了 ${info.codexModels.length} 个模型（默认 ${info.codexModels[0]}）`
                     : ' · 还没有更新过模型清单'}
@@ -160,6 +146,7 @@ export function MaintenanceDrawer({ server, open, onClose }: { server: ServerVie
 
 function AccountCard({ info, disabled, onSubmit }: { info: ServerInfoView; disabled: boolean; onSubmit(v: { username?: string; password?: string; hostname?: string }): void }) {
   const [form] = Form.useForm<{ username: string; password: string; hostname: string }>();
+  const { modal } = AntApp.useApp();
   useEffect(() => form.setFieldsValue({ username: info.username, hostname: info.hostname, password: '' }), [info.username, info.hostname]);
   return (
     <Card size="small" title="更改账密（工作用户）">
@@ -167,7 +154,15 @@ function AccountCard({ info, disabled, onSubmit }: { info: ServerInfoView; disab
         <Descriptions.Item label="当前工作用户">{info.username || '—'}</Descriptions.Item>
         <Descriptions.Item label="机器名称">{info.hostname}</Descriptions.Item>
       </Descriptions>
-      <Form form={form} layout="inline" onFinish={(v) => onSubmit({ username: v.username?.trim() || undefined, password: v.password || undefined, hostname: v.hostname?.trim() || undefined })}>
+      <Form form={form} layout="inline" onFinish={async (v) => {
+        if (disabled) return;
+        const username = v.username?.trim() || undefined;
+        const switching = !!username && username !== info.username;
+        if (!(await modal.confirm({ title:switching ? '切换 VPS 工作用户？' : '确认更改工作用户设置？',
+          content:switching ? '从 ' + info.username + ' 切换为 ' + username + ' 会停止旧 CloudCLI 并新建独立用户，原项目和会话不会自动迁移。' : '密码或机器名称的更改将立即生效。',
+          okText:switching ? '创建并切换' : '应用', cancelText:'取消',okButtonProps:{danger:switching} }))) return;
+        onSubmit({ username, password:v.password || undefined, hostname:v.hostname?.trim() || undefined });
+      }}>
         <Form.Item name="username" label="用户名" rules={[{ pattern: /^[a-z][a-z0-9_-]{1,30}$/, message: '2–31 位小写字母、数字、下划线或短横线' }]}>
           <Input style={{ width: 140 }} />
         </Form.Item>
@@ -178,9 +173,7 @@ function AccountCard({ info, disabled, onSubmit }: { info: ServerInfoView; disab
           <Input style={{ width: 140 }} />
         </Form.Item>
         <Form.Item>
-          <Popconfirm title="确认更改？" description="改用户名会新建一个工作用户（原账户与项目完整保留）；只改密码会立即生效。" onConfirm={() => form.submit()}>
-            <Button disabled={disabled}>应用</Button>
-          </Popconfirm>
+          <Button disabled={disabled} htmlType="submit">应用</Button>
         </Form.Item>
       </Form>
     </Card>
