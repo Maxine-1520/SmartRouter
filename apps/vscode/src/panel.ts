@@ -5,6 +5,7 @@ import { codexPanelFor, compatibleAction, compatibleConfirm, continuation, goalD
 import type { Frame, CodexGoalResult, GoalAction, HistoryPage, ModelOption, SendOptions } from '../../client/src/shared/types';
 import { GatewayHttpError, type GatewayClient } from '../../client/src/main/gateway';
 import { id, safeLabel } from './common';
+import { validKeyPolicy } from '../../client/src/shared/key-policy';
 
 type Change = { kind: string; [key: string]: unknown };
 
@@ -29,7 +30,7 @@ function markup(web: vscode.Webview, base: vscode.Uri) {
       <div class="compose"><textarea id="prompt" aria-label="输入消息" placeholder="输入任务，Ctrl+Enter 发送" rows="4" maxlength="100000"></textarea>
       <div class="tools"><select aria-label="模型" id="model"><option value="">默认模型</option></select>
         <select aria-label="推理强度" id="effort"><option value="">默认强度</option></select>
-        <button id="mode" type="button" title="更改下次发送的 Codex 权限" hidden>工作区写入</button>
+        <button id="mode" type="button" title="查看 Codex 执行权限" disabled>权限</button>
         <span class="grow"></span><button id="stop" hidden>停止</button><button class="primary" id="send" disabled>发送</button>
       </div></div>
       <div id="hint"></div>
@@ -65,7 +66,8 @@ export class ChatPanel implements vscode.Disposable {
     private readonly project: string, title: string, private readonly refresh: () => void,
     private readonly openFork: (id: string) => void, private readonly forget: () => void, focus: () => void,
     private readonly showDiff: (diff: string) => Promise<void>,
-    private readonly prefs?: vscode.Memento, private readonly redrawAccess?: () => void) {
+    private readonly prefs?: vscode.Memento, private readonly redrawAccess?: () => void,
+    private readonly newCloudChat?: () => Promise<void>) {
     this.route = '/v1/sessions/' + id(session);
     this.native = session.startsWith('cx-');
     this.panel = vscode.window.createWebviewPanel('smartrouter.chat', safeLabel(title) || 'Codex', vscode.ViewColumn.Beside, {
@@ -98,16 +100,59 @@ export class ChatPanel implements vscode.Disposable {
     return 'cloudcli.full.' + ticket.origin + '.' + ticket.id;
   }
   private get prefId() { return ChatPanel.accessPreference(this.client.ticket); }
-  private mayChoose() {
+  private allowsCloudFull() {
     const policy = this.client.state().policy;
-    return !this.native && !!this.prefs && vscode.workspace.isTrusted &&
-      policy?.codexWorkspaceOnly === false && policy.nativeOnly === false;
+    // 旧 Key 没有可选的 nativeOnly 字段。只在校验完整策略后接受旧格式。
+    return !!this.prefs && vscode.workspace.isTrusted && validKeyPolicy(policy) &&
+      !policy.codexWorkspaceOnly && !policy.nativeOnly;
   }
+  private mayChoose() { return !this.native && this.allowsCloudFull(); }
   private full() { return this.mayChoose() && this.prefs?.get(this.prefId) === true; }
   accessChanged() { this.draw(); }
 
-  private async changeAccess() {
-    if (!this.online() || !this.prefs || !this.mayChoose()) return;
+  private accessLabel() {
+    if (!this.native) return this.full() ? '下次发送 · 完全放行' : '请求工作区写入';
+    return this.access ? (this.state.running ? '本轮 · ' : '上轮 · ') + this.access : '原生工作区沙箱';
+  }
+
+  private async explainAccess() {
+    const policy = this.client.state().policy;
+    const title = (this.native ? '原生 Codex 执行权限' : 'CloudCLI 执行权限') + ' · ' + safeLabel(this.project);
+    const details = [this.accessLabel()];
+    if (this.native) {
+      details.push('原生对话在 VPS 项目中运行。网关要求使用沙箱，不能在此线程切换到完全放行。');
+    }
+    if (!validKeyPolicy(policy)) details.push('尚未取得有效的 Key 策略，请重新连接后再试。');
+    else if (policy.nativeOnly) details.push('管理员为这把 Key 开启了“仅限原生 Codex”，无法创建 CloudCLI 对话。');
+    else if (policy.codexWorkspaceOnly) details.push('管理员已为这把 Key 开启“强制 Codex 仅写工作区，禁止提权审批”。');
+    else if (!vscode.workspace.isTrusted) details.push('此工作区尚未受信任。');
+    const create = '新建 CloudCLI 对话';
+    const allowNew = this.native && this.newCloudChat && this.allowsCloudFull();
+    if (allowNew) {
+      details.push('可以在同一项目中另开 CloudCLI 对话。两个对话共用文件，聊天记录、草稿和 Goal 各自独立。新建时不会发送消息。');
+      details.push(this.prefs?.get(this.prefId) === true
+        ? '这把 Key 已在插件中选择完全放行，发送前请核对权限。'
+        : '新对话默认请求工作区写入。需要完全放行时，请在新对话中点击“工作区写入”并确认。');
+    }
+    const answer = await vscode.window.showInformationMessage(title,
+      { modal: true, detail: details.join('\n\n') }, ...(allowNew ? [create] : []));
+    if (!allowNew || answer !== create || !this.online()) return;
+    if (!this.allowsCloudFull()) throw new Error('Key 权限已变化，请重新查看权限。');
+    await this.newCloudChat?.();
+  }
+
+  private changingAccess = false;
+  async changeAccess() {
+    if (this.changingAccess || !this.online()) return;
+    this.changingAccess = true;
+    try {
+      if (this.mayChoose()) await this.toggleCloudAccess();
+      else await this.explainAccess();
+    } finally { this.changingAccess = false; }
+  }
+
+  private async toggleCloudAccess() {
+    if (!this.prefs || !this.mayChoose()) return;
     const full = this.full();
     if (!full) {
       const title = '允许此 Key 的兼容会话完全放行';
@@ -126,7 +171,7 @@ export class ChatPanel implements vscode.Disposable {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       const { items, streaming, permissions, running, queuePosition, tokenUsage } = this.state;
-      this.post({ kind: 'chat', items, streaming, permissions, running, queuePosition, tokenUsage, access: this.access,
+      this.post({ kind: 'chat', items, streaming, permissions, running, queuePosition, tokenUsage, access: this.accessLabel(),
         full: this.full(), canChoose: this.mayChoose(), background: !!this.state.background.length, plan: this.plan, changes: !!this.diff, hasMore: this.hasMore, online: this.online(), pending: !!this.pending });
     }, 65);
   };
@@ -140,13 +185,15 @@ export class ChatPanel implements vscode.Disposable {
       this.diff = '';
       this.draw();
     }
+    if (frame.kind === 'cf_policy') this.draw();
     if (frame.sessionId !== this.session) return;
     if (this.goalOpen && ['cf_goal_changed', 'cf_codex_goal', 'complete', 'cf_dispatched'].includes(String(frame.kind))) this.nextGoal(750);
     if (frame.kind === 'cf_codex_diff' && this.native) {
       this.diff = typeof frame.diff === 'string' ? frame.diff : '';
       if (frame.tooLarge) this.warn(new Error('本轮差异超过 256 KiB，请查看项目文件。'));
     }
-    if (frame.kind === 'cf_codex_access') {
+    if (frame.kind === 'cf_dispatched' && this.native) this.access = '';
+    if (frame.kind === 'cf_codex_access' && this.native) {
       this.diff = '';
       this.access = (frame.restrictReads ? '限制读取 · ' : '') + (frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批');
     }
@@ -189,6 +236,7 @@ export class ChatPanel implements vscode.Disposable {
     this.client.on('frame', this.onFrame);
     this.client.on('state', this.draw);
     this.post({ kind: 'init', native: this.native, project: this.project });
+    this.draw();
     for (const text of this.selections.splice(0)) this.insert(text);
     this.client.watch(this.session);
     const models = this.client.http<{ models?: { OPTIONS?: ModelOption[] } }>('GET', '/v1/models?provider=codex').then((data) => {
@@ -310,7 +358,7 @@ export class ChatPanel implements vscode.Disposable {
         const text = m.text.trim();
         const cmd = !this.native && compatibleAction(text) ? 'goal' : codexPanelFor('codex', text);
         if (cmd) this.post({ kind: 'sent', original: m.text });
-        if (cmd === 'status') return this.post({ kind: 'notice', text: [this.project, this.native ? '原生 Codex · VPS' : 'CloudCLI · Codex', this.access || (this.full() ? '请求完全放行' : '请求工作区写入'), this.state.running ? '运行中' : '空闲'].join(' · ') });
+        if (cmd === 'status') return this.post({ kind: 'notice', text: [this.project, this.native ? '原生 Codex · VPS' : 'CloudCLI · Codex', this.accessLabel(), this.state.running ? '运行中' : '空闲'].join(' · ') });
         if (cmd === 'goal') return this.goal();
         if (cmd === 'fork') return this.fork();
         const isSteer = this.state.running;

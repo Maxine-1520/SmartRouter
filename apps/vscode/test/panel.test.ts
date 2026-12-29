@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import type { GatewayClient } from '../../client/src/main/gateway';
 import { ChatPanel } from '../src/panel';
 
+const info = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<string | undefined>>());
 const web = vi.hoisted(() => ({
   sent: [] as any[], html: '', cspSource: 'https://test.invalid', asWebviewUri: (uri: string) => uri,
   receive: (_m: any) => {},
@@ -19,6 +20,7 @@ vi.mock('vscode', () => ({
       webview: web, reveal() {}, dispose() {},
       onDidDispose: () => ({ dispose() {} }), onDidChangeViewState: () => ({ dispose() {} }),
     }),
+    showInformationMessage: info,
     showWarningMessage: vi.fn(async (_message:string, _options:unknown, ok:string) => ok),
   },
 }));
@@ -115,4 +117,80 @@ it('CloudCLI uses only host-confirmed access, applies Key restrictions, and veri
     expect(client.send).toHaveBeenCalledWith('sess-01','ok',expect.objectContaining({permissionMode:'bypassPermissions'}));
     expect(JSON.stringify(web.sent)).not.toContain('hidden-test-token');
   } finally {panel.dispose();}
+});
+
+const policyDefaults = { host:true, files:true, native:true, codexWorkspaceOnly:false };
+function permissionPanel(session: string, initialPolicy: unknown) {
+  const connection = { status: 'connected', policy: initialPolicy };
+  const client = Object.assign(new EventEmitter(), {
+    ticket: { origin:'https://example.invalid', id:'example' }, state: () => connection,
+    send: vi.fn(() => 'msg'), watch: vi.fn(), unwatch: vi.fn(),
+    http: vi.fn(async () => ({messages:[], hasMore:false})),
+  });
+  const create = vi.fn(async () => {});
+  const prefs = { get: vi.fn(() => true), update: vi.fn(async () => {}) };
+  const panel = new ChatPanel('extension' as unknown as vscode.Uri, client as unknown as GatewayClient,
+    session, '样例项目', '标题', vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn(), prefs as unknown as vscode.Memento, vi.fn(), create);
+  info.mockReset();
+  web.sent.length = 0;
+  web.receive({kind:'ready'});
+  return { panel, client, connection, prefs, create };
+}
+
+it('shows native permissions, keeps the saved CloudCLI mode separate and only opens a new chat on explicit choice', async () => {
+  const { panel, client, create, prefs } = permissionPanel('cx-native', policyDefaults);
+  try {
+    expect(web.html).toMatch(/id="mode"[^>]*>权限<\/button>/);
+    expect(web.html).not.toMatch(/id="mode"[^>]*hidden/);
+    client.emit('frame', {kind:'cf_codex_access', sessionId:'cx-native', access:'workspaceWrite', approval:'on-request'});
+    web.receive({kind:'mode', projectId:'untrusted-id', full:true});
+    await vi.waitFor(() => expect(info).toHaveBeenCalledOnce());
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('样例项目'),
+      expect.objectContaining({modal:true, detail:expect.stringContaining('工作区 · 按需审批')}), '新建 CloudCLI 对话');
+    expect(create).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(web.sent).toContainEqual(expect.objectContaining({kind:'chat',canChoose:false,full:false})));
+    info.mockResolvedValueOnce('新建 CloudCLI 对话');
+    await panel.changeAccess();
+    expect(create).toHaveBeenCalledExactlyOnceWith();
+    expect(client.send).not.toHaveBeenCalled();
+    expect(prefs.update).not.toHaveBeenCalled();
+    web.receive({kind:'send',text:'test',full:true});
+    expect(client.send).not.toHaveBeenCalled();
+  } finally { panel.dispose(); }
+});
+
+it('rechecks Key policy after confirmation and explains native-only and forced workspace restrictions', async () => {
+  const { panel, connection, create, prefs } = permissionPanel('cx-locked', policyDefaults);
+  try {
+    info.mockImplementationOnce(async () => {
+      connection.policy = {...policyDefaults, nativeOnly:true, host:false, codexWorkspaceOnly:true};
+      return '新建 CloudCLI 对话';
+    });
+    await expect(panel.changeAccess()).rejects.toThrow('Key 权限已变化');
+    await panel.changeAccess();
+    expect(info).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({detail:expect.stringContaining('仅限原生 Codex')}));
+    connection.policy = {...policyDefaults, codexWorkspaceOnly:true};
+    await panel.changeAccess();
+    expect(info).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({detail:expect.stringContaining('强制 Codex 仅写工作区')}));
+    expect(create).not.toHaveBeenCalled();
+    expect(prefs.update).not.toHaveBeenCalled();
+  } finally { panel.dispose(); }
+});
+
+it('allows a valid legacy CloudCLI Key without nativeOnly, rejects incomplete or restricted policies', async () => {
+  const { panel, connection, prefs, client } = permissionPanel('sess-older', {...policyDefaults,native:false});
+  try {
+    await vi.waitFor(() => expect(web.sent).toContainEqual(expect.objectContaining({kind:'chat',canChoose:true,full:true})));
+    for (const policy of [{codexWorkspaceOnly:false}, {...policyDefaults, nativeOnly:'false'}, {...policyDefaults, codexWorkspaceOnly:true}]) {
+      connection.policy = policy;
+      await panel.changeAccess();
+      web.receive({kind:'send',text:'ignore',full:true});
+    }
+    expect(info).toHaveBeenCalledTimes(3);
+    expect(client.send).not.toHaveBeenCalled();
+    expect(prefs.update).not.toHaveBeenCalled();
+    connection.policy = {...policyDefaults,native:false};
+    web.receive({kind:'send',text:'test',full:true});
+    expect(client.send).toHaveBeenCalledWith('sess-older','test',expect.objectContaining({permissionMode:'bypassPermissions'}));
+  } finally { panel.dispose(); }
 });

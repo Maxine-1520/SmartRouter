@@ -6,7 +6,9 @@ import type { Frame, KeyPolicy, Me, Project } from '../../client/src/shared/type
 import { RemoteDocuments } from './documents';
 import { Projects, Entry, ownerOf } from './projects';
 import { ChatPanel } from './panel';
-import { id, projectView, quoteSelection, safeLabel } from './common';
+import { id, projectView, quoteSelection, safeLabel, type PublicProject } from './common';
+
+type ChatProject = Pick<PublicProject, 'projectId' | 'name'>;
 
 const secretName = 'smartrouter.cf2';
 const trusted = () => {
@@ -107,17 +109,32 @@ export function activate(context: vscode.ExtensionContext) {
     if (!current) throw new Error('请先连接 SmartRouter。');
     return current;
   };
-  const showChat = (client: GatewayClient, project: string, sessionId: string, title: string) => {
+  const startChat = async (client: GatewayClient, project: ChatProject, native: boolean) => {
+    trusted();
+    if (current !== client) return;
+    const live = client.state();
+    if (live.status !== 'connected' || !validKeyPolicy(live.policy)) throw new Error('请等待网关连接。');
+    if (native ? !live.policy.native : live.policy.nativeOnly) throw new Error('Key 权限已变化，请刷新后重新选择。');
+    const result = await client.http<{ sessionId: string }>('POST', native ? '/v1/codex/sessions' : '/v1/sessions',
+      { projectId: id(project.projectId), provider: 'codex' });
+    if (current !== client) return;
+    tree.refresh();
+    const sid = id(result.sessionId);
+    if (sid.startsWith('cx-') !== native) throw new Error('网关返回了不同类型的会话，请刷新项目列表。');
+    showChat(client, project, sid, native ? 'Codex 原生 · VPS' : 'Codex · CloudCLI');
+  };
+  const showChat = (client: GatewayClient, project: ChatProject, sessionId: string, title: string) => {
     if (client !== current) return;
     const sid = id(sessionId);
     const existing = panels.get(sid);
     if (existing) { last = existing; existing.reveal(); return; }
-    const panel = new ChatPanel(context.extensionUri, client, sid, project, title, () => tree.refresh(),
+    const panel = new ChatPanel(context.extensionUri, client, sid, project.name, title, () => tree.refresh(),
       (next) => showChat(client, project, next, '分支 · ' + title),
       () => { panels.delete(sid); if (last === panel) last = undefined; },
       () => { if (client === current) last = panel; },
       async (diff) => { if (client === current && policy?.files) await docs.showDiff(diff); },
-      context.globalState, () => { for (const p of panels.values()) p.accessChanged(); });
+      context.globalState, () => { for (const p of panels.values()) p.accessChanged(); },
+      () => startChat(client, project, false));
     panels.set(sid, panel);
     last = panel;
   };
@@ -150,10 +167,11 @@ export function activate(context: vscode.ExtensionContext) {
   });
   command('more', (entry) => entry?.kind === 'more' && tree.more(entry));
   command('chat', (entry) => {
-    if (entry?.kind === 'chat') showChat(ownerOf(entry), entry.project.name, entry.value, String(entry.label));
+    if (entry?.kind === 'chat') showChat(ownerOf(entry), entry.project, entry.value, String(entry.label));
   });
   command('inspect', (entry) => entry && docs.open(entry, false));
   command('compare', (entry) => entry && docs.open(entry, true));
+  command('permissions', () => session().changeAccess());
   command('goal', () => session().goal());
   command('fork', () => session().fork());
 
@@ -171,15 +189,12 @@ export function activate(context: vscode.ExtensionContext) {
     const target = entry?.kind === 'project' ? entry : (await vscode.window.showQuickPick((await tree.roots()).map((e) =>
       ({ label: String(e.label), entry: e })), { title: '选择 SmartRouter 项目' }))?.entry;
     if (!target || current !== client) return;
-    const choices = policy?.nativeOnly ? [] : [{ label: 'Codex · CloudCLI', description: '兼容会话，发送时请求工作区写入', native: false }];
-    if (policy?.native) choices.unshift({ label: 'Codex 原生 · VPS', description: '计划、Goal、审阅、直接插话与审批', native: true });
+    const choices = policy?.nativeOnly ? [] : [{ label: 'Codex · CloudCLI', native: false,
+      description: policy?.codexWorkspaceOnly ? '工作区写入 · Key 策略限制' : '可切换工作区写入和完全放行' }];
+    if (policy?.native) choices.unshift({ label: 'Codex 原生 · VPS', description: '沙箱执行 · 计划、Goal、审阅与直接插话', native: true });
     const choice = await vscode.window.showQuickPick(choices, { title: '选择执行方式 · ' + safeLabel(target.project.name) });
     if (!choice || current !== client) return;
-    const result = await client.http<{ sessionId: string }>('POST', choice.native ? '/v1/codex/sessions' : '/v1/sessions',
-      { projectId: target.project.projectId, provider: 'codex' });
-    if (current !== client) return;
-    tree.refresh();
-    showChat(client, target.project.name, result.sessionId, choice.label);
+    await startChat(client, target.project, choice.native);
   });
   command('selection', async () => {
     const panel = session();

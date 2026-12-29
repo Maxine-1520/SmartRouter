@@ -23,7 +23,7 @@ export class Entry extends vscode.TreeItem {
     }[kind]);
     const action = kind === 'chat' ? 'chat' : kind === 'file' ? 'inspect' : kind === 'more' ? 'more' : undefined;
     if (action) this.command = { command: 'smartrouter.' + action, arguments: [this], title: String(this.label) };
-    if (kind === 'chat') this.description = value.startsWith('cx-') ? '原生 · VPS' : 'Codex';
+    if (kind === 'chat') this.description = value.startsWith('cx-') ? '原生 · VPS' : 'Codex · CloudCLI';
   }
 }
 
