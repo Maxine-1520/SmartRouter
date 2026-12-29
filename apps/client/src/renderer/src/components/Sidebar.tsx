@@ -3,7 +3,7 @@ import { Alert, App as AntApp, Button, Dropdown, Input, Modal, Select, Space, To
 import { IconTip } from './IconTip';
 import { useKeyList, useSwitchKey } from './KeyManager';
 import { useEffect, useRef, useState } from 'react';
-import type { ConnState, Project, Provider, ProviderOption, QuotaView, RunningSession, SearchResult, SessionSummary, UsageTotals } from '@shared/types';
+import type { ConnState, Me, Project, Provider, ProviderOption, QuotaView, RunningSession, SessionSummary, UsageTotals } from '@shared/types';
 import { tokens, yuan } from './UsagePanel';
 import { useTheme } from '../theme';
 import { cleanError, resetText, untilText } from '../util';
@@ -64,6 +64,8 @@ export const sessionTitle = (s: SessionSummary) => (s.title || s.summary || '新
 interface Props {
   conn: ConnState;
   projects: Project[];
+  /** 列表每重新读取一次加一 */
+  listVersion: number;
   active: { projectId: string; sessionId: string } | null;
   onOpen(target: { projectId: string; sessionId: string } | null): void;
   onRefresh(): void;
@@ -89,7 +91,7 @@ function useRename() {
   };
 }
 
-export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, onCollapse, onScheduled }: Props) {
+export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, onCollapse, onScheduled }: Props) {
   const { message, modal } = AntApp.useApp();
   const { resolved, setMode } = useTheme();
   const rename = useRename();
@@ -114,64 +116,24 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
     }
   };
   // 项目列表刷新后，已加载的较早对话随之清空重新计算
-  useEffect(() => setOlder({}), [projects]);
+  useEffect(() => setOlder({}), [listVersion]);
 
-  // 电脑客户端：名称搜索旁边是 Key 快速切换（手机只有一把 Key，仍是内容搜索）
+  // 名称搜索旁边是 Key 快速切换
   const keyList = useKeyList(conn);
   const switchKey = useSwitchKey(conn);
-  // 搜索（照搬 smarttree）：名称在本地过滤；内容交给服务器上 CloudCLI 的全文搜索，停止输入 250ms 后查询
+  // 按名称搜索，在本地过滤
   const [search, setSearch] = useState('');
-  const [contentSearch, setContentSearch] = useState('');
-  const [contentMatches, setContentMatches] = useState<SearchResult[] | null>(null);
-  const [searchError, setSearchError] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    setContentMatches(null);
-    setSearchError(false);
-    const q = contentSearch.trim();
-    if (!q) return;
-    if (q.length < 2) {
-      setContentMatches([]);
-      return;
-    }
-    const timer = setTimeout(() => {
-      cf.api.search(q).then(
-        (r) => !cancelled && setContentMatches(r),
-        () => {
-          if (!cancelled) {
-            setSearchError(true);
-            setContentMatches([]);
-          }
-        },
-      );
-    }, 250);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [contentSearch, projects]);
   const nameQ = search.trim().toLocaleLowerCase();
-  const contentOn = contentSearch.trim().length > 0;
   /** 每个项目要显示的对话；null 表示整个项目被过滤掉 */
-  const visible = (p: Project): Array<SessionSummary & { snippet?: string }> | null => {
-    let list: Array<SessionSummary & { snippet?: string }> = [...(p.sessions ?? []), ...(older[p.projectId]?.sessions ?? [])];
-    if (contentOn) {
-      const hits = contentMatches?.find((r) => r.projectId === p.projectId)?.sessions ?? [];
-      const byId = new Map(hits.map((h) => [h.sessionId, h.snippet]));
-      const known = new Set(list.map((x) => x.id));
-      list = list.filter((x) => byId.has(x.id)).map((x) => ({ ...x, snippet: byId.get(x.id) }));
-      // 命中但还没加载进列表的较早对话也显示出来
-      for (const h of hits) if (!known.has(h.sessionId)) list.push({ id: h.sessionId, summary: '较早的对话', snippet: h.snippet } as SessionSummary & { snippet?: string });
-      if (!list.length) return null;
-    }
+  const visible = (p: Project): SessionSummary[] | null => {
+    let list = [...(p.sessions ?? []), ...(older[p.projectId]?.sessions ?? [])];
     if (nameQ && !p.displayName.toLocaleLowerCase().includes(nameQ)) {
       list = list.filter((x) => sessionTitle(x).toLocaleLowerCase().includes(nameQ));
       if (!list.length) return null;
     }
     return list;
   };
-  const filtering = Boolean(nameQ) || contentOn;
-  const contentCount = contentMatches?.reduce((n, r) => n + r.sessions.length, 0) ?? 0;
+  const filtering = Boolean(nameQ);
   const [creating, setCreating] = useState(false);
   const [projectName, setProjectName] = useState('');
   const serverOnly = mobile || conn.policy?.host === false;
@@ -181,7 +143,10 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
   const quota = useQuota(online);
   // 正在工作的项目（有对话在运行，或这一轮结束后还有后台任务）：项目名后面转圈。
   // 旧网关不报项目 ID 时，按已加载的对话列表找所在项目
-  const running = useRunning(online);
+  const all = useRunning(online);
+  const running = all.filter((r) => !r.queued);
+  /** 消息还在排队的对话：对话名旁边显示小时钟 */
+  const queuedIds = new Set(all.filter((r) => r.queued).map((r) => r.sessionId));
   // 正在干活的对话：对话名旁边转圈；干完变绿点，打开看过后消失
   const working = new Set(running.map((r) => r.sessionId));
   const finished = useFinished(running, online, conn.keyId, active?.sessionId);
@@ -331,32 +296,23 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
       </div>
       <div className="sidebar-searches">
         <Input className="project-search" placeholder="搜索名称" aria-label="搜索对话名称" allowClear value={search} onChange={(e) => setSearch(e.target.value)} />
-        {cf.keys.list ? (
-          <div className="key-switch">
-            <Select
-              variant="borderless"
-              size="small"
-              aria-label="切换 Key"
-              placeholder="切换 Key"
-              value={keyList.current ?? undefined}
-              options={keyList.keys.map((k) => ({ value: k.id, label: k.name }))}
-              notFoundContent="点左下角的“Key”添加"
-              popupMatchSelectWidth={false}
-              onChange={(id: string) => {
-                const k = keyList.keys.find((x) => x.id === id);
-                if (k && id !== keyList.current) void switchKey(k);
-              }}
-            />
-          </div>
-        ) : (
-          <Input className="project-search" placeholder="搜索内容" aria-label="搜索对话内容" allowClear value={contentSearch} disabled={!online} onChange={(e) => setContentSearch(e.target.value)} />
-        )}
+        <div className="key-switch">
+          <Select
+            variant="borderless"
+            size="small"
+            aria-label="切换 Key"
+            placeholder="切换 Key"
+            value={keyList.current ?? undefined}
+            options={keyList.keys.map((k) => ({ value: k.id, label: k.name }))}
+            notFoundContent="点左下角的“Key”添加"
+            popupMatchSelectWidth={false}
+            onChange={(id: string) => {
+              const k = keyList.keys.find((x) => x.id === id);
+              if (k && id !== keyList.current) void switchKey(k);
+            }}
+          />
+        </div>
       </div>
-      {contentOn && (
-        <span role="status" className="search-status">
-          {contentSearch.trim().length < 2 ? '至少输入 2 个字' : searchError ? '内容搜索失败，请重试' : contentMatches === null ? '正在搜索…' : `内容匹配 ${contentCount} 个对话`}
-        </span>
-      )}
       <div className="sidebar-body">
         {projects.length > 0 && <div className="section-label">项目</div>}
         {projects.length === 0 && online && <div className="more-hint" style={{ paddingLeft: 8 }}>还没有项目。点“新建项目”，选择你电脑上的一个文件夹开始。</div>}
@@ -386,12 +342,11 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
                   {list.map((s) => (
                     <div key={s.id} className={`row session-row${active?.sessionId === s.id ? ' active' : ''}`} onClick={() => onOpen({ projectId: p.projectId, sessionId: s.id })}>
                       <ProviderIcon provider={providerOf(s.provider)} />
-                      <span className="row-text" title={s.snippet ?? sessionTitle(s)}>
-                        {s.id.startsWith('cx-') ? '原生 · ' : ''}{sessionTitle(s)}
-                        {s.snippet && <span className="row-snippet">{s.snippet}</span>}
-                      </span>
+                      <span className="row-text" title={sessionTitle(s)}>{s.id.startsWith('cx-') ? '原生 · ' : ''}{sessionTitle(s)}</span>
                       {working.has(s.id) ? (
                         <LoadingOutlined className="session-working" aria-label="正在工作" />
+                      ) : queuedIds.has(s.id) ? (
+                        <IconTip title="排队中，轮到后自动开始"><ClockCircleOutlined className="session-working session-queued" aria-label="排队中" /></IconTip>
                       ) : finished.has(s.id) ? (
                         <IconTip title="已完成，还没查看"><span className="session-done" aria-label="已完成" /></IconTip>
                       ) : null}
@@ -438,6 +393,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
         {mobile && <BackgroundHint />}
         {online && quota.q && <Quota q={quota.q} />}
         {online && <TodayUsage onOpen={onUsage} codex={providers.some((pv) => pv.id === 'codex')} agy={providers.some((pv) => pv.id === 'agy')} />}
+        {online && <ServerLoad providers={providers} />}
         </div>
         {/* 左下角：主题、Key、用量 */}
         <div className="foot-buttons">
@@ -627,7 +583,7 @@ function useRunning(online: boolean): RunningSession[] {
     load();
     const timer = setInterval(() => document.visibilityState === 'visible' && load(), 6_000);
     const off = cf.chat.onFrame((f) => {
-      if (f.kind !== 'cf_dispatched' && f.kind !== 'complete' && f.kind !== 'cf_canceled' && f.kind !== 'session_upserted') return;
+      if (f.kind !== 'cf_dispatched' && f.kind !== 'cf_queued' && f.kind !== 'complete' && f.kind !== 'cf_canceled' && f.kind !== 'session_upserted') return;
       clearTimeout(soon);
       soon = setTimeout(load, 800);
     });
@@ -723,6 +679,60 @@ function TodayUsage({ onOpen, codex: hasCodex, agy: hasAgy }: { onOpen(): void; 
           </span>
         )}
       </button>
+    </Tooltip>
+  );
+}
+
+/** 整台服务器现在有几个对话在运行 / 并发上限（网关 0.43.0 起；更早的网关不显示）。窗口在前台时每 6 秒读一次，对话开始、结束时补读。 */
+function ServerLoad({ providers }: { providers: ProviderOption[] }) {
+  const [me, setMe] = useState<Me>();
+  useEffect(() => {
+    let alive = true;
+    let soon: ReturnType<typeof setTimeout> | undefined;
+    const load = () => void cf.api.me().then((v) => alive && setMe(v), () => undefined);
+    load();
+    const timer = setInterval(() => document.visibilityState === 'visible' && load(), 6_000);
+    const off = cf.chat.onFrame((f) => {
+      if (f.kind !== 'cf_dispatched' && f.kind !== 'cf_queued' && f.kind !== 'complete' && f.kind !== 'cf_canceled') return;
+      clearTimeout(soon);
+      soon = setTimeout(load, 800);
+    });
+    const onVisible = () => document.visibilityState === 'visible' && load();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      clearTimeout(soon);
+      off();
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+  const b = me?.byProvider;
+  if (!me || !b) return null;
+  const max: Record<Provider, number> = { claude: me.limits.total, codex: me.limits.codexTotal ?? me.limits.total, agy: me.limits.agyTotal ?? me.limits.total };
+  const shown = providers.filter((pv) => pv.ready && b[pv.id]);
+  if (!shown.length) return null;
+  return (
+    <Tooltip
+      placement="right"
+      title={
+        <>
+          <div>这台服务器上所有人正在运行的对话数 / 最多同时运行数，满了要排队</div>
+          {shown.map((pv) => (
+            <div key={pv.id}>{pv.label}：运行 {b[pv.id].active}/{max[pv.id]}{b[pv.id].queued ? ` · 排队 ${b[pv.id].queued}` : ''}</div>
+          ))}
+        </>
+      }
+    >
+      <div className="server-load">
+        {shown.map((pv) => (
+          <span key={pv.id} className={'tu-item' + (b[pv.id].active >= max[pv.id] ? ' full' : '')}>
+            <ProviderIcon provider={pv.id} />
+            {b[pv.id].active}/{max[pv.id]}
+          </span>
+        ))}
+        <span className="sl-label">在用</span>
+      </div>
     </Tooltip>
   );
 }

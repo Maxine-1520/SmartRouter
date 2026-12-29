@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { BrowserWindow, Menu, Notification, Tray, app, clipboard, dialog, ipcMain, nativeImage, powerMonitor, shell } from 'electron';
-import type { Attachment, ConnState, Interjection, RunningSession, ScheduledMessage, SearchResult, HistoryPage, HostControlState, Me, ModelOption, PermissionAnswer, Project, Provider, ProviderOption, QuotaView, SendOptions, SessionSummary, UsageSummary } from '../shared/types';
+import type { Attachment, ConnState, Interjection, RunningReply, ScheduledMessage, SearchResult, HistoryPage, HostControlState, Me, ModelOption, PermissionAnswer, Project, Provider, ProviderOption, QuotaView, SendOptions, SessionSummary, UsageSummary } from '../shared/types';
+import { runningList } from '../shared/types';
 import { diagLog, diagPath, diagStartup, watchWindow } from './diag';
 import { GatewayClient, GatewayHttpError } from './gateway';
 import { HostBridge } from './hostbridge';
@@ -306,10 +307,18 @@ async function start() {
     const r = await dialog.showOpenDialog(window!, { title: '选择要发送的文件', properties: ['openFile', 'multiSelections'] });
     if (r.canceled) return [];
     const out: Attachment[] = [];
+    const failed: Error[] = [];
     for (const file of r.filePaths.slice(0, 10)) {
-      if (statSync(file).size > 10 * 1024 * 1024) throw new Error(`${basename(file)} 超过 10 MB，无法上传`);
-      out.push(await uploadBuffer(basename(file), MIME[extname(file).toLowerCase()] ?? 'application/octet-stream', readFileSync(file)));
+      try {
+        if (statSync(file).size > 10 * 1024 * 1024) throw new Error(`${basename(file)} 超过 10 MB，无法上传`);
+        out.push(await uploadBuffer(basename(file), MIME[extname(file).toLowerCase()] ?? 'application/octet-stream', readFileSync(file)));
+      } catch (e) {
+        failed.push(e instanceof Error ? e : new Error(String(e)));
+      }
     }
+    // 个别文件失败不影响其他已经传好的（与手机一致）
+    if (failed.length && !out.length) throw failed[0]!;
+    if (failed.length) void dialog.showMessageBox(window!, { type: 'warning', message: `有 ${failed.length} 个文件没有上传成功`, detail: failed.map((e) => e.message).join('\n') });
     return out;
   });
   handle('api:uploadBytes', (name: string, type: string, data: Uint8Array) => uploadBuffer(String(name).slice(0, 200), String(type).slice(0, 100), Buffer.from(data)));
@@ -365,7 +374,7 @@ async function start() {
   handle('chat:send', (sessionId: string, content: string, options: SendOptions) => requireClient().send(sessionId, content, options));
   ipcMain.on('chat:abort', (_e, sessionId: string) => client?.abort(sessionId));
   ipcMain.on('chat:stopTask', (_e, sessionId: string, taskId: string) => client?.stopTask(String(sessionId), String(taskId)));
-  handle('api:running', async () => (await requireClient().http<{ running: RunningSession[] }>('GET', '/v1/running')).running);
+  handle('api:running', async () => runningList(await requireClient().http<RunningReply>('GET', '/v1/running')));
   handle('chat:sendNow', (sessionId: string, content: string, options: SendOptions) => requireClient().sendNow(sessionId, content, options));
   handle('chat:interject', (sessionId: string, content: string) => requireClient().interject(sessionId, String(content).slice(0, 20_000)));
   handle('api:scheduled', async (sessionId?: string) =>

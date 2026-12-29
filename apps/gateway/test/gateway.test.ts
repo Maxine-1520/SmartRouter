@@ -2,7 +2,7 @@
  * 端到端：假 CloudCLI（HTTP + /ws）+ 真网关（自签证书）+ ws 客户端。
  * 验证 Key 鉴权、按 Key 隔离项目/会话、聊天转发过滤、排队与断线后补发。
  */
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer, type Server } from 'node:http';
 import { get as httpsGet } from 'node:https';
@@ -13,6 +13,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { connect, createServer as createTcpServer } from 'node:net';
 import { Gateway } from '../src/server.js';
 import { digestOf } from '../src/state.js';
+import { encodeProjectDir } from '../src/usage.js';
 import { imageDigest } from '../src/historyimages.js';
 import { agyCli, fakeAgy } from './fakeagy.js';
 
@@ -36,6 +37,9 @@ const stubbornTasks = new Set<string>();
 const busyElsewhere = new Set<string>();
 /** 经 CloudCLI 删除的项目（ID:force） */
 const deletedProjects: string[] = [];
+/** 向 CloudCLI 要过对话记录的会话 */
+const historyAsked: string[] = [];
+const claudeProjectsDir = mkdtempSync(join(tmpdir(), 'cfgw-projects-'));
 /** 每个会话当前这一轮的事件（订阅时补发） */
 const runEvents = new Map<string, Frame[]>();
 /** 新建会话时收到的类型（会话 ID → provider） */
@@ -145,6 +149,7 @@ function fakeCloudCli(): Promise<Server> {
     if (m) {
       const path = sessions.get(m[1]!);
       if (!path) return send(404, { error: 'nope' });
+      if (m[2]) historyAsked.push(m[1]!);
       if (m[2] && url.searchParams.get('limit') === '7') {
         // 大段工具输出：网关只转发界面会显示的前 4000 字左右
         const big = 'x'.repeat(50_000);
@@ -355,6 +360,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 });
 `;
 
+/** 假的整机内存占用（百分比） */
+let memoryUsed = 10;
+
 beforeAll(async () => {
   cloud = await fakeCloudCli();
   // 用户原有的 Claude Code 设置：登记插话钩子时必须原样保留
@@ -376,7 +384,10 @@ beforeAll(async () => {
     sshDir: mkdtempSync(join(tmpdir(), 'cfgw-ssh-')),
     cloudcli: { baseUrl: `http://127.0.0.1:${(cloud.address() as { port: number }).port}`, username: 'u', password: 'p' },
     offlineStopMs: 1_500,
+    memory: () => ({ usedBytes: memoryUsed * 1024 ** 3, totalBytes: 100 * 1024 ** 3 }),
     claudeSettingsPath: settingsPath,
+    claudeProjectsDir,
+    bigTranscriptBytes: 20_000,
     claudeSessionsDir: mkdtempSync(join(tmpdir(), 'cfgw-sessions-')),
     codexHome,
     codexBin: join(codexHome, 'fake-codex.js'),
@@ -385,7 +396,7 @@ beforeAll(async () => {
     assetsDir: '/assets',
     agy: { launcher: fakeAgy().launcher, cli: agyCli, cancelGraceMs: 300 },
   });
-  gateway.state.setLimits({ total: 1, perKey: 1, queue: 3 });
+  gateway.state.setLimits({ total: 1, perKey: 1, codexTotal: 1, codexPerKey: 1, queue: 3 });
   gateway.state.issue(digestOf(secretA), 'A');
   gateway.state.issue(digestOf(secretB), 'B');
   // 同机可能已有正式网关在监听 47100。给测试 Key 预留系统选择的回环端口，不连接真实服务。
@@ -556,10 +567,87 @@ describe('gateway', () => {
     a.ws.close();
   });
 
+  it('shows a queued message again after switching back or reconnecting, and hands it back when canceled', async () => {
+    const a = await client(secretA);
+    await a.next((f) => f.kind === 'cf_hello');
+    a.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionA, content: 'hold', clientMessageId: 'sw1' }));
+    await a.next((f) => f.kind === 'stream_delta' && f.sessionId === sessionA);
+    const b = await client(secretB);
+    await b.next((f) => f.kind === 'cf_hello');
+    b.ws.send(JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId: sessionB, lastSeq: 0 }] }));
+    await b.next((f) => f.kind === 'cf_not_queued' && f.sessionId === sessionB);
+    b.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionB, content: '排队的话', clientMessageId: 'sw2' }));
+    expect(await b.next((f) => f.kind === 'cf_queued')).toMatchObject({ position: 1, reason: 'server', provider: 'claude', active: 1, max: 1 });
+    expect((await api(secretB, 'GET', '/v1/running')).body.queued).toMatchObject([{ sessionId: sessionB }]);
+    expect((await api(secretA, 'GET', '/v1/running')).body.queued).toEqual([]);
+    b.ws.close();
+    // 重连后重新打开：排队情况和消息原文（不含附加说明）都在；用户取消后内容还回来
+    const c = await client(secretB);
+    await c.next((f) => f.kind === 'cf_hello');
+    c.ws.send(JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId: sessionB, lastSeq: 0 }] }));
+    expect(await c.next((f) => f.kind === 'cf_queued')).toMatchObject({ position: 1, content: '排队的话', clientMessageId: 'sw2' });
+    c.ws.send(JSON.stringify({ type: 'chat.abort', sessionId: sessionB }));
+    expect(await c.next((f) => f.kind === 'cf_canceled')).toMatchObject({ content: '排队的话', clientMessageId: 'sw2', restore: true });
+    // 重连后的新连接也能收到"开始运行"
+    c.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionB, content: 'hi', clientMessageId: 'sw3' }));
+    await c.next((f) => f.kind === 'cf_queued' && f.clientMessageId === 'sw3');
+    c.ws.close();
+    const d = await client(secretB);
+    await d.next((f) => f.kind === 'cf_hello');
+    d.ws.send(JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId: sessionB, lastSeq: 0 }] }));
+    await d.next((f) => f.kind === 'cf_queued' && f.clientMessageId === 'sw3');
+    a.ws.send(JSON.stringify({ type: 'chat.abort', sessionId: sessionA }));
+    await d.next((f) => f.kind === 'cf_dispatched' && f.clientMessageId === 'sw3');
+    await d.next((f) => f.kind === 'complete' && f.sessionId === sessionB);
+    // 离线太久被取消的：下次打开这个对话时还回来，只还一次
+    a.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionA, content: 'hold', clientMessageId: 'sw4' }));
+    await a.next((f) => f.kind === 'cf_dispatched' && f.clientMessageId === 'sw4');
+    d.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionB, content: '离线的话', clientMessageId: 'sw5' }));
+    await d.next((f) => f.kind === 'cf_queued' && f.clientMessageId === 'sw5');
+    d.ws.close();
+    await new Promise((r) => setTimeout(r, 1_900));
+    const e = await client(secretB);
+    await e.next((f) => f.kind === 'cf_hello');
+    const sub = JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId: sessionB, lastSeq: 0 }] });
+    e.ws.send(sub);
+    expect(await e.next((f) => f.kind === 'cf_canceled')).toMatchObject({ content: '离线的话', restore: true, reason: '客户端离线' });
+    e.ws.send(sub);
+    await e.next((f) => f.kind === 'cf_not_queued');
+    a.ws.send(JSON.stringify({ type: 'chat.abort', sessionId: sessionA }));
+    await a.next((f) => f.kind === 'complete' && f.sessionId === sessionA);
+    a.ws.close();
+    e.ws.close();
+  }, 20_000);
+
+  it('queues for memory with a reason and starts by itself once memory drops', async () => {
+    gateway.state.setLimits({ total: 2, memoryPercent: 80 });
+    const a = await client(secretA);
+    await a.next((f) => f.kind === 'cf_hello');
+    a.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionA, content: 'hold', clientMessageId: 'mem1' }));
+    await a.next((f) => f.kind === 'stream_delta' && f.sessionId === sessionA);
+    memoryUsed = 85;
+    const b = await client(secretB);
+    await b.next((f) => f.kind === 'cf_hello');
+    b.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionB, content: 'hi', clientMessageId: 'mem2' }));
+    expect(await b.next((f) => f.kind === 'cf_queued')).toMatchObject({ position: 1, reason: 'memory' });
+    expect(gateway.manage({ op: 'status' })).toMatchObject({ memoryWaiting: 1, limits: { memoryPercent: 80 } });
+    expect((await api(secretB, 'GET', '/v1/me')).body).toMatchObject({ limits: { total: 2 }, byProvider: { claude: { active: 1, queued: 1 }, codex: { active: 0, queued: 0 } } });
+    memoryUsed = 10;
+    // 不用谁来触发：网关每 4 秒复查一次
+    await b.next((f) => f.kind === 'complete' && f.sessionId === sessionB);
+    a.ws.send(JSON.stringify({ type: 'chat.abort', sessionId: sessionA }));
+    await a.next((f) => f.kind === 'complete' && f.sessionId === sessionA);
+    a.ws.close();
+    b.ws.close();
+    gateway.state.setLimits({ total: 1 });
+  }, 15_000);
+
   it('tells the manager which key is running, queued, or only has background work', async () => {
     const idA = gateway.state.byDigest(digestOf(secretA))!.id;
     const idB = gateway.state.byDigest(digestOf(secretB))!.id;
-    const perKey = () => (gateway.manage({ op: 'status' }) as { perKey: Record<string, { active: number; queued: number; background: number }> }).perKey;
+    type Count = { active: number; queued: number; background: number };
+    const perKey = () => (gateway.manage({ op: 'status' }) as { perKey: Record<string, Count & { byProvider: Record<string, Count> }> }).perKey;
+    const none = { active: 0, queued: 0, background: 0 };
     const a = await client(secretA);
     await a.next((f) => f.kind === 'cf_hello');
     a.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionA, content: 'hold', clientMessageId: 'rt1' }));
@@ -568,15 +656,15 @@ describe('gateway', () => {
     await b.next((f) => f.kind === 'cf_hello');
     b.ws.send(JSON.stringify({ type: 'chat.send', sessionId: sessionB, content: 'hi', clientMessageId: 'rt2' }));
     await b.next((f) => f.kind === 'cf_queued');
-    expect(perKey()[idA]).toEqual({ active: 1, queued: 0, background: 0 });
-    expect(perKey()[idB]).toEqual({ active: 0, queued: 1, background: 0 });
+    expect(perKey()[idA]).toEqual({ active: 1, queued: 0, background: 0, byProvider: { claude: { ...none, active: 1 }, codex: none, agy: none } });
+    expect(perKey()[idB]).toEqual({ active: 0, queued: 1, background: 0, byProvider: { claude: { ...none, queued: 1 }, codex: none, agy: none } });
     a.ws.send(JSON.stringify({ type: 'chat.abort', sessionId: sessionA }));
     await a.next((f) => f.kind === 'complete' && f.sessionId === sessionA);
     await b.next((f) => f.kind === 'complete' && f.sessionId === sessionB);
     // 这一轮结束、只剩后台任务：算作这把 Key 的后台任务
     backgroundOnly.add(sessionB);
     await gateway.reconcileNow();
-    expect(perKey()[idB]).toEqual({ active: 0, queued: 0, background: 1 });
+    expect(perKey()[idB]).toEqual({ active: 0, queued: 0, background: 1, byProvider: { claude: { ...none, background: 1 }, codex: none, agy: none } });
     expect(perKey()[idA]).toBeUndefined();
     backgroundOnly.delete(sessionB);
     await gateway.reconcileNow();
@@ -1180,6 +1268,7 @@ describe('gateway', () => {
     };
     const first = await sendAndSee('g1');
     expect(first.startsWith('task\n\n本机是 MY-PC')).toBe(true);
+    expect(first).toContain('这类任务放到上面的本机上运行');
     expect(first).toContain('LaTeX 公式');
     expect(first).toContain('C:\\Users\\me\\论文');
     expect(first).toContain('ssh -F ');
@@ -1412,6 +1501,7 @@ describe('gateway', () => {
     };
     const first = await sendAndSee('mob1', '帮我写首诗');
     expect(first.startsWith('帮我写首诗\n\n这台服务器（VPS）的硬盘不大')).toBe(true);
+    expect(first).toContain('严禁在这台服务器（VPS）上运行 CPU 或内存密集的任务');
     expect(first).toContain('LaTeX 公式');
     expect(first).not.toContain('ssh -F');
     await phone.next((f) => f.kind === 'complete');
@@ -1448,6 +1538,9 @@ describe('gateway', () => {
     phone.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content: 'hi', clientMessageId: 'sync0' }));
     await phone.next((f) => f.kind === 'complete' && f.sessionId === sessionId);
     await new Promise((r) => setTimeout(r, 100));
+    // 另一台设备不必等这一轮结束就能看到发了什么，而且只有原话
+    expect(await pc.next((f) => f.kind === 'cf_user_message' && f.clientMessageId === 'sync0')).toMatchObject({ sessionId, content: 'hi' });
+    expect(phone.frames.some((f) => f.kind === 'cf_user_message')).toBe(false);
     pc.frames.length = 0;
     phone.frames.length = 0;
     // 手机发起新的一轮：电脑同样收到正在运行和流式输出
@@ -1464,6 +1557,50 @@ describe('gateway', () => {
     expect(pc.frames.some((f) => f.sessionId === other && f.kind !== 'session_upserted')).toBe(false);
     phone.ws.close();
     pc.ws.close();
+  });
+
+  it('tells every device of the key when projects or conversations change, and no other key', async () => {
+    const pc = await client(secretA);
+    const phone = await client(secretA, true);
+    const stranger = await client(secretB);
+    for (const c of [pc, phone, stranger]) await c.next((f) => f.kind === 'cf_hello');
+    const changed = async (act: () => Promise<unknown>) => {
+      pc.frames.length = 0;
+      phone.frames.length = 0;
+      await act();
+      const frame = await phone.next((f) => f.kind === 'cf_projects_changed');
+      expect(await pc.next((f) => f.kind === 'cf_projects_changed')).toEqual(frame);
+      return frame;
+    };
+    let projectId = '';
+    let sessionId = '';
+    await changed(async () => (projectId = (await api(secretA, 'POST', '/v1/projects', { name: '同步' })).body.project.projectId));
+    await changed(async () => (sessionId = (await api(secretA, 'POST', '/v1/sessions', { projectId })).body.sessionId));
+    await changed(() => api(secretA, 'PUT', `/v1/projects/${projectId}/folder`, { folder: 'C:\\sync' }));
+    await changed(() => api(secretA, 'PUT', `/v1/sessions/${sessionId}`, { summary: '新名字' }));
+    expect(await changed(() => api(secretA, 'DELETE', `/v1/sessions/${sessionId}`))).toMatchObject({ removedSession: sessionId });
+    expect(await changed(() => api(secretA, 'DELETE', `/v1/projects/${projectId}`))).toMatchObject({ removedProject: projectId });
+    expect(stranger.frames.some((f) => f.kind === 'cf_projects_changed')).toBe(false);
+    for (const c of [pc, phone, stranger]) c.ws.close();
+  });
+
+  it('hands an interjection that missed the turn to one device only and tells the others', async () => {
+    const sessionId = (await api(secretA, 'POST', '/v1/sessions', { projectId: projectA })).body.sessionId;
+    const phone = await client(secretA, true);
+    const pc = await client(secretA);
+    const idle = await client(secretA, true); // 最后连上，但没打开这个对话
+    for (const c of [phone, pc, idle]) await c.next((f) => f.kind === 'cf_hello');
+    for (const c of [phone, pc]) {
+      c.ws.send(JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId, lastSeq: 0 }] }));
+      await c.next((f) => f.kind === 'chat_subscribed' && f.sessionId === sessionId);
+    }
+    expect(gateway.hub.fallbackInterject(gateway.state.keys()[0]!.id, sessionId, { kind: 'cf_interject_fallback', sessionId, clientMessageIds: ['x1'], content: '补充' })).toBe(true);
+    expect((await pc.next((f) => f.kind === 'cf_interject_fallback')).content).toBe('补充');
+    const told = await phone.next((f) => f.kind === 'cf_interject_fallback');
+    expect(told.clientMessageIds).toEqual(['x1']);
+    expect(told.content).toBeUndefined();
+    expect(idle.frames.some((f) => f.kind === 'cf_interject_fallback')).toBe(false);
+    for (const c of [phone, pc, idle]) c.ws.close();
   });
 
   it('pushes the cached server quota to clients when they connect and whenever it is read', async () => {
@@ -1555,6 +1692,18 @@ describe('gateway', () => {
     });
     expect(plain.encoding).toBeUndefined();
     expect(JSON.parse(plain.body).messages).toHaveLength(3);
+  });
+
+  it('compresses chat traffic for clients that support it and still serves those that do not', async () => {
+    const a = await client(secretA);
+    await a.next((f) => f.kind === 'cf_hello');
+    expect(a.ws.extensions).toContain('permessage-deflate');
+    const plain = new WebSocket(base.replace('https', 'wss') + '/v1/ws?client=mobile', { headers: { authorization: 'Bearer ' + secretA }, perMessageDeflate: false });
+    const hello = await new Promise<Frame>((r, no) => (plain.once('message', (d) => r(JSON.parse(String(d)) as Frame)), plain.once('error', no)));
+    expect(plain.extensions).toBe('');
+    expect(hello.kind).toBe('cf_hello');
+    a.ws.close();
+    plain.close();
   });
 
   it('allows a single desktop and concurrent phone and VS Code connections without sharing host registration', async () => {
@@ -1838,6 +1987,47 @@ describe('gateway', () => {
     const again = (await api(secretA, 'GET', `/v1/sessions/${sessionA}/messages?limit=9`)).body as typeof page;
     expect(again.messages[0]!.images[0]!.path).toMatch(/^cf-history\/[0-9a-f]{16}-[0-9a-f]{64}\.png$/);
     expect(again.messages[0]!.images[0]!.name).toBe('图片');
+  });
+
+  it('reads huge Claude conversations itself instead of asking CloudCLI', async () => {
+    const provider = 'prov-' + sessionA;
+    const dir = join(claudeProjectsDir, encodeProjectDir(sessions.get(sessionA)!));
+    const file = join(dir, provider + '.jsonl');
+    mkdirSync(dir, { recursive: true });
+    const line = (i: number, content: unknown, role = 'assistant') => JSON.stringify({ type: role, uuid: 'big' + i, sessionId: provider, timestamp: new Date(1_800_000_000_000 + i * 1000).toISOString(), message: { role, model: 'claude-opus-5-6', content, usage: { input_tokens: 10, output_tokens: 5 } } }) + '\n';
+    type Page = { messages: Array<{ id: string; sessionId: string; content?: string; images?: Array<{ path?: string; data?: string }> }>; hasMore: boolean; tokenUsage: { used: number; total: number } };
+    const read = async (qs: string, secret = secretA) => (await api(secret, 'GET', `/v1/sessions/${sessionA}/messages?${qs}`)) as { status: number; body: Page };
+    const png = Buffer.from('big-png').toString('base64');
+
+    // 小文件：照旧由 CloudCLI 读
+    writeFileSync(file, line(0, '小'));
+    historyAsked.length = 0;
+    expect((await read('limit=3')).body.messages[0]!.content).toBe('hello');
+    expect(historyAsked).toEqual([sessionA]);
+
+    historyAsked.length = 0;
+    writeFileSync(file, Array.from({ length: 300 }, (_, i) => line(i, '回答' + i)).join('') + line(300, [{ type: 'text', text: '看图' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } }], 'user') + line(301, '完'));
+    const page = await read('limit=3');
+    expect(page.status).toBe(200);
+    expect(page.body.messages.map((m) => m.id)).toEqual(['big299', 'big300_text_0', 'big301']);
+    expect(page.body.messages[0]!.sessionId).toBe(sessionA);
+    expect(page.body.messages[1]!.images![0]!.path).toMatch(/^cf-history\/[0-9a-f]{16}-[0-9a-f]{64}\.png$/);
+    expect(page.body.messages[1]!.images![0]!.data).toBeUndefined();
+    expect(page.body).toMatchObject({ hasMore: true, tokenUsage: { used: 15 } });
+    expect((await read('limit=3&offset=3')).body.messages.at(-1)!.content).toBe('回答298');
+    // 不带条数：最多 500 条；别的 Key 看不到
+    expect((await read('')).body.messages).toHaveLength(302);
+    expect((await read('limit=3', secretB)).status).toBe(404);
+    expect((await api(secretA, 'GET', `/v1/sessions/${sessionA}/token-usage`)).body).toMatchObject({ used: 15 });
+
+    // 读不了：报错，绝不退回 CloudCLI
+    const broken = gateway as unknown as { bigHistory: { page: unknown } };
+    const original = broken.bigHistory.page;
+    broken.bigHistory.page = () => Promise.reject(new Error('EIO'));
+    expect((await read('limit=3')).status).toBe(503);
+    broken.bigHistory.page = original;
+    expect(historyAsked).toEqual([]);
+    unlinkSync(file);
   });
 
   it('sends Word attachments as the original file only', async () => {

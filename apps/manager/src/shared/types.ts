@@ -40,7 +40,7 @@ export interface ServerView {
   /** Antigravity 额度（网关 0.35.0 起，和 Claude 额度一起刷新）：按模型分组，各有 5 小时与每周两个窗口；服务器上没有 agy 时为空 */
   agyQuota: Observed<{ groups: AgyQuotaGroup[] }>;
   /** SmartRouter 网关当前运行/排队数（每 10 秒） */
-  gateway: Observed<{ installed: boolean; active?: number; queued?: number; limits?: GatewayLimits; byProvider?: GatewayLoadByProvider; error?: string }>;
+  gateway: Observed<{ installed: boolean; active?: number; queued?: number; limits?: GatewayLimits; byProvider?: GatewayLoadByProvider; memoryWaiting?: number | null; error?: string }>;
 }
 
 export interface NewServerInput {
@@ -72,6 +72,8 @@ export interface GatewayLimits {
   /** Antigravity 对话：单 Key 同时运行数（网关 0.35.0 起） */
   agyPerKey?: number;
   queue: number;
+  /** 内存保护：整机内存占用到这个百分比后新消息先排队，0 = 关闭（网关 0.43.0 起） */
+  memoryPercent?: number;
 }
 
 export interface AgyQuotaGroup {
@@ -125,6 +127,8 @@ export interface KeyRuntime {
   queued: number;
   /** 这一轮已结束、只剩后台任务的会话 */
   background: number;
+  /** 按对话类型分开的数量（网关 0.48.0 起） */
+  byProvider?: Record<KeyProvider, { active: number; queued: number; background: number }>;
 }
 
 export interface GatewayStatusView {
@@ -140,7 +144,7 @@ export interface GatewayStatusView {
   origin?: string;
   port?: number;
   needsUpdate: boolean;
-  runtime?: { active: number; queued: number; limits: GatewayLimits; perKey?: Record<string, KeyRuntime> };
+  runtime?: { active: number; queued: number; limits: GatewayLimits; byProvider?: GatewayLoadByProvider; memoryWaiting?: number; perKey?: Record<string, KeyRuntime> };
   /** 网关证书（0.18.0 起由 Let's Encrypt 签发，自动续期） */
   tls?: { state: 'ok' | 'pending' | 'error'; notAfter?: string; error?: string };
   keys?: GatewayKeyView[];
@@ -230,6 +234,8 @@ export interface ServerInfoView {
   /** 工作用户的 agy 版本、是否已用 Google 账号登录（部署端 2.1 起） */
   agyVersion?: string;
   agyLoggedIn?: boolean;
+  /** SSH 防爆破：正在封禁和累计封禁的 IP 数；没装或没在运行时为 null（部署端 2.8 起） */
+  sshGuard?: { banned: number; total: number } | null;
   desktopReady: boolean;
   activeJobs: Array<{ jobId: string; operation: string }>;
 }
@@ -284,7 +290,8 @@ export interface ManagerApi {
     status(id: string): Promise<GatewayStatusView>;
     install(id: string, cloudcli?: CloudCliCredentials): Promise<{ version: string; origin: string; log: string[] }>;
     issue(id: string, note: string, name: string): Promise<{ id: string; ticket: string }>;
-    updateKey(id: string, keyId: string, patch: KeyPatch): Promise<unknown>;
+    /** 返回改后的这把 Key */
+    updateKey(id: string, keyId: string, patch: KeyPatch): Promise<GatewayKeyView>;
     deleteKey(id: string, keyId: string): Promise<unknown>;
     /** 这把 Key 的已用额度归零 */
     resetUsage(id: string, keyId: string): Promise<unknown>;

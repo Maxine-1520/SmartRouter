@@ -133,6 +133,8 @@ export interface Limits {
   agyPerKey: number;
   /** 排队上限 */
   queue: number;
+  /** 内存保护：整机内存占用到这个百分比后，新消息先排队（0.43.0 起）；0 = 关闭 */
+  memoryPercent: number;
 }
 
 interface StateFile {
@@ -156,7 +158,7 @@ export function validFolder(value: unknown): string {
   return folder;
 }
 
-export const DEFAULT_LIMITS: Limits = { total: 4, perKey: 1, codexTotal: 4, codexPerKey: 1, agyTotal: 4, agyPerKey: 1, queue: 12 };
+export const DEFAULT_LIMITS: Limits = { total: 4, perKey: 2, codexTotal: 5, codexPerKey: 2, agyTotal: 2, agyPerKey: 1, queue: 12, memoryPercent: 80 };
 
 export function digestOf(secret: string): string {
   return createHash('sha256').update(secret).digest('hex');
@@ -191,9 +193,13 @@ export class GatewayState {
       : { version: 1, keys: [], limits: { ...DEFAULT_LIMITS } };
     // 0.27.0 以前只有一组并发数（Claude、Codex 合算）：升级后 Codex 先沿用同样的数值；0.35.0 新增的 Antigravity 也一样
     const stored: Partial<Limits> = this.data.limits ?? {};
-    const total = stored.total ?? DEFAULT_LIMITS.total;
-    const perKey = stored.perKey ?? DEFAULT_LIMITS.perKey;
-    this.data.limits = { ...DEFAULT_LIMITS, codexTotal: total, codexPerKey: perKey, agyTotal: total, agyPerKey: perKey, ...stored };
+    const { total, perKey } = stored;
+    this.data.limits = {
+      ...DEFAULT_LIMITS,
+      ...(total === undefined ? {} : { codexTotal: total, agyTotal: total }),
+      ...(perKey === undefined ? {} : { codexPerKey: perKey, agyPerKey: perKey }),
+      ...stored,
+    };
   }
 
   private save() {
@@ -211,6 +217,10 @@ export class GatewayState {
       if (value !== undefined) merged[name] = value;
     }
     for (const [name, value] of Object.entries(merged)) {
+      if (name === 'memoryPercent') {
+        if (!Number.isInteger(value) || (value !== 0 && (value < 50 || value > 95))) throw new Error('内存保护的百分比要在 50 到 95 之间（0 为关闭）');
+        continue;
+      }
       if (!Number.isInteger(value) || value < (name === 'queue' ? 0 : 1) || value > 1000) throw new Error(`限额 ${name} 无效`);
     }
     this.data.limits = merged;

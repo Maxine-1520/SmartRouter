@@ -71,7 +71,7 @@ export const readWorkAccount = (ssh: SshSupervisor, prefix: string) => runPython
 export function readQuota(ssh: SshSupervisor, prefix: string, account: { username: string; home: string }): Promise<QuotaWindows> {
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(account.username) || !account.home.startsWith('/')) throw new Error('工作账户信息无效');
   const asUser = `${prefix}runuser -u ${quote(account.username)} -- env -i HOME=${quote(account.home)} PATH=/usr/bin:/bin LANG=C.UTF-8 `;
-  return runPython<QuotaWindows>(ssh, claudeUsageScript, { prefix: asUser, timeoutMs: 40_000 });
+  return runPython<QuotaWindows>(ssh, claudeUsageScript, { prefix: asUser, timeoutMs: 75_000 });
 }
 
 /** 服务器实际出口 IP（经服务器自身网络访问）。 */
@@ -91,9 +91,11 @@ export interface GatewayRuntime {
   active?: number;
   queued?: number;
   /** total/perKey 是 Claude 的；codexTotal/codexPerKey 是 Codex 的（0.28.0 起分开算）；agyTotal/agyPerKey 是 Antigravity 的（0.35.0 起） */
-  limits?: { total: number; perKey: number; codexTotal?: number; codexPerKey?: number; agyTotal?: number; agyPerKey?: number; queue: number };
+  limits?: { total: number; perKey: number; codexTotal?: number; codexPerKey?: number; agyTotal?: number; agyPerKey?: number; queue: number; memoryPercent?: number };
   /** 按对话类型分的运行/排队数（0.28.0 起；agy 0.35.0 起） */
   byProvider?: Record<'claude' | 'codex', { active: number; queued: number }> & { agy?: { active: number; queued: number } };
+  /** 有并发名额、在等内存降下来的排队数（0.43.0 起） */
+  memoryWaiting?: number | null;
   /** 网关缓存的最近一次额度（0.20.0 起；只读缓存，不触发查询） */
   quota?: GatewayQuota | null;
   error?: string;

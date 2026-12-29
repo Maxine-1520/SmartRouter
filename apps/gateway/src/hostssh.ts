@@ -91,6 +91,9 @@ export function muxPath(dir: string): string | undefined {
 export const DISK_REMINDER =
   '这台服务器（VPS）的硬盘不大，不建议在服务器的 Linux 系统上长期存放大文件：临时生成的大文件和下载的资料，确定不再需要时可以顺手清理，需要保留的成果可以写进回复里。用户发来的附件（~/.cloudcli/assets 下）会在三天后自动清理，请不要手动删除它们。';
 
+/** 服务器配置低、多人共用：重活会拖垮所有人的对话，明确禁止；该去哪里跑由调用处补上。 */
+const NO_HEAVY_TASKS = '严禁在这台服务器（VPS）上运行 CPU 或内存密集的任务（例如编译、打包、大型测试、大批量数据处理）：它配置低、由多人共用，会拖慢甚至卡死所有人的对话。';
+
 /**
  * Claude Code 的系统提示说输出显示在终端里，Claude 因此不太敢用公式和复杂排版。
  * 实际上 SmartRouter 客户端（电脑、手机）会像 Claude 桌面版一样渲染 Markdown 与 LaTeX，这里明确告诉它。
@@ -117,7 +120,7 @@ export function projectInput(text: string, prompt?: { before: string; after: str
 }
 
 export function serverGuidance(pcOffline = false): string {
-  const base = `${DISK_REMINDER}\n\n${RENDER_HINT}\n\n${NO_ARTIFACT_HINT}`;
+  const base = `${DISK_REMINDER}\n\n${NO_HEAVY_TASKS}确实需要时先告诉用户，改在用户的电脑上运行。\n\n${RENDER_HINT}\n\n${NO_ARTIFACT_HINT}`;
   return pcOffline ? `用户正在手机上对话，用户的电脑当前不在线：这次无法操作电脑上的项目文件夹，需要时请告诉用户先打开电脑上的客户端。\n\n${base}` : base;
 }
 
@@ -134,8 +137,54 @@ export function hostGuidance(host: HostRecord, folder: string, configPath: strin
     '',
     DISK_REMINDER.replace('需要保留的成果可以写进回复里', '需要保留的成果建议保存到上面的本机项目目录里'),
     '',
+    `${NO_HEAVY_TASKS}这类任务放到上面的本机上运行。`,
+    '',
     RENDER_HINT,
     '',
     NO_ARTIFACT_HINT,
   ].join('\n');
+}
+
+/** 附加说明各段的开头，含以前网关的写法。改上面的说明时，新段落的开头要加到这里，否则会显示给用户。 */
+const HOST_START = /^本机是 [^\n]{1,100}（`Windows`），/;
+const PHONE_START = '用户正在手机上对话，用户的电脑当前不在线';
+const DISK_START = '这台服务器（VPS）的硬盘';
+const OTHER_STARTS = [
+  '需要操作项目时，通过 `ssh -F ',
+  '注意：SSH 登录后所在的是 Windows 用户主目录',
+  '如果操作失败，先检查实际错误',
+  '严禁在这台服务器（VPS）上运行',
+  '你的回复会在 SmartRouter 图形界面里渲染',
+  '用户是在 SmartRouter 图形客户端',
+  '不要把文章、报告、方案、页面等内容发布到 claude.ai',
+];
+
+/**
+ * 去掉网关附在用户消息后面的说明，只留用户的原话（给客户端显示用；交给 AI 的内容不变）。
+ * 按段落认：只去掉最后一份；用户自己引用过的那份、以及说明后面 CloudCLI 接的内容都保留。
+ */
+export function stripGuidance(text: string): string {
+  if (!text.includes('本机是 ') && !text.includes(DISK_START)) return text;
+  const parts = text.split('\n\n');
+  const opens = (p: string) => HOST_START.test(p) || p.startsWith(PHONE_START);
+  const known = (p: string) => opens(p) || p.startsWith(DISK_START) || OTHER_STARTS.some((s) => p.startsWith(s));
+  let end = parts.length;
+  while (end > 0 && !known(parts[end - 1]!)) end--;
+  let first = end;
+  while (first > 0 && known(parts[first - 1]!)) first--;
+  // 一份说明里"硬盘"一段最多出现一次：往前遇到第二次，说明已经是用户引用的另一份
+  let start = -1;
+  let disk = false;
+  for (let i = end - 1; i >= first; i--) {
+    if (parts[i]!.startsWith(DISK_START)) {
+      if (disk) break;
+      disk = true;
+      start = i;
+    } else if (opens(parts[i]!)) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return text;
+  return [...parts.slice(0, start), ...parts.slice(end)].join('\n\n');
 }

@@ -21,10 +21,13 @@ import {
   Tag,
   Tooltip,
   Typography,
+  Switch,
 } from 'antd';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPolicy, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
+import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch, KeyPolicy, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
 import { ago } from '../format';
+import { LoadText } from './LoadText';
+import { addEdit, applyKey, dropEdit, withEdits, type KeyEdits } from '../keyEdits';
 
 const api = window.claudefans;
 export const cleanError = (e: unknown) => String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
@@ -41,6 +44,7 @@ export function gatewayTag(s?: GatewayStatusView) {
 
 /** 全体网关管理：左侧服务器列表，右侧所选服务器的网关、Key 与项目。 */
 export function GatewayCenter({ open, servers, onClose }: { open: boolean; servers: ServerView[]; onClose(): void }) {
+  const { message } = AntApp.useApp();
   const [selected, setSelected] = useState<string>();
   const [statuses, setStatuses] = useState<Record<string, GatewayStatusView>>({});
   const ready = servers.filter((s) => s.ssh.state === 'ready');
@@ -49,6 +53,26 @@ export function GatewayCenter({ open, servers, onClose }: { open: boolean; serve
     const status = await api.gateway.status(id);
     setStatuses((m) => ({ ...m, [id]: status }));
     return status;
+  };
+
+  // 改 Key（开关 AI 服务、备注、撤销/恢复）：点了立即显示，后台只发一条命令；失败就改回来并提示。
+  // 记在这一层，切到别的服务器再回来也不会丢
+  const [edits, setEdits] = useState<Record<string, KeyEdits | undefined>>({});
+  const editSeq = useRef(0);
+  const updateKey = async (id: string, keyId: string, patch: KeyPatch, done?: string) => {
+    const seq = ++editSeq.current;
+    setEdits((m) => ({ ...m, [id]: addEdit(m[id], keyId, seq, patch) }));
+    try {
+      const updated = await api.gateway.updateKey(id, keyId, patch);
+      setStatuses((m) => ({ ...m, [id]: applyKey(m[id], updated) ?? m[id]! }));
+      if (done) message.success(done);
+    } catch (e) {
+      message.error('修改失败，已恢复原样：' + cleanError(e));
+      // 超时的话服务器上可能其实改了：重新读一次，以服务器为准
+      void refresh(id).catch(() => undefined);
+    } finally {
+      setEdits((m) => ({ ...m, [id]: dropEdit(m[id], keyId, seq) }));
+    }
   };
 
   useEffect(() => {
@@ -83,7 +107,7 @@ export function GatewayCenter({ open, servers, onClose }: { open: boolean; serve
           ) : server.ssh.state !== 'ready' ? (
             <Alert type="warning" showIcon message="这台服务器的 SSH 尚未连接，连接后才能管理网关。" />
           ) : (
-            <ServerGateway key={server.id} server={server} status={statuses[server.id]} onRefresh={() => refresh(server.id)} />
+            <ServerGateway key={server.id} server={server} status={withEdits(statuses[server.id], edits[server.id])} onRefresh={() => refresh(server.id)} onUpdateKey={(keyId, patch, done) => void updateKey(server.id, keyId, patch, done)} />
           )}
         </div>
       </div>
@@ -91,7 +115,7 @@ export function GatewayCenter({ open, servers, onClose }: { open: boolean; serve
   );
 }
 
-function ServerGateway({ server, status, onRefresh }: { server: ServerView; status?: GatewayStatusView; onRefresh(): Promise<GatewayStatusView> }) {
+function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: ServerView; status?: GatewayStatusView; onRefresh(): Promise<GatewayStatusView>; onUpdateKey(keyId: string, patch: KeyPatch, done?: string): void }) {
   const { message } = AntApp.useApp();
   const [installing, setInstalling] = useState(false);
   const [issuing, setIssuing] = useState(false);
@@ -158,7 +182,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
           <Descriptions.Item label="CloudCLI">{status.cloudcli ? <Tag color="green">运行中</Tag> : <Tag color="red">未运行</Tag>}</Descriptions.Item>
           {status.tls && <Descriptions.Item label="证书">{tlsTag(status.tls)}</Descriptions.Item>}
           {status.runtime && (
-            <Descriptions.Item label="当前">运行 {status.runtime.active} · 排队 {status.runtime.queued}</Descriptions.Item>
+            <Descriptions.Item label="当前"><LoadText load={status.runtime} /></Descriptions.Item>
           )}
         </Descriptions>
         {status.error && <Alert type="error" showIcon message={status.error} style={{ marginTop: 8 }} />}
@@ -195,7 +219,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
             pagination={false}
             locale={{ emptyText: '还没有 Key' }}
             columns={[
-              { title: '备注', dataIndex: 'note', render: (v: string, k) => <NoteEditor value={v} onSave={(note) => run(() => api.gateway.updateKey(server.id, k.id, { note }))} /> },
+              { title: '备注', dataIndex: 'note', render: (v: string, k) => <NoteEditor value={v} onSave={(note) => onUpdateKey(k.id, { note })} /> },
               { title: '状态', render: (_, k) => (k.revokedAt ? <Tag color="red">已撤销</Tag> : <Tag color="green">有效</Tag>) },
               {
                 title: '可用',
@@ -203,9 +227,9 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
                   <KeyProviders
                     available={k.policy?.nativeOnly ? ['codex'] : keyProviders}
                     value={k.providers ?? keyProviders}
-                    disabled={busy || !providersSupported}
+                    disabled={!providersSupported}
                     hint={providersSupported ? undefined : '网关 0.31.0 起可以设置，请先更新网关'}
-                    onChange={(providers, done) => void run(() => api.gateway.updateKey(server.id, k.id, { providers }), done)}
+                    onChange={(providers, done) => onUpdateKey(k.id, { providers }, done)}
                   />
                 ),
               },
@@ -227,13 +251,13 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
                     )}
                     {k.revokedAt ? (
                     <Space>
-                      <Button size="small" onClick={() => void run(() => api.gateway.updateKey(server.id, k.id, { revoked: false }), '已恢复')}>恢复</Button>
+                      <Button size="small" onClick={() => onUpdateKey(k.id, { revoked: false }, '已恢复')}>恢复</Button>
                       <Popconfirm title="彻底删除这把 Key？" description="归属它的项目会变为未划拨，CloudCLI 里的对话不受影响。" onConfirm={() => void run(() => api.gateway.deleteKey(server.id, k.id), '已删除')}>
                         <Button size="small" danger>删除</Button>
                       </Popconfirm>
                     </Space>
                   ) : (
-                    <Popconfirm title="撤销这把 Key？" description="使用它的客户端会立即断开，之后可以恢复。" onConfirm={() => void run(() => api.gateway.updateKey(server.id, k.id, { revoked: true }), '已撤销')}>
+                    <Popconfirm title="撤销这把 Key？" description="使用它的客户端会立即断开，之后可以恢复。" onConfirm={() => onUpdateKey(k.id, { revoked: true }, '已撤销')}>
                       <Button size="small" danger>撤销</Button>
                     </Popconfirm>
                   )}
@@ -385,12 +409,22 @@ function NoteEditor({ value, onSave }: { value: string; onSave(v: string): void 
   );
 }
 
+/** 内存保护的开关与百分比；0 = 关闭（网关 0.43.0 起） */
+function MemoryLimit({ value = 0, onChange }: { value?: number; onChange?(v: number): void }) {
+  return (
+    <Space>
+      <Switch checked={value > 0} onChange={(on) => onChange?.(on ? 80 : 0)} />
+      {value > 0 && <InputNumber min={50} max={95} precision={0} value={value} addonAfter="%" style={{ width: 110 }} onChange={(v) => v && onChange?.(v)} />}
+    </Space>
+  );
+}
+
 /** 并发与排队：Claude、Codex 的并发数分开设（网关 0.28.0 起），Antigravity 也单独设（0.35.0 起）；更早的网关只有一组合算的并发数 */
 function LimitsCard({ limits, onSave }: { limits: GatewayLimits; onSave(l: GatewayLimits): void }) {
   const [form] = Form.useForm<GatewayLimits>();
   const split = limits.codexTotal !== undefined;
   const agy = limits.agyTotal !== undefined;
-  useEffect(() => form.setFieldsValue(limits), [limits.total, limits.perKey, limits.codexTotal, limits.codexPerKey, limits.agyTotal, limits.agyPerKey, limits.queue]);
+  useEffect(() => form.setFieldsValue(limits), [limits.total, limits.perKey, limits.codexTotal, limits.codexPerKey, limits.agyTotal, limits.agyPerKey, limits.queue, limits.memoryPercent]);
   const row = (label: string, total: 'total' | 'codexTotal' | 'agyTotal', perKey: 'perKey' | 'codexPerKey' | 'agyPerKey') => (
     <Space size={0} wrap>
       <span style={{ display: 'inline-block', width: 84 }}>{label}</span>
@@ -416,6 +450,9 @@ function LimitsCard({ limits, onSave }: { limits: GatewayLimits; onSave(l: Gatew
           )}
           <Space wrap>
             <Form.Item label="排队上限" name="queue" rules={[{ required: true }]} extra={split ? (agy ? 'Claude、Codex、Antigravity 共用一个队列' : 'Claude、Codex 共用一个队列') : undefined}><InputNumber min={0} max={1000} /></Form.Item>
+            {limits.memoryPercent !== undefined && (
+              <Form.Item label="内存保护" name="memoryPercent" extra="内存占用到这个比例后，新消息先排队；正在运行的不受影响"><MemoryLimit /></Form.Item>
+            )}
             <Form.Item><Button htmlType="submit">保存</Button></Form.Item>
           </Space>
         </Space>
@@ -575,14 +612,16 @@ function IssueDialog({ open, server, onClose, onDone }: { open: boolean; server:
   );
 }
 
-/** 一把 Key 当前的运行情况：运行中 / 排队 / 只剩后台任务；都没有显示"空闲"。 */
+/** 一把 Key 当前的运行情况：运行中 / 排队 / 只剩后台任务；都没有显示"空闲"。鼠标放上去显示各是哪种对话（网关 0.48.0 起）。 */
 function RuntimeTags({ runtime }: { runtime?: KeyRuntime }) {
   if (!runtime || runtime.active + runtime.queued + runtime.background === 0) return <Typography.Text type="secondary">空闲</Typography.Text>;
+  const b = runtime.byProvider;
+  const kinds = (what: 'active' | 'queued' | 'background') => b && PROVIDER_ITEMS.filter((p) => b[p.id]?.[what]).map((p) => `${p.label} ${b[p.id][what]}`).join(' · ');
   return (
     <Space size={4} wrap>
-      {runtime.active > 0 && <Tag color="processing">运行中 {runtime.active}</Tag>}
-      {runtime.queued > 0 && <Tag color="orange">排队 {runtime.queued}</Tag>}
-      {runtime.background > 0 && <Tag color="purple">后台任务 {runtime.background}</Tag>}
+      {runtime.active > 0 && <Tooltip title={kinds('active')}><Tag color="processing">运行中 {runtime.active}</Tag></Tooltip>}
+      {runtime.queued > 0 && <Tooltip title={kinds('queued')}><Tag color="orange">排队 {runtime.queued}</Tag></Tooltip>}
+      {runtime.background > 0 && <Tooltip title={kinds('background')}><Tag color="purple">后台任务 {runtime.background}</Tag></Tooltip>}
     </Space>
   );
 }

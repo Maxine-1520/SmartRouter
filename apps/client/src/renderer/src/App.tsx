@@ -10,6 +10,7 @@ import { Sidebar, sessionTitle } from './components/Sidebar';
 import { UsagePanel } from './components/UsagePanel';
 import { installChatCopyHandler } from './rich/copyAsWord';
 import { applyFontSettings } from './settings';
+import { upsertSession } from './projects';
 import { cleanError } from './util';
 
 const DEFAULT_SHORTCUTS: AppSettings['shortcuts'] = { send: 'Enter', newline: 'Shift+Enter' };
@@ -20,10 +21,11 @@ const cf = window.claudefans;
 
 export function App() {
   const { message } = AntApp.useApp();
+  /** 最近连的是哪把 Key：请求回来时 Key 已经换了，就不能再用它的结果 */
+  const keyNow = useRef<string | null>(null);
   const [connection, setConn] = useState<ConnState>({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0 });
   const [access, setAccess] = useState<{ keyId: string; policy?: KeyPolicy }>();
   const conn = { ...connection, policy: connection.policy ?? (access?.keyId === connection.keyId ? access?.policy : undefined) };
-  const generation = useRef(0);
   useEffect(() => {
     if (conn.status !== 'connected' || !conn.keyId) return;
     let current = true;
@@ -78,27 +80,89 @@ export function App() {
   );
 
   useEffect(() => {
-    void cf.conn.state().then(setConn);
-    return cf.conn.onState(setConn);
+    const update = (s: ConnState) => {
+      if (s.keyId) keyNow.current = s.keyId;
+      setConn(s);
+    };
+    void cf.conn.state().then(update);
+    return cf.conn.onState(update);
   }, []);
 
+  /** 每次重新读取列表加一：侧栏据此清空另外加载的较早对话 */
+  const [listVersion, setListVersion] = useState(0);
+  const refreshing = useRef(0);
+  const soon = useRef<ReturnType<typeof setTimeout>>(undefined);
   const refresh = useCallback(async () => {
-    const ticket = ++generation.current;
+    const key = keyNow.current;
+    const turn = ++refreshing.current;
+    clearTimeout(soon.current);
     try {
-      const next = await cf.api.projects();
-      if (ticket !== generation.current) return;
-      setProjects(next);
-      return next;
+      const list = await cf.api.projects();
+      // 同时读了几次时只用最后一次的
+      if (keyNow.current !== key || turn !== refreshing.current) return;
+      setProjects(list);
+      setListVersion((v) => v + 1);
+      return list;
     } catch (e) {
-      message.error(cleanError(e));
+      if (keyNow.current === key && turn === refreshing.current) message.error(cleanError(e));
     }
   }, [message]);
+
+  // 同一把 Key 的另一台设备（手机或电脑）新建、改名、删除了项目或对话，或在某个对话里发了消息：这边的列表跟着变
+  const now = useRef({ projects, active });
+  now.current = { projects, active };
+  useEffect(() => {
+    const later = (ms: number) => {
+      clearTimeout(soon.current);
+      soon.current = setTimeout(() => void refresh(), ms);
+    };
+    /** 列表里没有的对话问过一次就先不再问；同一个对话一分钟内最多往前挪一次，免得列表一直跳 */
+    const asked = new Map<string, number>();
+    const moved = new Map<string, number>();
+    const due = (map: Map<string, number>, id: string, ms: number) => {
+      if (Date.now() - (map.get(id) ?? 0) < ms) return false;
+      map.set(id, Date.now());
+      return true;
+    };
+    const off = cf.chat.onFrame((f) => {
+      if (f.kind === 'cf_projects_changed') {
+        if (!f.removed) later(500);
+        const gone = () => {
+          const a = now.current.active;
+          return Boolean(a) && (a!.sessionId === f.removedSession || a!.projectId === f.removedProject);
+        };
+        // 自己删的随后就会关掉；稍等还开着，就是在另一台设备上删的
+        if (gone()) {
+          setTimeout(() => {
+            if (!gone()) return;
+            setActive(null);
+            message.info(f.removedProject ? '这个项目已在另一台设备上删除' : '这个对话已在另一台设备上删除');
+          }, 1_500);
+        }
+        return;
+      }
+      if (f.kind !== 'session_upserted' || typeof f.sessionId !== 'string') return;
+      const id = f.sessionId;
+      const known = now.current.projects.some((p) => p.sessions?.some((x) => x.id === id));
+      if (!known) return void (due(asked, id, 30_000) && later(800));
+      const info = f.session as { summary?: unknown } | undefined;
+      // Antigravity 的通知不带标题，重新读一次（只在开始、出标题和结束时有）
+      if (!info) return later(800);
+      const summary = typeof info.summary === 'string' ? info.summary : undefined;
+      const front = due(moved, id, 60_000);
+      setProjects((list) => upsertSession(list, id, summary, front));
+    });
+    return () => {
+      off();
+      clearTimeout(soon.current);
+    };
+  }, [refresh, message]);
 
   // 换了一把 Key：清掉上一把 Key 的项目列表和打开的对话
   const [shownKey, setShownKey] = useState<string | null>(null);
   useEffect(() => {
     if (conn.keyId === shownKey) return;
-    generation.current++;
+    refreshing.current++;
     if (shownKey) {
       setProjects([]);
       setActive(null);
@@ -107,6 +171,12 @@ export function App() {
     }
     setShownKey(conn.keyId);
   }, [conn.keyId, shownKey]);
+  // 侧栏和用量等窗口按 Key 重建（key=…），上一把 Key 的额度、用量、AI 列表不会留到下一把；
+  // 上一把 Key 还没建完的对话，切换后也不再打开
+  const keyed = shownKey ?? '';
+  const openHere = (target: { projectId: string; sessionId: string } | null) => {
+    if (keyNow.current === shownKey) open(target);
+  };
 
   useEffect(() => cf.chat.onFrame((frame) => {
     if (frame.kind !== 'cf_projects_changed') return;
@@ -115,7 +185,7 @@ export function App() {
       void refresh().then((next) => {
         if (next) setActive((old) => old && next.some((p) => p.projectId === old.projectId) ? old : null);
       });
-    } else void refresh();
+    }
   }), [refresh]);
 
   useEffect(() => {
@@ -126,7 +196,7 @@ export function App() {
   useEffect(() => {
     if (conn.status === 'connected') void refresh();
     if (conn.status === 'disconnected') {
-      generation.current++;
+      refreshing.current++;
       setAccess(undefined);
       setScheduledOpen(false);
       setUsageOpen(false);
@@ -172,8 +242,9 @@ export function App() {
       {!sidebarCollapsed && <Sidebar key={(conn.keyId ?? '') + (conn.policy?.nativeOnly ? '-native' : '')}
         conn={conn}
         projects={conn.keyId === shownKey ? projects : []}
+        listVersion={listVersion}
         active={active}
-        onOpen={open}
+        onOpen={openHere}
         onRefresh={() => void refresh()}
         onManageKeys={() => setKeysOpen(true)}
         onUsage={() => setUsageOpen(true)}
@@ -193,8 +264,8 @@ export function App() {
         )}
       </div>
       <KeyManager open={keysOpen} conn={conn} onClose={() => setKeysOpen(false)} />
-      <UsagePanel key={'usage-' + conn.keyId} open={usageOpen} onClose={() => setUsageOpen(false)} />
-      <ScheduledOverview key={'scheduled-' + conn.keyId} open={scheduledOpen} projects={projects} onClose={() => setScheduledOpen(false)} onOpenSession={open} />
+      <UsagePanel key={`usage-${keyed}`} open={usageOpen} onClose={() => setUsageOpen(false)} />
+      <ScheduledOverview key={`scheduled-${keyed}`} open={scheduledOpen} projects={projects} onClose={() => setScheduledOpen(false)} onOpenSession={openHere} />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} onSaved={(s) => setShortcuts(s.shortcuts)} />
     </div>
     </div>

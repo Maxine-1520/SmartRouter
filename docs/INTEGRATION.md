@@ -6,6 +6,10 @@
 
 合并 yunjuyihao/SmartRouter 的 `eb1b17a`。验证弱网重连、压缩、排队与资源保护、长历史、跨端同步和手机切换 Key。重点检查历史过滤与自定义提示词、原生会话与撤权、兼容聊天及已有安装升级。
 
+已合入。开发版 2.9.1、网关 0.49.0、研究 APK 版本代码 26。取消及恢复排队的草稿同时核对 Key 与会话。弱网测试服务使用匹配的握手身份，网关测试显式设置 Codex 并发，长历史图片沿用按 Key 分隔的缓存名。
+
+通过 `pnpm typecheck`。Vitest 客户端 57、扩展 11、core 28、网关 148 项通过，在线 live 用例跳过。Ubuntu WSL 用 `python3 -IB` 分别运行 `tools/test_claude_usage.py` 和 `tools/test_ssh_guard.py`，5 和 8 项通过。未修改线上服务。
+
 ## 第二阶段 · Windows 桌面工作区
 
 从 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的 `8012d4e` 选择性移植文件树、多标签编辑器、Git、终端、Skills 和本地网页预览。保留多服务网关。用户确认本机目录后方可使用本机工具。测试目录范围、文件并发编辑、Git 操作、终端生命周期、技能来源与预览隔离，并检查手机布局。

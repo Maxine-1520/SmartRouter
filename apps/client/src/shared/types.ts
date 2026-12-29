@@ -109,8 +109,10 @@ export interface Me {
   policy?: KeyPolicy;
   keyId: string;
   note: string;
-  limits: { total: number; perKey: number; queue: number };
+  limits: { total: number; perKey: number; codexTotal?: number; agyTotal?: number; queue: number };
   server: { active: number; queued: number };
+  /** 整台服务器各类对话正在运行 / 排队的数量（网关 0.43.0 起） */
+  byProvider?: Record<Provider, { active: number; queued: number }>;
   mine: { active: number; queued: number };
 }
 
@@ -212,8 +214,17 @@ export interface RunningSession {
   projectId?: string;
   /** true：这一轮已结束，只剩后台任务在跑 */
   background: boolean;
+  /** true：消息还在排队，没开始运行（网关 0.43.0 起） */
+  queued?: boolean;
   tasks: Array<{ taskId: string; taskType?: string; description?: string; workflowName?: string; startedAt?: number }>;
 }
+
+/** GET /v1/running 的回答：排队中的对话单独列（网关 0.43.0 起） */
+export interface RunningReply {
+  running: RunningSession[];
+  queued?: Array<{ sessionId: string; projectId?: string }>;
+}
+export const runningList = (r: RunningReply): RunningSession[] => [...r.running, ...(r.queued ?? []).map((q) => ({ ...q, background: false, queued: true, tasks: [] }))];
 
 export interface Interjection {
   id: string;
@@ -265,12 +276,12 @@ export interface ClientApi {
   keys: {
     /** 当前（正在用的）Key */
     current(): Promise<SavedKey | null>;
-    /** 电脑客户端：保存的全部 Key（最多三把）与当前是哪把。手机只保存一把，没有这项 */
-    list?(): Promise<{ keys: SavedKey[]; current: string | null }>;
-    /** 保存一把 Key 并设为当前（手机：替换唯一的那把） */
+    /** 保存的全部 Key（最多三把）与当前是哪把 */
+    list(): Promise<{ keys: SavedKey[]; current: string | null }>;
+    /** 保存一把 Key 并设为当前；已满三把时拒绝 */
     set(ticket: string, name?: string): Promise<SavedKey>;
-    /** 电脑客户端：切换到另一把已保存的 Key（断开当前的，连上它） */
-    use?(id: string): Promise<void>;
+    /** 切换到另一把已保存的 Key（断开当前的，连上它） */
+    use(id: string): Promise<void>;
     /** 删除一把 Key，不传 ID 时删当前的 */
     remove(id?: string): Promise<void>;
   };

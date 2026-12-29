@@ -6,7 +6,7 @@
 // - 从后台回到前台立即重连（手机锁屏、切后台时连接经常被系统断掉）。
 // 手机掉线不会让网关停止任务（连接带 client=mobile），回来后接着看结果。
 import type { ConnState, Frame, SendOptions } from '@shared/types';
-import { ConnectionPolicy, executionChanged, fullAccessInterrupted, interruptedSend, POLICY_MISMATCH } from '@shared/key-policy';
+import { ConnectionPolicy, executionChanged, fullAccessInterrupted, interruptedSend, POLICY_MISMATCH } from '../../../client/src/shared/key-policy';
 import { openSocket, request, type Endpoint } from './native';
 import type { Ticket } from './ticket';
 
@@ -147,7 +147,8 @@ export class MobileGateway {
         return;
       }
     }
-    if (this.status === 'reconnecting') {
+    // 已经在连的（还没连上）不再另开一条，否则两条都会连上
+    if (this.status === 'reconnecting' && (!this.socket || resume)) {
       clearTimeout(this.retryTimer);
       this.connect();
     }
@@ -174,6 +175,12 @@ export class MobileGateway {
 
   private connect() {
     if (!this.running) return;
+    clearTimeout(this.retryTimer);
+    // 旧连接还在就先关掉，同一时间只留一条
+    const old = this.socket;
+    this.socket = undefined;
+    this.socketOpen = false;
+    old?.close(4000, 'reconnect');
     this.setStatus(this.attempts === 0 && this.status !== 'reconnecting' ? 'connecting' : 'reconnecting', this.lastError);
     let opened = false;
     const socket = openSocket(this.pinned, '/v1/ws?client=mobile', {

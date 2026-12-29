@@ -1,8 +1,8 @@
 import WebSocket from 'ws';
 import type { UploadStore } from './uploads.js';
-import { poolOf, type Admission } from './admission.js';
+import { poolOf, type Admission, type Job, type QueueInfo } from './admission.js';
 import type { CloudCli } from './cloudcli.js';
-import { guidanceFor, projectInput, hostGuidance, serverGuidance, validHostUser, type HostSsh } from './hostssh.js';
+import { guidanceFor, projectInput, hostGuidance, serverGuidance, stripGuidance, validHostUser, type HostSsh } from './hostssh.js';
 import type { Interjections } from './interject.js';
 import type { StopGuard } from './stopguard.js';
 import type { TunnelPeer, Tunnels } from './tunnel.js';
@@ -15,7 +15,7 @@ import { sessionTemplate, nativeFullAllowed, policyOf, providerDenied, type Gate
 type Frame = Record<string, unknown>;
 
 /** 说明文字有改动时加一：已有会话的下一条消息会重新附上一次新说明。 */
-const GUIDANCE_VERSION = 'g4';
+const GUIDANCE_VERSION = 'g5';
 
 const INBOUND = new Set(['chat.send', 'chat.edit-send', 'chat.abort', 'chat.stop-task', 'chat.subscribe', 'chat.permission-response', 'cf.host.register', 'cf.stopAll', 'cf.interject', 'cf.sendNow']);
 
@@ -81,7 +81,43 @@ export class ChatHub {
   /** 刚派发、还没看到第一条事件的会话 → 发起它的 Key。CloudCLI 只把新一轮推给发起它的连接，看到第一条事件后把同 Key 的其他设备接上 */
   private readonly starting = new Map<string, string>();
 
+  /** 因客户端离线等原因被取消的排队消息：等客户端回来打开这个对话时，还给它放回输入框 */
+  private readonly returned = new Map<string, Frame>();
+
   constructor(readonly ctx: ChatContext) {}
+
+  /** 发给这把 Key 打开着这个对话的设备 */
+  notifyWatchers(keyId: string, sessionId: string, frame: Frame, except?: Bridge): void {
+    for (const b of this.bridges) if (b !== except && b.key.id === keyId && b.clientOpen() && b.watches(sessionId)) b.notify(frame);
+  }
+
+  /** 排队情况，连同排队中的消息本身（刚切回来或重连的客户端据此恢复显示） */
+  queuedFrame(job: Job, info: QueueInfo): Frame {
+    return { kind: 'cf_queued', sessionId: job.sessionId, ...info, ...job.message };
+  }
+
+  /** 客户端打开对话或重连时：告诉它这个对话有没有消息在排队 */
+  queueState(keyId: string, sessionId: string): Frame {
+    const queued = this.ctx.admission.queuedOf(sessionId);
+    if (queued?.job.keyId === keyId) return this.queuedFrame(queued.job, queued.info);
+    const returned = this.returned.get(keyId + ":" + sessionId);
+    if (!returned) return { kind: 'cf_not_queued', sessionId };
+    this.returned.delete(keyId + ":" + sessionId);
+    return returned;
+  }
+
+  /** 新消息发出后，之前没还回去的那条就不用再还了 */
+  forgetReturned(keyId: string, sessionId: string): void {
+    this.returned.delete(keyId + ":" + sessionId);
+  }
+
+  /** 排队的消息被取消（不是用户自己点的）：在线的设备立即放回输入框；离线的留到下次打开这个对话时 */
+  private giveBack(job: Job, reason: string): void {
+    const frame: Frame = { kind: 'cf_canceled', sessionId: job.sessionId, ...job.message, restore: true, reason };
+    this.notifyWatchers(job.keyId, job.sessionId, frame);
+    this.returned.set(job.keyId + ":" + job.sessionId, frame);
+    if (this.returned.size > 200) this.returned.delete(this.returned.keys().next().value!);
+  }
 
   recentFor(keyId: string): RecentIds {
     let r = this.recent.get(keyId);
@@ -124,7 +160,7 @@ export class ChatHub {
   /** 撤销时立即断掉所有终端。关闭本机控制时终止现有隧道并让客户端重取策略。 */
   policyChanged(key: KeyRecord, reconnect: boolean, restrict = false) {
     if (!nativeFullAllowed(policyOf(key)) || providerDenied(key, 'codex')) {
-      for (const sessionId of this.ctx.admission.cancelQueuedOf(key.id, true)) {
+      for (const { sessionId } of this.ctx.admission.cancelQueuedOf(key.id, true)) {
         this.notifyAll(key.id, { kind: 'cf_canceled', sessionId });
       }
     }
@@ -142,6 +178,7 @@ export class ChatHub {
   /** 停止这把 Key 的全部任务：取消排队中的消息和未送达的插话，停止运行中的任务并复查确认。返回涉及的任务数。 */
   stopKey(keyId: string, reason = '停止全部任务'): number {
     const canceled = this.ctx.admission.cancelQueuedOf(keyId);
+    for (const job of canceled) this.giveBack(job, reason);
     const running = this.ctx.admission.activeOf(keyId);
     this.ctx.interjections.dropForKey(keyId);
     for (const sessionId of running) {
@@ -185,7 +222,8 @@ export class ChatHub {
    * 这一轮已经结束、只剩后台任务时不必等：CloudCLI 开始新的一轮时会自己停掉旧进程的后台任务并接管会话。
    */
   async stopAndWait(sessionId: string, keyId: string, timeoutMs = 40_000): Promise<boolean> {
-    this.ctx.admission.cancelQueued(sessionId);
+    const queued = this.ctx.admission.cancelQueued(sessionId, keyId);
+    if (queued) this.notifyWatchers(keyId, sessionId, { kind: 'cf_canceled', sessionId, ...queued.message, restore: true });
     const local = this.ctx.native?.has(sessionId) ? this.ctx.native : this.ctx.agy;
     if (local?.has(sessionId)) {
       if (!local.cancel(sessionId)) return true;
@@ -282,10 +320,15 @@ export class ChatHub {
     for (const b of this.bridges) if (b.key.id === keyId && b.clientOpen()) b.notify(frame);
   }
 
-  /** 只发给这把 Key 最新的一个在线客户端（例如请它代发一条消息，避免多端重复发送）。 */
-  notifyOne(keyId: string, frame: Frame): boolean {
-    const bridge = [...this.bridges].reverse().find((b) => b.key.id === keyId && b.clientOpen());
+  /**
+   * 没赶上这一轮的插话：请一台设备作为下一条消息代发（优先打开着这个对话的，避免多端重复发送）。
+   * 其他打开着这个对话的设备也告诉一声（不带内容，不会代发），否则当初发插话的那台会一直显示"发送中"。
+   */
+  fallbackInterject(keyId: string, sessionId: string, frame: Frame): boolean {
+    const online = [...this.bridges].reverse().filter((b) => b.key.id === keyId && b.clientOpen());
+    const bridge = online.find((b) => b.watches(sessionId)) ?? online[0];
     if (!bridge) return false;
+    this.notifyWatchers(keyId, sessionId, { kind: frame.kind, sessionId, clientMessageIds: frame.clientMessageIds }, bridge);
     bridge.notify(frame);
     return true;
   }
@@ -452,7 +495,7 @@ class Bridge implements TunnelPeer {
   }
 
   sendData(data: Buffer) {
-    if (this.client.readyState === WebSocket.OPEN) this.client.send(data, { binary: true });
+    if (this.client.readyState === WebSocket.OPEN) this.client.send(data, { binary: true, compress: false }); // 已加密的 SSH 数据，压不动
   }
 
   buffered() {
@@ -584,10 +627,11 @@ class Bridge implements TunnelPeer {
       const sessions = Array.isArray(frame.sessions) ? (frame.sessions as Frame[]) : [];
       const permitted: Frame[] = [];
       for (const target of sessions) if (await this.owns(target?.sessionId)) permitted.push(target);
-      for (const target of permitted) this.subscribed.add(target.sessionId as string);
       const upstream: Frame[] = [];
       for (const target of permitted) {
         const id = target.sessionId as string;
+        this.subscribed.add(id);
+        this.send(this.hub.queueState(this.key.id, id));
         const local = ctx.native?.has(id) ? ctx.native : ctx.agy;
         if (local?.has(id)) {
           for (const f of local.subscribe(id, Number(target.lastSeq ?? 0) || 0)) this.send(f);
@@ -620,7 +664,12 @@ class Bridge implements TunnelPeer {
 
     if (type === 'chat.abort') {
       // 还在排队的消息直接取消，不必打扰 CloudCLI。
-      if (ctx.admission.cancelQueued(sessionId)) return this.send({ kind: 'cf_canceled', sessionId });
+      // 内容还给点取消的这台设备放回输入框，别的设备只去掉那条消息
+      const queued = ctx.admission.cancelQueued(sessionId, this.key.id);
+      if (queued) {
+        this.hub.notifyWatchers(this.key.id, sessionId, { kind: 'cf_canceled', sessionId, clientMessageId: queued.message?.clientMessageId, restore: false }, this);
+        return this.send({ kind: 'cf_canceled', sessionId, ...queued.message, restore: true });
+      }
       if (native) { ctx.native!.cancel(sessionId); return; }
       if (ctx.agy?.has(sessionId)) {
         ctx.agy.cancel(sessionId);
@@ -688,7 +737,7 @@ class Bridge implements TunnelPeer {
       }
       // Antigravity：这一轮进行中直接再发一条，agy 在当前步骤之后看到它并接着做
       if (ctx.agy?.has(sessionId)) {
-        if (ctx.agy.steer(sessionId, content, clientMessageId)) return this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId] });
+        if (ctx.agy.steer(sessionId, content, clientMessageId)) return this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId], items: [{ id: clientMessageId, clientMessageId, text: content }] });
         return this.send({ kind: 'cf_interject_fallback', sessionId, clientMessageIds: [clientMessageId], content, options: this.hub.lastOptions.get(sessionId) ?? null });
       }
       await ctx.interjections.submit(this.key.id, sessionId, content, clientMessageId);
@@ -761,12 +810,19 @@ class Bridge implements TunnelPeer {
     if (native && ctx.native!.isRunning(sessionId)) return this.reject(frame, 'RUN_IN_PROGRESS', '请等当前任务结束，或使用插话');
     if (ctx.isChanging?.(sessionId)) return this.reject(frame, 'SESSION_BUSY', '正在更新目标，请稍后重新发送');
     if (ctx.isForking?.(sessionId)) return this.reject(frame, 'SESSION_FORKING', '正在分叉，请稍后重新发送');
-    const result = ctx.admission.admit({
+    this.hub.forgetReturned(keyId, sessionId);
+    const list = (kind: 'image' | 'file', value: unknown) => (Array.isArray(value) ? (value as Frame[]) : []).map((d) => ({ path: d.path, name: d.name, size: d.size, mimeType: d.mimeType, kind }));
+    const attachments = [...list('image', options.images), ...list('file', options.files), ...list('file', options.attachments)];
+    let waited = false;
+    const job: Job = {
       keyId, nativeFullAccess: full === true,
       sessionId,
       provider,
       enqueuedAt: Date.now(),
+      message: { clientMessageId, content: original, attachments },
       dispatch: () => {
+        // 排过队的：同一把 Key 打开着这个对话的其他设备（或重连后的新连接）也要去掉排队提示
+        if (waited) this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_dispatched', sessionId, clientMessageId });
         // 消息可能已经排队很久。实际派发前重新校验，不能携带已经失效的本机说明或权限。
         const current = ctx.state.byDigest(this.key.digest);
         if (!current || !projectPath || !current.projects.includes(projectPath) || providerDenied(current, provider) ||
@@ -810,14 +866,21 @@ class Bridge implements TunnelPeer {
         // 优先用发起者自己的连接，这样流式事件直接送达；发起者已掉线则改用同 Key 的其他连接或网关自有连接。
         const target = this.clientOpen() && this.upstream?.readyState !== WebSocket.CLOSED ? this : this.hub.liveBridge(keyId);
         this.hub.runDispatched(sessionId, keyId);
+        // CloudCLI 的实时事件里没有用户消息：别的设备打开着这个对话时，由网关告诉它们发了什么，不必等这一轮结束
+        this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_user_message', sessionId, clientMessageId, content: original, attachments }, this);
         if (clientMessageId) this.hub.lastDispatch.set(sessionId, { clientMessageId, at: Date.now() });
         if (target) target.forward(outbound);
         else void this.hub.dispatchViaGateway(outbound).catch((error) => ctx.log(`派发失败 ${sessionId}: ${(error as Error).message}`));
         (target ?? this).send({ kind: 'cf_dispatched', sessionId, clientMessageId });
       },
-      notify: (position) => this.send({ kind: 'cf_queued', sessionId, position, clientMessageId }),
-    });
-    if (result.status === 'queued') this.send({ kind: 'cf_queued', sessionId, position: result.position, clientMessageId });
+      notify: (info) => this.hub.notifyWatchers(keyId, sessionId, this.hub.queuedFrame(job, info)),
+    };
+    const result = ctx.admission.admit(job);
+    if (result.status === 'queued') {
+      waited = true;
+      const { status: _s, ...info } = result;
+      this.hub.notifyWatchers(keyId, sessionId, this.hub.queuedFrame(job, info));
+    }
     if (result.status === 'rejected') this.reject({ ...frame, clientMessageId }, 'QUEUE_REJECTED', result.reason);
   }
 
@@ -861,8 +924,12 @@ class Bridge implements TunnelPeer {
       if (last && Date.now() - last.at < 60_000) {
         frame.clientMessageId = last.clientMessageId;
         this.hub.lastDispatch.delete(sessionId as string);
+        // 没发出去：别的设备上刚显示的那条也要拿掉
+        this.hub.notifyWatchers(this.key.id, sessionId as string, { kind: 'cf_user_message', sessionId, clientMessageId: last.clientMessageId, refused: true }, this);
       }
     }
+    // 用户消息的回显只留原话，不带附加的说明
+    if (frame.kind === 'text' && frame.role === 'user' && typeof frame.content === 'string') frame.content = stripGuidance(frame.content) || frame.content;
     if (frame.kind === 'permission_request' && typeof frame.requestId === 'string') this.permissions.set(frame.requestId, sessionId as string);
     if (frame.kind === 'chat_subscribed' && Array.isArray(frame.pendingPermissions)) {
       for (const p of frame.pendingPermissions as Frame[]) if (typeof p?.requestId === 'string') this.permissions.set(p.requestId, sessionId as string);

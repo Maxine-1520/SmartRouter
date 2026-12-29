@@ -13,7 +13,7 @@ import {
 } from '@claudefans/core';
 import bundle from '../../../gateway/dist/claudefans-gateway.mjs?raw';
 import { GATEWAY_VERSION } from '../../../gateway/src/version';
-import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch, KeyRuntime } from '@shared/types';
+import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch } from '@shared/types';
 import type { Fleet } from './fleet';
 import type { TicketStore } from './store';
 
@@ -50,9 +50,9 @@ export class GatewayService {
     return next;
   }
 
-  private async prefix(id: string): Promise<string> {
+  private async prefix(id: string, maxAge = 5 * 60_000): Promise<string> {
     const cached = this.prefixes.get(id);
-    if (cached && Date.now() - cached.at < 5 * 60_000) return cached.value;
+    if (cached && Date.now() - cached.at < maxAge) return cached.value;
     const { ssh } = this.fleet.connection(id);
     const value = adminPrefix(await readSessionFacts(ssh));
     if (value === null) throw new GatewayOpError('root_required', '登录账户不是 root，也没有免密 sudo，无法管理网关。');
@@ -60,9 +60,9 @@ export class GatewayService {
     return value;
   }
 
-  private async manifest(id: string): Promise<GatewayManifest> {
+  private async manifest(id: string, maxAge = 60_000): Promise<GatewayManifest> {
     const cached = this.manifests.get(id);
-    if (cached && Date.now() - cached.at < 60_000) return cached.value;
+    if (cached && Date.now() - cached.at < maxAge) return cached.value;
     const probe = await probeGateway(this.fleet.connection(id).ssh, await this.prefix(id));
     if (!probe.installed || !probe.manifest) throw new GatewayOpError('not_installed', '这台服务器还没有安装 SmartRouter 网关。');
     this.manifests.set(id, { at: Date.now(), value: probe.manifest });
@@ -73,6 +73,25 @@ export class GatewayService {
     return this.serial(id, async () => {
       const prefix = await this.prefix(id);
       return gatewayAdmin<T>(this.fleet.connection(id).ssh, prefix, await this.manifest(id), request, { idempotent });
+    });
+  }
+
+  /**
+   * 只发一条远程命令：登录方式和网关位置直接用记住的，不管记了多久。
+   * 万一已经变了（换了登录账户、网关重装过），命令没有应答，就重新查一次再发。只用于重复执行也无妨的操作。
+   */
+  private direct<T>(id: string, request: Record<string, unknown>): Promise<T> {
+    return this.serial(id, async () => {
+      const send = async () =>
+        gatewayAdmin<T>(this.fleet.connection(id).ssh, await this.prefix(id, Infinity), await this.manifest(id, Infinity), request, { idempotent: true });
+      try {
+        return await send();
+      } catch (error) {
+        if (!(error instanceof GatewayOpError) || error.code !== 'admin_unreachable') throw error;
+        this.prefixes.delete(id);
+        this.manifests.delete(id);
+        return send();
+      }
     });
   }
 
@@ -90,10 +109,10 @@ export class GatewayService {
       view.needsUpdate = probe.legacy || (probe.installed && olderThan(probe.manifest?.version ?? '0', BUNDLED_GATEWAY_VERSION));
       if (probe.installed && probe.active) {
         const [status, keys] = await Promise.all([
-          this.admin<{ active: number; queued: number; limits: GatewayLimits; tls?: GatewayStatusView['tls']; perKey?: Record<string, KeyRuntime> }>(id, { op: 'status' }, true),
+          this.admin<NonNullable<GatewayStatusView['runtime']> & { tls?: GatewayStatusView['tls'] }>(id, { op: 'status' }, true),
           this.admin<GatewayKeyView[]>(id, { op: 'keys.list' }, true),
         ]);
-        view.runtime = { active: status.active, queued: status.queued, limits: status.limits, perKey: status.perKey };
+        view.runtime = { active: status.active, queued: status.queued, limits: status.limits, byProvider: status.byProvider, memoryWaiting: status.memoryWaiting, perKey: status.perKey };
         view.tls = status.tls;
         // 本机是否保存了这把 Key 的完整凭证（以前签发的、或在别的电脑上签发的没有）
         view.keys = keys.map((k) => ({ ...k, saved: this.tickets.has(id, k.id) }));
@@ -128,7 +147,7 @@ export class GatewayService {
   }
 
   async updateKey(id: string, keyId: string, patch: KeyPatch) {
-    const updated = await this.admin<GatewayKeyView>(id, { op: 'keys.update', id: keyId, ...patch });
+    const updated = await this.direct<GatewayKeyView>(id, { op: 'keys.update', id: keyId, ...patch });
     // 0.31.0 以前的网关不认识 providers，会直接忽略：不能让界面以为已经改好了
     if (patch.providers && !Array.isArray(updated?.providers)) throw new Error('这台服务器的网关版本过旧，不支持设置 Key 的可用类型，请先更新网关');
     if (patch.policy && (!updated?.policy || Object.entries(patch.policy).some(([k, v]) => updated.policy?.[k as keyof NonNullable<KeyPatch['policy']>] !== v))) {
