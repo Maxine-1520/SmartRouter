@@ -451,6 +451,41 @@ describe('gateway', () => {
     expect((await api(secretA, 'POST', '/v1/projects', { name: '../escape' })).status).toBe(400);
   });
 
+  it('clears prompts and local folders when a project changes Keys, even if assigned back', async () => {
+    const first = 'P'.repeat(43);
+    const second = 'Q'.repeat(43);
+    const { id: from } = gateway.state.issue(digestOf(first), 'original');
+    const { id: to } = gateway.state.issue(digestOf(second), 'recipient');
+    const list = async (secret: string) => (await api(secret, 'GET', '/v1/projects')).body.projects;
+    try {
+      const { projectId, path } = (await api(first, 'POST', '/v1/projects', { name: 'transfer' })).body.project;
+      const route = '/v1/projects/' + projectId;
+      const prompt = { before: '原项目前置', after: '原项目后置' };
+      const folder = 'D:\\original';
+      expect((await api(first, 'PUT', route + '/prompt', prompt)).status).toBe(200);
+      expect((await api(first, 'PUT', route + '/folder', { folder })).status).toBe(200);
+      expect(await list(first)).toMatchObject([{ projectId, projectPrompt: prompt, localFolder: folder }]);
+
+      gateway.manage({ op: 'keys.unassignProject', id: from, path });
+      gateway.manage({ op: 'keys.assignProject', id: to, path });
+      expect(await list(first)).toEqual([]);
+      expect((await api(first, 'PUT', route + '/prompt', prompt)).status).toBe(404);
+      expect((await api(first, 'PUT', route + '/folder', { folder })).status).toBe(404);
+      expect(await list(second)).toMatchObject([{ projectId, projectPrompt: null, localFolder: null }]);
+
+      // 重新划回原 Key 也不能恢复上次绑定的本机目录和提示词。
+      gateway.manage({ op: 'keys.unassignProject', id: to, path });
+      gateway.manage({ op: 'keys.assignProject', id: from, path });
+      expect(await list(second)).toEqual([]);
+      expect(await list(first)).toMatchObject([{ projectId, projectPrompt: null, localFolder: null }]);
+    } finally {
+      for (const id of [from, to]) {
+        gateway.state.update(id, { revoked: true });
+        gateway.state.remove(id);
+      }
+    }
+  });
+
   it('gives every project its own ascii directory, even with the same or a Chinese name', async () => {
     const one = (await api(secretA, 'POST', '/v1/projects', { name: '同名' })).body.project;
     const two = (await api(secretA, 'POST', '/v1/projects', { name: '同名' })).body.project;
