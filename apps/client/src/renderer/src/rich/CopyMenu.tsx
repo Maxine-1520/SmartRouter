@@ -7,7 +7,13 @@ import { copyAsWord } from './copyAsWord';
 import { getMessageSelection, type MessageCopySource } from './messageSelection';
 
 /** index：消息序号，供右侧上下翻页按钮定位（data-msg-index）。 */
-export function CopyMenu({ markdown, className, index, children }: { markdown: string; className?: string; index?: number; children: ReactNode }) {
+export function CopyMenu({ markdown, className, index, children, actions }: {
+  markdown: string;
+  className?: string;
+  index?: number;
+  children: ReactNode;
+  actions?(copyFull: () => void): ReactNode;
+}) {
   const { message } = AntApp.useApp();
   const ref = useRef<HTMLDivElement>(null);
   // 选区丢失绝不能变成"悄悄复制整条消息"
@@ -66,6 +72,10 @@ export function CopyMenu({ markdown, className, index, children }: { markdown: s
       <Dropdown trigger={['contextMenu']} transitionName="" menu={{ items: [{ key: 'copy', label: '复制', icon: <CopyOutlined />, onClick: () => void copy() }] }}>
         <div>{children}</div>
       </Dropdown>
+      {actions?.(() => {
+        captured.current = { source: full() };
+        void copy();
+      })}
     </div>
   );
 }

@@ -157,10 +157,10 @@ function createWindow() {
     icon: join(__dirname, '../../resources/icon.png'),
     show: false,
     autoHideMenuBar: true,
-    backgroundColor: '#faf9f5',
+    backgroundColor: '#ffffff',
     // 一体式标题栏：系统的最小化/最大化/关闭按钮叠在界面右上角，颜色随主题切换
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#f3f1ea', symbolColor: '#6f6a5e', height: 36 },
+    titleBarOverlay: { color: '#f7f7f7', symbolColor: '#606060', height: 36 },
     webPreferences: { preload: join(__dirname, '../preload/index.js'), contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
   window.once('ready-to-show', () => window?.show());

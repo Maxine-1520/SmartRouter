@@ -113,7 +113,7 @@ export function SchedulePicker({ sessionId, draft, options, disabled, onSchedule
   return (
     <Popover open={open} onOpenChange={(v) => setOpen(v && !disabled)} trigger="click" placement="topLeft" title="定时发送当前内容" content={content}>
       <IconTip title="定时发送">
-        <Button size="small" type="text" icon={<ClockCircleOutlined />} disabled={disabled} />
+        <Button aria-label="定时发送" size="small" type="text" icon={<ClockCircleOutlined />} disabled={disabled} />
       </IconTip>
     </Popover>
   );

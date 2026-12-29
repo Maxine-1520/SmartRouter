@@ -1,18 +1,19 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
 import { Button } from 'antd';
 import { Files, Globe2 } from 'lucide-react';
 import type { ConnState, Project } from '@shared/types';
 import { BrowserPreview } from '../browserPreview';
-import { WorkspaceProvider, WorkspaceLayout, WorkspaceBranch, WorkspaceTools, useWorkspace } from './index';
+import { WorkspaceProvider, WorkspaceChanges, WorkspaceLayout, WorkspaceBranch, WorkspaceTools, useWorkspace } from './index';
 import { pendingFileEdits } from './fileDrafts';
 import { ProjectSkills } from './ProjectSkills';
-import './desktop.css';
 
 interface Props {
   children: ReactNode;
   conn: ConnState;
   project?: Project;
   sessionId?: string;
+  title: string;
+  onSplitMode(narrow: boolean): void;
   refresh(): void;
 }
 
@@ -24,9 +25,25 @@ export function Desktop(props: Props) {
   </WorkspaceProvider>;
 }
 
-function Desk({ project, conn, sessionId, children }: Props) {
+export function LocalChanges() {
+  return window.smartWorkspace ? <WorkspaceChanges/> : null;
+}
+
+function Desk({ project, conn, sessionId, children, title, onSplitMode }: Props) {
   const w = useWorkspace();
   const [preview, showPreview] = useState(false);
+  const split = !!w.panel || preview;
+  useLayoutEffect(() => {
+    if (!split) return;
+    const narrow = window.matchMedia('(max-width: 1119px)');
+    const update = () => onSplitMode(narrow.matches);
+    update();
+    narrow.addEventListener('change', update);
+    return () => {
+      narrow.removeEventListener('change', update);
+      onSplitMode(false);
+    };
+  }, [split, onSplitMode]);
   const context = JSON.stringify([conn.keyId, project?.projectId, sessionId]);
   useEffect(() => { if (w.panel) showPreview(false); }, [w.panel]);
   useEffect(() => { showPreview(false); }, [context]);
@@ -43,15 +60,15 @@ function Desk({ project, conn, sessionId, children }: Props) {
   }, []);
   return <>
     {project && <div className="desktop-tools">
-      {w.ref && <>
-        <Button type="text" size="small" title="项目文件 (Ctrl+Shift+E)" icon={<Files size={15}/>}
-          onClick={w.panel === 'files' ? w.closePanel : w.openFiles}>文件{w.pendingEdits ? ' · ' + w.pendingEdits : ''}</Button>
-        <WorkspaceBranch/>
-      </>}
-      {sessionId && conn.policy?.projectSkills && <ProjectSkills key={context} projectId={project.projectId}/>}
-      {sessionId && window.localPreview && <Button type={preview ? 'primary' : 'text'} size="small" icon={<Globe2 size={15}/>}
-        onClick={() => { w.closePanel(); showPreview(!preview); }}>预览</Button>}
+      <strong className="desktop-title" title={title}>{title}</strong>
+      {w.ref && <WorkspaceBranch/>}
       <span className="ws-spacer"/>
+      {w.ref &&
+        <Button type="text" size="small" className="desk-action" aria-label="项目文件" aria-pressed={w.panel === 'files'} title="项目文件 (Ctrl+Shift+E)" icon={<Files size={15}/>}
+          onClick={w.panel === 'files' ? w.closePanel : w.openFiles}><span className="desk-caption">文件</span>{w.pendingEdits ? ' · ' + w.pendingEdits : ''}</Button>}
+      {sessionId && conn.policy?.projectSkills && <ProjectSkills key={context} projectId={project.projectId}/>}
+      {sessionId && window.localPreview && <Button className="desk-action" title="本地网页预览" aria-label="预览" aria-pressed={preview} type="text" size="small" icon={<Globe2 size={15}/>}
+        onClick={() => { w.closePanel(); showPreview(!preview); }}><span className="desk-caption">预览</span></Button>}
       <WorkspaceTools/>
     </div>}
     <WorkspaceLayout>

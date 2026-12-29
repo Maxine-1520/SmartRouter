@@ -71,7 +71,7 @@
 
 /* Resizable workspace. On narrower displays the panel overlays the thread. */
 .ws-side {
-  width: clamp(306px, var(--ws-width), calc(100% - 335px));
+  box-sizing: border-box; width: clamp(306px, var(--ws-width), calc(100% - 335px));
   background: var(--bg); border-left: 1px solid var(--border); flex: none; color: var(--text);
   font-size: 13px; animation: ws-in .13s ease-out;
 }
@@ -260,7 +260,7 @@
 .ws-results button.selected { background: var(--active); }
 
 /* Persistent PTYs are hidden without detaching their output listeners. */
-.ws-bottom { flex: none; height: clamp(120px, var(--ws-height), calc(100% - 175px)); border-top: 1px solid var(--border); background: var(--bg); }
+.ws-bottom { flex: none; height: clamp(120px, var(--ws-height), calc(100% - 274px)); border-top: 1px solid var(--border); background: var(--bg); }
 .ws-bottom.full { flex: 1; height: auto; }
 .ws-term-list { display: inline-flex; align-items: center; overflow-x: auto; gap: 3px; scrollbar-width: none; }
 .ws-term-tabs { min-height: 36px; border-bottom: 0; padding-right: 13px; gap: 2px; }
@@ -361,7 +361,7 @@
 
 /* Keep each action visible as a long diff scrolls horizontally. */
 .ws-side .ws-marker.ws-hunk {
-  position: sticky; left: 0; width: 100cqw; min-height: 27px; white-space: nowrap; overflow: hidden;
+  box-sizing: border-box; position: sticky; left: 0; width: 100cqw; min-height: 27px; white-space: nowrap; overflow: hidden;
   padding: 3px 7px 3px 9px; align-items: center; gap: 8px;
 }
 .ws-hunk-range { flex: 1; overflow: hidden; text-overflow: ellipsis; min-width: 0; }

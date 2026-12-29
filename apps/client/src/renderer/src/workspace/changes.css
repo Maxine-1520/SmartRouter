@@ -33,7 +33,7 @@
 .ws-inline-disclosure { display: grid; grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows 170ms cubic-bezier(.2,.8,.25,1), opacity 110ms; }
 .ws-inline-disclosure[aria-hidden=true] { grid-template-rows: 0fr; opacity: 0; }
 .ws-inline-disclosure > div { min-height: 0; overflow: hidden; }
-@container changes (max-width: 340px) {
+@container changes (max-width: 280px) {
   .ws-inline-local { display: none; }
 }
 @container changes (max-width: 260px) {

@@ -1,4 +1,5 @@
 import { App, Button, Empty, Input, Modal, Space, Switch, Typography } from 'antd';
+import { ArrowLeft, FileUp, Plus, Puzzle, RefreshCw } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { Skill } from '@shared/types';
 import { readSkillDraft, skillLimit, skillReady, type SkillDraft } from '../shell/skillDraft';
@@ -24,13 +25,15 @@ export function ProjectSkills({ projectId }: { projectId: string }) {
   useEffect(() => { if (open) void run(refresh); }, [open]);
   const back = () => { setSource(''); setDraft(undefined); };
   return <>
-    <Button size="small" type="text" onClick={() => setOpen(true)}>技能</Button>
-    <Modal open={open} onCancel={() => setOpen(false)} title="Codex · VPS 项目技能" footer={null} width={620}>
+    <Button className="desk-action" title="项目技能" aria-label="技能" icon={<Puzzle size={15}/>} size="small" type="text"
+      onClick={() => setOpen(true)}><span className="desk-caption">技能</span></Button>
+    <Modal open={open} onCancel={() => setOpen(false)} title="项目技能" className="project-skills" footer={null} width={640}>
       <Space orientation="vertical" style={{ width: '100%' }}>
-        {draft || source ? <Button onClick={back} disabled={busy}>返回列表</Button> :
+        <Typography.Text type="secondary">Codex · VPS 项目目录 <code>.agents/skills</code></Typography.Text>
+        {draft || source ? <Button icon={<ArrowLeft size={14}/>} onClick={back} disabled={busy}>返回列表</Button> :
           <Space wrap>
-            <Button disabled={busy} onClick={() => setDraft(blank)}>新建技能</Button>
-            <Button disabled={busy} onClick={() => document.getElementById('skill-import')?.click()}>导入 SKILL.md</Button>
+            <Button type="primary" icon={<Plus size={15}/>} disabled={busy} onClick={() => setDraft(blank)}>新建技能</Button>
+            <Button icon={<FileUp size={15}/>} disabled={busy} onClick={() => document.getElementById('skill-import')?.click()}>导入 SKILL.md</Button>
             <input hidden id="skill-import" type="file" accept=".md" onChange={e => {
               const file = e.target.files?.[0];
               e.target.value = '';
@@ -39,7 +42,7 @@ export function ProjectSkills({ projectId }: { projectId: string }) {
                 setDraft(readSkillDraft(new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())));
               });
             }}/>
-            <Button loading={busy} onClick={() => void run(refresh)}>刷新</Button>
+            <Button type="text" icon={<RefreshCw size={14}/>} loading={busy} onClick={() => void run(refresh)}>刷新</Button>
           </Space>}
         {draft ? <>
           <Typography.Text type="secondary">保存在服务器当前项目的 .agents/skills 中。只导入名称、描述和正文，请在保存前检查指令。</Typography.Text>
@@ -56,13 +59,14 @@ export function ProjectSkills({ projectId }: { projectId: string }) {
           <Button onClick={() => void run(async () => setDraft(readSkillDraft(source)))}>另存为新技能</Button>
         </> : <>
           {!busy && !items.length && <Empty description="尚无项目技能"/>}
-          {items.map(item => <div key={item.id} style={{ display:'flex', alignItems:'center', gap:10, paddingBlock:8 }}>
-            <div style={{ flex:1, overflowWrap:'anywhere' }}><strong>{item.name}</strong><br/>{item.description}</div>
-            <Switch checked={item.enabled} disabled={busy || !item.canToggle} onChange={enabled => void run(async () => {
+          {items.map(item => <div key={item.id} className="skill-item">
+            <Puzzle size={17}/>
+            <div><strong>{item.name}</strong><p>{item.description}</p></div>
+            <Switch aria-label={'启用 ' + item.name} checked={item.enabled} disabled={busy || !item.canToggle} onChange={enabled => void run(async () => {
               const updated = await api.toggleSkill!(projectId, item.id, enabled);
               setItems(list => list.map(x => x.id === item.id ? updated : x));
             })}/>
-            <Button disabled={busy} onClick={() => void run(async () => setSource((await api.skill!(projectId, item.id)).content))}>源码</Button>
+            <Button type="text" disabled={busy} onClick={() => void run(async () => setSource((await api.skill!(projectId, item.id)).content))}>源码</Button>
             <Button disabled={busy || !item.enabled} onClick={() => {
               window.dispatchEvent(new CustomEvent('codex:compose', { detail: { text: '$' + item.name + ' ' } }));
               setOpen(false);

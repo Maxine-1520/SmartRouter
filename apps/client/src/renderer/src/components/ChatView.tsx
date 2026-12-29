@@ -1,6 +1,6 @@
-import { ArrowUpOutlined, BulbOutlined, CameraOutlined, ClockCircleOutlined, CloseOutlined, CompressOutlined, ControlOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
+import { ArrowUpOutlined, BulbOutlined, CameraOutlined, ClockCircleOutlined, CloseOutlined, CompressOutlined, ControlOutlined, CopyOutlined, CommentOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
 import { Alert, App as AntApp, Button, Input, Modal, Select, Spin } from 'antd';
-import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState, type ComponentRef, type ReactNode } from 'react';
 import { formatTime, addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, queueText, type ChatItem, type ChatState, type UserAttachment } from '@shared/chat';
 import type { AppSettings, Attachment, ConnState, Frame, Interjection, ModelOption, Project, Provider, SendOptions } from '@shared/types';
 import { CopyMenu } from '../rich/CopyMenu';
@@ -23,6 +23,7 @@ import { canUseNativeFull } from '@shared/key-policy';
 import { nativeAccessLabel, codexAccess, codexPanelFor, compatibleAction, goalConfirmation, type CodexPanel } from '@shared/codex';
 
 const cf = window.claudefans;
+const mobile = cf.platform === 'mobile';
 
 type Action =
   | { type: 'frame'; frame: Frame }
@@ -104,7 +105,7 @@ const MODES: Array<{ value: NonNullable<SendOptions['permissionMode']>; label: s
   { value: 'plan', label: '计划模式' },
 ];
 
-type ChatProps = { followUps: Map<string, FollowUpQueue>; sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
+type ChatProps = { localChanges?: ReactNode; followUps: Map<string, FollowUpQueue>; sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
 
 /** 先弄清这段对话是 Claude、Codex 还是 Antigravity（对话列表里有就直接用，没有再问网关），再显示对话 */
 export function ChatView(props: ChatProps) {
@@ -128,7 +129,7 @@ export function ChatView(props: ChatProps) {
   return <ChatBody key={provider} {...props} provider={provider} />;
 }
 
-function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
+function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
   const { message, modal } = AntApp.useApp();
   const codex = provider === 'codex';
   const native = codex && sessionId.startsWith('cx-');
@@ -145,11 +146,14 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
   const [state, dispatch] = useReducer(reducer, undefined, emptyChat);
   const [focus, toggleFocus] = useFocusMode();
   const [loading, setLoading] = useState(true);
+  const composerInput = useRef<ComponentRef<typeof Input.TextArea>>(null);
   const [draft, setDraft] = useState('');
   useEffect(() => {
     const compose = (event: Event) => {
       const text = (event as CustomEvent).detail?.text;
-      if (typeof text === 'string' && text) setDraft(old => old ? old + '\n' + text : text);
+      if (typeof text !== 'string' || !text) return;
+      setDraft(old => old ? old + '\n' + text : text);
+      requestAnimationFrame(() => composerInput.current?.focus({ cursor: 'end' }));
     };
     window.addEventListener('codex:compose', compose);
     return () => window.removeEventListener('codex:compose', compose);
@@ -432,7 +436,6 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
 
   const folder = native || conn.policy?.host === false ? null : project?.localFolder ?? null;
   /** 手机没有本机远程控制，不要求绑定文件夹 */
-  const mobile = cf.platform === 'mobile';
   const ready = native || mobile || conn.policy?.host === false || Boolean(folder);
   const chooseFolder = async () => {
     if (!project) return;
@@ -614,10 +617,12 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
   const scope = JSON.stringify([project?.projectId, sessionId, folder]);
   const waiting = state.running && !streaming && state.queuePosition == null && last?.type !== 'tool' && state.permissions.length === 0;
 
-  // 模型、推理强度、权限模式：电脑上与按钮排在一行；手机上单独一行、三个平分宽度
+  // 桌面权限放在输入框下方，给分屏时的模型选择与发送操作留出宽度。
+  const navigation = <MessageNavigation scroller={scroller} onBottom={() => (stick.current = true)} focus={focus} onFocus={toggleFocus} />;
+  const variant = mobile ? 'filled' : 'borderless';
   const selects = (
     <>
-      <Select size="small" variant="filled" style={{ width: 150 }} value={prefs.model} options={models.map((m) => ({ value: m.value, label: shortModelName(m.label) }))} onChange={(value) => {
+      <Select className="compose-model" aria-label="模型" size="small" variant={variant} style={{ width: mobile ? 150 : 110 }} popupMatchSelectWidth={mobile ? true : 215} value={prefs.model} options={models.map((m) => ({ value: m.value, label: shortModelName(m.label) }))} onChange={(value) => {
         setPersistent(false);
         const next = reasoningLevels(models.find(m => m.value === value), controls);
         setPrefs(p => ({ ...p, model: value, effort: next.levels.includes(p.effort ?? '') ? p.effort : next.fallback }));
@@ -627,9 +632,13 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
           onChange={(effort, enabled) => { setPersistent(enabled); setPrefs(p => ({ ...p, effort })); }} />
       )}
       {!codex && efforts.length > 0 && (
-        <Select size="small" variant="filled" style={{ width: 104 }} prefix={<BulbOutlined />} value={prefs.effort} placeholder="推理" options={efforts.map((e) => ({ value: e.value, label: e.value }))} onChange={(value) => setPrefs((p) => ({ ...p, effort: value }))} />
+        <Select className="compose-effort" aria-label="推理强度" size="small" variant={variant} style={{ width: mobile ? 104 : 94 }} popupMatchSelectWidth={mobile ? true : 130} prefix={<BulbOutlined />} value={prefs.effort} placeholder="推理" options={efforts.map((e) => ({ value: e.value, label: e.value }))} onChange={(value) => setPrefs((p) => ({ ...p, effort: value }))} />
       )}
-      {!other && <Select size="small" variant="filled" style={{ width: 124 }} value={prefs.permissionMode} options={MODES} onChange={(value) => setPrefs((p) => ({ ...p, permissionMode: value }))} />}
+    </>
+  );
+  const accessControl = (
+    <>
+      {!other && <Select aria-label="权限模式" size="small" variant={variant} style={{ width: 124 }} value={prefs.permissionMode} options={MODES} onChange={(value) => setPrefs((p) => ({ ...p, permissionMode: value }))} />}
       {codex && (
         <IconTip title="Codex 会话设置、目标与分叉">
           <Button className="codex-access" danger={nativeFull} size="small" icon={<ControlOutlined />} aria-label="Codex 会话设置、目标与分叉" onClick={() => setPanel('status')}>
@@ -722,60 +731,56 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
               <Button size="small" disabled={!online} onClick={() => cf.chat.abort(sessionId)}>取消排队</Button>
             </div>
           )}
+          {!loading && localChanges}
           {state.permissions.map((p) => (
             <PermissionCard key={p.requestId} permission={p} disabled={!online} />
           ))}
           {conn.status === 'reconnecting' && <Alert className="notice" type="warning" showIcon message={mobile ? '与服务器的连接中断，正在重连。正在运行的任务不受影响，连上后自动补上错过的内容。' : '与服务器的连接中断，正在重连。45 秒内连回来，任务照常继续并补上错过的内容；超过 45 秒仍未连上，服务器会停止这把 Key 的任务（手机还连着时不会停）。'} />}
         </div>
       </div>
-      <MessageNavigation scroller={scroller} onBottom={() => (stick.current = true)} focus={focus} onFocus={toggleFocus} />
+      {mobile && navigation}
       </div>
       <div className="composer">
         <div className="composer-box">
-          {codex && project && <FollowUps key={scope} store={followUps} scope={scope} conn={conn} sessionId={sessionId}
-            options={prefs} ready={ready && !loading} busy={busy} canInterject={state.running && !queued}
-            draft={draft} hasFiles={!!attachments.length || !!uploading} clear={() => setDraft('')}
-            onSent={(id, text, interject) => {
-              remember(id, text);
-              dispatch({ type: 'user', text, id, interject });
-              stick.current = true;
-            }} />}
-          {native && <div className="native-codex-strip">
-            <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : outsideFilesDisabled ? '限制读取 · 仅文本' : nativeFull ? '下次发送 · 完全放行' : '工作区沙箱'}</span>
-            {!busy && !draft && <div className="native-commands">{['/plan ', '/review', '/goal --budget 30000 '].map((cmd) =>
-              <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim().split(' ')[0]}</button>)}</div>}
-            {conn.policy?.files && !!patch && <>
-              <button type="button" onClick={() => setShowPatch(true)}>查看差异</button>
-              <Modal title="Codex 最近一轮报告的差异" open={showPatch} onCancel={() => setShowPatch(false)}
-                footer={null} width="min(94vw, 1100px)" destroyOnHidden>
-                <pre style={{ whiteSpace: 'pre', maxHeight: '65vh', overflow: 'auto', fontSize: 13 }} dir="ltr">{patch}</pre>
-              </Modal>
-            </>}
-            {steps.length > 0 && <details><summary>计划 {steps.filter((s) => s.status === 'completed').length}/{steps.length}</summary>
-              {steps.map((s, i) => <div key={i}>{s.status === 'completed' ? '✓' : s.status === 'inProgress' ? '→' : '○'} {s.step}</div>)}</details>}
-          </div>}
-          {!ready && (
-            <Alert
-              type="warning"
-              showIcon
-              style={{ marginBottom: 10, borderRadius: 12 }}
-              message="这个项目还没有绑定本机文件夹，绑定后才能发送消息。"
-              action={<Button size="small" type="primary" icon={<FolderOpenOutlined />} onClick={() => void chooseFolder()}>选择文件夹</Button>}
+          <div className="composer-extras">
+            {codex && project && <FollowUps key={scope} store={followUps} scope={scope} conn={conn} sessionId={sessionId}
+              options={prefs} ready={ready && !loading} busy={busy} canInterject={state.running && !queued}
+              draft={draft} hasFiles={!!attachments.length || !!uploading} clear={() => setDraft('')}
+              onSent={(id, text, interject) => {
+                remember(id, text);
+                dispatch({ type: 'user', text, id, interject });
+                stick.current = true;
+              }} />}
+            {native && <div className="native-codex-strip">
+              <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : outsideFilesDisabled ? '限制读取 · 仅文本' : nativeFull ? '下次发送 · 完全放行' : '工作区沙箱'}</span>
+              {!busy && !draft && <div className="native-commands">{['/plan ', '/review', '/goal --budget 30000 '].map((cmd) =>
+                <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim().split(' ')[0]}</button>)}</div>}
+              {conn.policy?.files && !!patch && <>
+                <button type="button" onClick={() => setShowPatch(true)}>查看差异</button>
+                <Modal title="Codex 最近一轮报告的差异" open={showPatch} onCancel={() => setShowPatch(false)}
+                  footer={null} width="min(94vw, 1100px)" destroyOnHidden>
+                  <pre style={{ whiteSpace: 'pre', maxHeight: '65vh', overflow: 'auto', fontSize: 13 }} dir="ltr">{patch}</pre>
+                </Modal>
+              </>}
+              {steps.length > 0 && <details><summary>计划 {steps.filter((s) => s.status === 'completed').length}/{steps.length}</summary>
+                {steps.map((s, i) => <div key={i}>{s.status === 'completed' ? '✓' : s.status === 'inProgress' ? '→' : '○'} {s.step}</div>)}</details>}
+            </div>}
+            {!ready && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 10, borderRadius: 12 }}
+                message="这个项目还没有绑定本机文件夹，绑定后才能发送消息。"
+                action={<Button size="small" type="primary" icon={<FolderOpenOutlined />} onClick={() => void chooseFolder()}>选择文件夹</Button>}
+              />
+            )}
+            <BackgroundBar
+              tasks={state.background}
+              online={online}
+              onStop={(taskId) => stopBackground(taskId)}
             />
-          )}
-          <BackgroundBar
-            tasks={state.background}
-            online={online}
-            onStop={(taskId) => stopBackground(taskId)}
-          />
-          <ScheduleBanner sessionId={sessionId} list={schedule.list} reload={schedule.reload} />
-          {folder && !mobile && (
-            <IconTip title="点击更换本机文件夹" placement="top">
-              <div className="composer-folder" onClick={() => void chooseFolder()}>
-                <FolderOpenOutlined /> <span className="path">{folder}</span>
-              </div>
-            </IconTip>
-          )}
+            <ScheduleBanner sessionId={sessionId} list={schedule.list} reload={schedule.reload} />
+          </div>
           <div
             className={`composer-card${dragging ? ' dragging' : ''}`}
             onDragOver={(e) => {
@@ -803,6 +808,7 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
               </div>
             )}
             <Input.TextArea
+              ref={composerInput}
               onPaste={(e) => {
                 const files = [...e.clipboardData.files];
                 if (files.length && ready) {
@@ -810,6 +816,7 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
                   void uploadFiles(files);
                 }
               }}
+              aria-label="消息"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               autoSize={{ minRows: 1, maxRows: 10 }}
@@ -835,11 +842,11 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
             {codex && !native && !localCommand && /^\/(goal|plan|review|compact|fork|status|resume|mcp|skills|permissions)(?:\s|$)/.test(draft.trimStart()) && (
               <div className="codex-text-note">这条内容将作为文字发给 Codex。单独输入 /goal 可查目标，/fork 可分叉，/status 可看设置。</div>
             )}
-            {mobile && <div className="composer-selects">{selects}</div>}
+            {mobile && <div className="composer-selects">{selects}{accessControl}</div>}
             <div className="composer-tools">
-              {outsideFilesDisabled ? <IconTip title="已限制项目外读取，附件上传已关闭"><span>限文本</span></IconTip> : <>
+              {outsideFilesDisabled ? <IconTip title="已限制项目外读取，附件上传已关闭"><span className="text-only">限文本</span></IconTip> : <>
                 <IconTip title={cf.api.pickImages ? '发送文件' : '添加图片或文件（也可以直接粘贴或拖进来）'}>
-                  <Button size="small" type="text" icon={<PaperClipOutlined />} disabled={!ready} onClick={() => void pickFiles()} />
+                  <Button aria-label="添加附件" size="small" type="text" icon={<PaperClipOutlined />} disabled={!ready} onClick={() => void pickFiles()} />
                 </IconTip>
                 {cf.api.pickImages && (
                   <IconTip title="从相册选图片">
@@ -865,30 +872,29 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
                   }}
                 />
               )}
-              {!mobile && selects}
-              <span style={{ flex: 1 }} />
+              {mobile ? <span style={{ flex: 1 }} /> : <div className="compose-models">{selects}</div>}
               {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={(codex && !native) || busy || !ready || !online ? undefined : compact} note={codex && !native ? 'Codex 会在上下文快满时自动压缩' : agy ? '到 300k 时会自动压缩' : undefined} /> : null}
               {queued ? (
                 <IconTip title="取消排队，消息放回输入框">
-                  <Button className="send-btn" danger type="primary" icon={<PauseOutlined />} onClick={() => cf.chat.abort(sessionId)} disabled={!online} />
+                  <Button className="send-btn" aria-label="取消排队" danger type="primary" icon={<PauseOutlined />} onClick={() => cf.chat.abort(sessionId)} disabled={!online} />
                 </IconTip>
                ) : localCommand ? (
                 <Button size="small" type="primary" onClick={openCommand}>{localCommand === 'goal' ? '查目标' : localCommand === 'fork' ? '分叉…' : '状态'}</Button>
               ) : busy ? (
                 <>
                   <IconTip title="插话：把补充信息交给正在进行的工作，不打断它">
-                    <Button className="send-btn" icon={<ArrowUpOutlined />} onClick={() => void interject()} disabled={!draft.trim() || !ready} />
+                    <Button className="send-btn" aria-label="插话" icon={<ArrowUpOutlined />} onClick={() => void interject()} disabled={!draft.trim() || !ready} />
                   </IconTip>
                   <IconTip title="立即发送：先停下当前任务（包括后台任务），再发这条消息">
-                    <Button className="send-btn" icon={<ThunderboltOutlined />} onClick={() => void sendNow()} disabled={(!draft.trim() && !attachments.length) || !ready || uploading > 0 || !online} />
+                    <Button className="send-btn" aria-label="立即发送" icon={<ThunderboltOutlined />} onClick={() => void sendNow()} disabled={(!draft.trim() && !attachments.length) || !ready || uploading > 0 || !online} />
                   </IconTip>
                 </>
               ) : (
-                <Button className="send-btn" type="primary" icon={<ArrowUpOutlined />} onClick={() => void send()} disabled={(!draft.trim() && !attachments.length) || uploading > 0 || !conn.keyId || !ready} />
+                <Button className="send-btn" aria-label="发送" title={`${shortcuts.send} 发送 · ${shortcuts.newline} 换行`} type="primary" icon={<ArrowUpOutlined />} onClick={() => void send()} disabled={(!draft.trim() && !attachments.length) || uploading > 0 || !conn.keyId || !ready} />
               )}
               {busy && !queued && (
                 <IconTip title="停止">
-                  <Button className="send-btn" danger type="primary" icon={<PauseOutlined />} onClick={() => {
+                  <Button className="send-btn" aria-label="停止" danger type="primary" icon={<PauseOutlined />} onClick={() => {
                     // 只剩后台任务时没有"正在运行的一轮"可停：逐个停止后台任务
                     if (state.running || state.queuePosition != null) cf.chat.abort(sessionId);
                     else stopBackground();
@@ -898,9 +904,14 @@ function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, o
             </div>
           </div>
           {!mobile && (
-            <div className="composer-hint">
-              {queued ? '' : busy ? `${shortcuts.send} 插话 · ` : `${shortcuts.send} 发送 · `}
-              {shortcuts.newline} 换行
+            <div className="composer-meta">
+              {accessControl}
+              {folder && <IconTip title={'更换本机文件夹 · ' + folder} placement="top">
+                <button className="composer-folder" aria-label="更换本机文件夹" onClick={() => void chooseFolder()}>
+                  <FolderOpenOutlined /> <span className="path">{folder}</span>
+                </button>
+              </IconTip>}
+              {navigation}
             </div>
           )}
         </div>
@@ -1034,7 +1045,7 @@ function MessageNavigation({ scroller, onBottom, focus, onFocus }: { scroller: R
 }
 
 function MessageTime({ at }: { at?: number }) {
-  return at === undefined ? null : <time style={{display:'block',fontSize:12,opacity:0.7,marginTop:5,fontVariantNumeric:'tabular-nums'}} dateTime={new Date(at).toISOString()}>{formatTime(at)}</time>;
+  return at === undefined ? null : <time className="message-time" dateTime={new Date(at).toISOString()}>{formatTime(at)}</time>;
 }
 
 const Item = memo(function Item({ item, index }: { item: ChatItem; index: number }) {
@@ -1058,9 +1069,18 @@ const Item = memo(function Item({ item, index }: { item: ChatItem; index: number
       );
     case 'assistant':
       return (
-        <CopyMenu className="msg" index={index} markdown={item.text}>
+        <CopyMenu className="msg" index={index} markdown={item.text} actions={mobile ? undefined : (copyFull) => (
+          <div className="reply-actions">
+            <button aria-label="复制整条回复" title="复制整条回复" onClick={copyFull}><CopyOutlined /></button>
+            <button aria-label="引用到草稿" title="引用到草稿" onClick={() => {
+              const text = item.text.replace(/^/gm, '> ') + '\n\n';
+              window.dispatchEvent(new CustomEvent('codex:compose', { detail: { text } }));
+            }}><CommentOutlined /></button>
+            <MessageTime at={item.at} />
+          </div>
+        )}>
           <MessageContent copyable className="msg-assistant" content={item.text} />
-          <MessageTime at={item.at} />
+          {mobile && <MessageTime at={item.at} />}
         </CopyMenu>
       );
     case 'thinking':

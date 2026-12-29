@@ -4,6 +4,7 @@ import { App } from './App';
 import { ThemeRoot } from './theme';
 import 'katex/dist/katex.min.css';
 import './styles.css';
+import './workspace/desktop.css';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

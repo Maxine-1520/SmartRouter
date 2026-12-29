@@ -7,10 +7,15 @@ type Resolved = 'light' | 'dark';
 
 const STORAGE = 'claudefans.theme';
 
-/** 两套主题的主要颜色：暖色调、低对比的柔和配色。界面其余颜色在 styles.css 的 CSS 变量里。 */
-const PALETTE: Record<Resolved, { accent: string; bg: string; panel: string; elevated: string; border: string; text: string }> = {
+/** 手机保留原有暖色，桌面组件与 workspace/desktop.css 使用同一套中性色。 */
+const MOBILE: Record<Resolved, { accent: string; bg: string; panel: string; elevated: string; border: string; text: string }> = {
   light: { accent: '#c96442', bg: '#faf9f5', panel: '#ffffff', elevated: '#ffffff', border: '#e5e1d6', text: '#2b2924' },
   dark: { accent: '#d97757', bg: '#262624', panel: '#30302e', elevated: '#333331', border: '#3d3c38', text: '#ecebe4' },
+};
+
+const DESKTOP: typeof MOBILE = {
+  light: { accent: '#0969da', bg: '#ffffff', panel: '#ffffff', elevated: '#ffffff', border: '#e2e2e2', text: '#171717' },
+  dark: { accent: '#5096eb', bg: '#212121', panel: '#2d2d2d', elevated: '#303030', border: '#414141', text: '#f3f3f3' },
 };
 
 const ThemeCtx = createContext<{ mode: ThemeMode; resolved: Resolved; setMode(m: ThemeMode): void }>({ mode: 'system', resolved: 'light', setMode: () => undefined });
@@ -39,7 +44,7 @@ export function ThemeRoot({ children }: { children: ReactNode }) {
   useEffect(() => {
     document.documentElement.dataset.theme = resolved;
     // 标题栏右上角的系统按钮跟随主题
-    const chrome = resolved === 'dark' ? ['#1f1e1d', '#b5b2a7', '#262624'] : ['#f3f1ea', '#6f6a5e', '#faf9f5'];
+    const chrome = resolved === 'dark' ? ['#141414', '#b8b8b8', '#212121'] : ['#f7f7f7', '#606060', '#ffffff'];
     window.claudefansWindow?.setChrome(chrome[0]!, chrome[1]!, chrome[2]!);
   }, [resolved]);
   const setMode = (m: ThemeMode) => {
@@ -50,7 +55,7 @@ export function ThemeRoot({ children }: { children: ReactNode }) {
       /* 偏好保存失败不影响使用 */
     }
   };
-  const p = PALETTE[resolved];
+  const p = (window.claudefans.platform === 'mobile' ? MOBILE : DESKTOP)[resolved];
   return (
     <ThemeCtx.Provider value={{ mode, resolved, setMode }}>
       <ConfigProvider

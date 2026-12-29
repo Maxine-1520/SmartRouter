@@ -12,6 +12,7 @@ async function main() {
   let app, page;
   try {
     for (const dir of ['home','project']) fs.mkdirSync(path.join(tmp,dir));
+    require('node:child_process').execFileSync('git', ['init', '-q', '-b', 'main', path.join(tmp,'project')]);
     fs.writeFileSync(path.join(tmp,'project','notes.txt'), 'Hello smart workspace');
     await esbuild.build({
       bundle:true, platform:'node', external:['electron'], outfile:path.join(tmp,'host.cjs'),
@@ -27,7 +28,12 @@ async function main() {
             webPreferences:{backgroundThrottling:false,contextIsolation:true,sandbox:true,preload:path.resolve(__dirname,'../out/preload/index.js')}});
           const ctl = new WorkspaceController(home, () => win, () => 'fixture');
           const project = {projectId:'p',path:'/sample',displayName:'Test',localFolder:path.join(__dirname,'project'),
-            sessions:[{id:'cx-12345678',summary:'Offline chat',provider:'codex',engine:'native'}]};
+            sessions:[
+              {id:'cx-12345678',summary:'Offline chat',provider:'codex',engine:'native'},
+              {id:'claude-test',summary:'Claude sample',provider:'claude'},
+              {id:'agy-test',summary:'Antigravity sample',provider:'agy'},
+              {id:'codex-test',summary:'Codex sample',provider:'codex'},
+            ]};
           ctl.replace('fixture',[project]);
           await ctl.approve({keyId:'fixture',projectId:'p',folder:project.localFolder});
           ctl.register();
@@ -35,10 +41,13 @@ async function main() {
           const replies={
             'keys:list':{current:'fixture',keys:[{id:'fixture',name:'Offline'}]},'keys:current':{id:'fixture',name:'Offline'},
             'settings:get':DEFAULT_SETTINGS,'conn:state':{keyId:'fixture',nativeControls:true,status:'connected',attempts:0,outbox:0,policy},
-            'api:me':{keyId:'fixture',policy},'api:projects':[project], 'api:providers':[{id:'codex',label:'Codex',ready:true}],
+            'api:me':{keyId:'fixture',policy},'api:projects':[project], 'api:providers':[
+              {id:'codex',label:'Codex',ready:true}, {id:'claude',label:'Claude Code',ready:true},
+              {id:'agy',label:'Antigravity',ready:false},
+            ],
             'api:running':[], 'api:quota':{}, 'api:usage':{}, 'api:scheduled':[], 'api:interjections':[],
             'api:sessionProvider':'codex','api:models':[{value:'gpt-fixture',label:'Fixture',effort:{default:'high',values:[{value:'low'},{value:'high'},{value:'persistent'}]}}],
-            'api:history':{messages:[],total:0,hasMore:false},'api:skills':[{name:'verify',id:'one',enabled:true,canToggle:true,description:'fixture'}],
+            'api:history':{messages:[{id:'reply',kind:'text',role:'assistant',content:'Answer',timestamp:'2026-01-01T00:00:00Z'}],total:1,hasMore:false,tokenUsage:{used:2300,total:128000}},'api:skills':[{name:'verify',id:'one',enabled:true,canToggle:true,description:'fixture'}],
           };
           for (const [channel,value] of Object.entries(replies)) ipcMain.handle(channel,()=>value);
           globalThis.sent = [];
@@ -58,12 +67,50 @@ async function main() {
     const errors = [];
     page.on('pageerror',e=>{errors.push(e.message);console.error(e);});
     page.on('console', e=>{if(e.type()==='error') console.error(e.text().slice(0,600));});
+    const button = name => page.getByRole('button',{name,exact:true});
+    const resize = async (width,height=810) => {
+      await page.setViewportSize({width,height});
+      await page.waitForFunction(w=>innerWidth === w && !!document.querySelector('.sidebar').hidden ===
+        (w<1120 && !!document.querySelector('.ws-side')),width);
+    };
+    // Geometry, rather than class names alone, catches wrapped, clipped and obscured actions.
+    const checkSplit = async (action='发送') => {
+      await button(action).waitFor();
+      await page.locator('.usage-ring').first().waitFor();
+      const metrics = await page.evaluate(label=>{
+        const box = selector=>document.querySelector(selector).getBoundingClientRect();
+        const tools=box('.composer-tools'), side=box('.ws-side'), chat=box('.ws-chat');
+        const action=box('.composer-tools [aria-label="'+label+'"]');
+        const toolbar=document.querySelector('.desktop-tools');
+        const controls=[...document.querySelectorAll('.composer-tools > *, .compose-models > *')];
+        return {
+          width:innerWidth, chat:chat.width, overlap:chat.right-side.left,
+          overflow:toolbar.scrollWidth-toolbar.clientWidth, gap:tools.right-action.right,
+          clipped:box('.composer-meta').bottom > innerHeight+1,
+          aligned:controls.every(c=>{
+            const b=c.getBoundingClientRect();
+            return !b.width || (b.left>=tools.left-1 && b.right<=tools.right+1 &&
+              Math.abs((b.top+b.bottom-tools.top-tools.bottom)/2)<2);
+          }),
+        };
+      },action);
+      assert.ok(metrics.chat>=330 && metrics.overlap<=1 && metrics.overflow<=1 &&
+        Math.abs(metrics.gap)<2 && !metrics.clipped && metrics.aligned,JSON.stringify(metrics));
+    };
     await page.locator('.session-row').first().click();
-    await page.getByRole('button',{name:'技能',exact:true}).click();
+    await button('新对话').click();
+    await page.getByText('Codex 原生 · VPS',{exact:true}).first().waitFor();
+    await page.getByText('Claude Code',{exact:true}).first().waitFor();
+    await page.keyboard.press('Escape');
+    await button('技能').click();
     await page.getByText('插入草稿').click();
     await page.waitForFunction(()=>Array.from(document.querySelectorAll('textarea')).some(x=>x.value.includes('$verify')));
-    await page.locator('.desktop-tools button').first().click();
-    await page.getByText('notes.txt',{exact:true}).first().click();
+    await button('引用到草稿').click();
+    await page.waitForFunction(()=>document.activeElement?.value?.includes('> Answer'));
+    assert.match(await page.locator('.composer textarea').first().inputValue(),/^\$verify[\s\S]+> Answer/);
+    assert.equal(await app.evaluate(()=>globalThis.sent.length),0);
+    await button('项目文件').click();
+    await page.locator('.ws-node[title="notes.txt"]').click();
     await page.getByText('Hello smart workspace',{exact:false}).first().waitFor();
     await page.getByRole('button',{name:'编辑文件',exact:true}).click();
     const editor = page.locator('.cm-content').first();
@@ -71,10 +118,28 @@ async function main() {
     await editor.press('Control+End');
     await page.keyboard.insertText(' 中文验证');
     await editor.press('Control+s');
-    await page.waitForFunction(()=>!document.querySelector('.desktop-tools button')?.textContent.includes('·'));
+    await page.waitForFunction(()=>!document.querySelector('[aria-label="项目文件"]').textContent.includes('·'));
     assert.equal(fs.readFileSync(path.join(tmp,'project','notes.txt'),'utf8'),'Hello smart workspace 中文验证');
+    for(const width of [1360,1280,1120,1024,900]) {
+      await resize(width,width===900?560:810);
+      await checkSplit();
+    }
+    await button('搜索项目或对话').click();
+    await page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='搜索对话名称');
+    await page.keyboard.insertText('Offline');
+    assert.equal(await page.locator('.session-row').count(),1);
+    await page.getByLabel('搜索对话名称').fill('');
+    await button('收起侧栏').click();
+    const theme=await page.locator('html').getAttribute('data-theme');
+    await page.locator('.activity-rail [aria-label*="主题"]').click();
+    await page.waitForFunction(before=>document.documentElement.dataset.theme!==before,theme);
+    await checkSplit();
     await page.locator('.ws-panel-switch').first().click();
-    const button = name => page.getByRole('button',{name,exact:true});
+    await page.locator('.sidebar').waitFor();
+    await button('审查本机更改').click();
+    await page.locator('.ws-review').waitFor();
+    await page.locator('.ws-panel-switch').first().click();
+    await resize(1280);
     const prompt = page.locator('.composer textarea').first();
     const frame = data => app.evaluate(({BrowserWindow},extra)=>BrowserWindow.getAllWindows()[0].webContents.send('chat:frame',
       {sessionId:'cx-12345678',...extra}),data);
@@ -91,6 +156,12 @@ async function main() {
     await prompt.press('Enter');
     const add = async text => { await prompt.fill(text); await button('加入下轮').click(); };
     await frame({kind:'cf_dispatched',clientMessageId:'send-1'});
+    await button('项目文件').click();
+    await resize(900,560);
+    await prompt.fill('多行草稿\n'.repeat(20));
+    await checkSplit('停止');
+    await page.locator('.ws-panel-switch').first().click();
+    await resize(1280);
     await add('第三条');
     await add('最后一条');
     await add('第二条');
@@ -144,8 +215,22 @@ async function main() {
     assert.equal(await bar.count(),0);
     assert.equal((await sent()).length,3);
     console.log('PASS native settings, persistent effort, queue edit, reorder, pause, dispatch, abort and draft isolation');
+    for(const [name,id] of [['Claude','claude-test'],['Antigravity','agy-test'],['Codex','codex-test']]) {
+      await page.locator('.session-row').filter({hasText:name+' sample'}).click();
+      await button('项目文件').click();
+      await resize(900,560);
+      await checkSplit();
+      assert.equal(await button('定时发送').count(),id==='agy-test'?0:1);
+      assert.equal(await page.locator('[aria-label="权限模式"]').count(),id==='claude-test'?1:0);
+      await frame({kind:'cf_dispatched',sessionId:id});
+      await checkSplit('停止');
+      await frame({kind:'complete',sessionId:id});
+      await page.locator('.ws-panel-switch').first().click();
+      await page.locator('.sidebar').waitFor();
+    }
+    console.log('PASS 900–1360px split view, themes, search drawer, local Git, native and compatible Codex, Claude, Antigravity');
     assert.deepEqual(errors,[]);
-    console.log('PASS built desktop, project skill to draft, real file IPC, CodeMirror edit and save');
+    console.log('PASS built desktop, quote, project skill to draft, real file IPC, CodeMirror edit and save');
   } catch(e) {
     console.error(e);
     if(page) console.error(await page.locator('body').innerText({timeout:1500}).catch(()=>null));

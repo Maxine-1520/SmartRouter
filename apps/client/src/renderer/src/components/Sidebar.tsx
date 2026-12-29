@@ -1,5 +1,5 @@
-import { BarChartOutlined, ClaudeFilled, ClockCircleOutlined, DesktopOutlined, EditOutlined, FolderOpenOutlined, GeminiFilled, KeyOutlined, LoadingOutlined, MenuFoldOutlined, MoonOutlined, MoreOutlined, OpenAIOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SettingOutlined, SunOutlined } from '@ant-design/icons';
-import { Alert, App as AntApp, Button, Dropdown, Input, Modal, Select, Space, Tooltip, Typography, type MenuProps } from 'antd';
+import { BarChartOutlined, ClaudeFilled, ClockCircleOutlined, DesktopOutlined, EditOutlined, FolderAddOutlined, FolderOutlined, FolderOpenOutlined, GeminiFilled, KeyOutlined, LoadingOutlined, MenuFoldOutlined, MoonOutlined, MoreOutlined, OpenAIOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SettingOutlined, SunOutlined } from '@ant-design/icons';
+import { Alert, App as AntApp, Button, Dropdown, Input, Modal, Select, Space, Tooltip, Typography, type InputRef, type MenuProps } from 'antd';
 import { IconTip } from './IconTip';
 import { useKeyList, useSwitchKey } from './KeyManager';
 import { useEffect, useRef, useState } from 'react';
@@ -72,6 +72,8 @@ interface Props {
   onManageKeys(): void;
   onUsage(): void;
   onSettings(): void;
+  hidden: boolean;
+  onShow(): void;
   onCollapse(): void;
   onScheduled(): void;
 }
@@ -91,7 +93,7 @@ function useRename() {
   };
 }
 
-export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, onCollapse, onScheduled }: Props) {
+export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
   const { message, modal } = AntApp.useApp();
   const { resolved, setMode } = useTheme();
   const rename = useRename();
@@ -118,7 +120,11 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
   // 项目列表刷新后，已加载的较早对话随之清空重新计算
   useEffect(() => setOlder({}), [listVersion]);
 
-  // 名称搜索旁边是 Key 快速切换
+  const searchBox = useRef<InputRef>(null);
+  const focusSearch = () => {
+    onShow();
+    requestAnimationFrame(() => searchBox.current?.focus({ cursor: 'all' }));
+  };
   const keyList = useKeyList(conn);
   const switchKey = useSwitchKey(conn);
   // 按名称搜索，在本地过滤
@@ -173,7 +179,7 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
   const providers = useProviders(online);
   const canNative = !!conn.policy?.native && !!providers.find((p) => p.id === 'codex' && p.ready);
   const nativeOnly = !!conn.policy?.nativeOnly;
-  const choose = providers.length > 1 || canNative || nativeOnly;
+  const choose = providers.length > 1 || providers[0]?.id !== 'claude' || !providers[0]?.ready || canNative || nativeOnly;
   const firstChoices = [
     ...(canNative || nativeOnly ? [{ value: 'native' as const, label: 'Codex 原生 · VPS', disabled: !canNative }] : []),
     ...(nativeOnly ? [] : providers.map((p) => ({ value: p.id, label: p.label + (p.ready ? '' : '（不可用）'), disabled: !p.ready }))),
@@ -269,53 +275,104 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
     },
   ];
 
+  const current = projects.find(p => p.projectId === active?.projectId) ?? (projects.length === 1 ? projects[0] : undefined);
+  const chatButton = (
+    <button className="new-btn" aria-label="新对话" disabled={!online} title={current ? '在 ' + current.displayName + ' 中发起新对话' : undefined}
+      onClick={() => {
+        if (!projects.length) setCreating(true);
+        else if (current && !choose) void newChat(current.projectId);
+      }}>
+      <EditOutlined /> 新对话
+    </button>
+  );
+  const newMenu: MenuProps['items'] = mobile ? [] : current ? providerItems(current.projectId) : projects.map(p => ({
+    key: p.projectId, label: p.displayName, icon: <FolderOutlined />,
+    ...(choose ? { children: providerItems(p.projectId).map(item => item && ({ ...item, key: p.projectId + ':' + item.key })) }
+      : { onClick: () => void newChat(p.projectId) }),
+  }));
+  const themeLabel = resolved === 'dark' ? '切换到浅色主题' : '切换到深色主题';
+  const switchTheme = () => setMode(resolved === 'dark' ? 'light' : 'dark');
+  const keyPicker = (
+    <div className="key-switch">
+      <Select
+        variant="borderless"
+        size="small"
+        aria-label="切换 Key"
+        placeholder="切换 Key"
+        value={keyList.current ?? undefined}
+        options={keyList.keys.map((k) => ({ value: k.id, label: k.name }))}
+        notFoundContent={mobile ? '点左下角的“Key”添加' : '点左下角的钥匙图标添加'}
+        popupMatchSelectWidth={false}
+        onChange={(id: string) => {
+          const k = keyList.keys.find((x) => x.id === id);
+          if (k && id !== keyList.current) void switchKey(k);
+        }}
+      />
+    </div>
+  );
   const stop = (e: React.MouseEvent) => e.stopPropagation();
   const [aboutOpen, setAboutOpen] = useState(false);
 
   return (
     <>
-    <div className="sidebar">
+    {!mobile && <nav className="activity-rail" aria-label="应用导航">
+      <IconTip title="搜索项目或对话" placement="right">
+        <button aria-label="搜索项目或对话" onClick={focusSearch}><SearchOutlined /></button>
+      </IconTip>
+      <IconTip title="定时任务" placement="right">
+        <button aria-label="定时任务" onClick={onScheduled} disabled={!online}><ClockCircleOutlined /></button>
+      </IconTip>
+      <IconTip title="用量统计" placement="right">
+        <button aria-label="用量统计" onClick={onUsage} disabled={!online}><BarChartOutlined /></button>
+      </IconTip>
+      <span style={{ flex: 1 }} />
+      <IconTip title={themeLabel} placement="right">
+        <button aria-label={themeLabel} onClick={switchTheme}>{resolved === 'dark' ? <SunOutlined /> : <MoonOutlined />}</button>
+      </IconTip>
+      <IconTip title="设置" placement="right">
+        <button aria-label="设置" onClick={onSettings}><SettingOutlined /></button>
+      </IconTip>
+      <IconTip title="管理 Key" placement="right">
+        <button aria-label="管理 Key" className="key-button" onClick={onManageKeys}><KeyOutlined /><i style={{ background: c.color }} /></button>
+      </IconTip>
+    </nav>}
+    <div className="sidebar" hidden={hidden}>
       <div className="sidebar-head">
         <IconTip title="关于" placement="bottom">
           <div className="brand clickable" role="button" onClick={() => setAboutOpen(true)}>Smart<span>Router</span></div>
         </IconTip>
         <span className="sidebar-tools">
-          <IconTip title="收起侧栏" placement="bottom">
-            <button className="icon-btn" aria-label="收起侧栏" onClick={onCollapse}><MenuFoldOutlined /></button>
-          </IconTip>
-          <IconTip title="设置" placement="bottom">
-            <button className="icon-btn" aria-label="设置" onClick={onSettings}><SettingOutlined /></button>
-          </IconTip>
+          {mobile && <>
+            <IconTip title="收起侧栏" placement="bottom">
+              <button className="icon-btn" aria-label="收起侧栏" onClick={onCollapse}><MenuFoldOutlined /></button>
+            </IconTip>
+            <IconTip title="设置" placement="bottom">
+              <button className="icon-btn" aria-label="设置" onClick={onSettings}><SettingOutlined /></button>
+            </IconTip>
+          </>}
           <IconTip title="刷新" placement="bottom">
             <button className="icon-btn" aria-label="刷新" disabled={!online} onClick={onRefresh}><ReloadOutlined /></button>
           </IconTip>
         </span>
       </div>
-      <div className={`new-btn${online ? '' : ' disabled'}`} onClick={() => setCreating(true)}>
+      {mobile ? <div className={`new-btn${online ? '' : ' disabled'}`} onClick={() => setCreating(true)}>
         <PlusOutlined /> 新建项目
-      </div>
+      </div> : !projects.length || (current && !choose) ? chatButton :
+        <Dropdown trigger={['click']} disabled={!online} menu={{ items: newMenu }}>{chatButton}</Dropdown>}
       <div className="sidebar-searches">
-        <Input className="project-search" placeholder="搜索名称" aria-label="搜索对话名称" allowClear value={search} onChange={(e) => setSearch(e.target.value)} />
-        <div className="key-switch">
-          <Select
-            variant="borderless"
-            size="small"
-            aria-label="切换 Key"
-            placeholder="切换 Key"
-            value={keyList.current ?? undefined}
-            options={keyList.keys.map((k) => ({ value: k.id, label: k.name }))}
-            notFoundContent="点左下角的“Key”添加"
-            popupMatchSelectWidth={false}
-            onChange={(id: string) => {
-              const k = keyList.keys.find((x) => x.id === id);
-              if (k && id !== keyList.current) void switchKey(k);
-            }}
-          />
-        </div>
+        <Input ref={searchBox} prefix={mobile ? undefined : <SearchOutlined />} className="project-search" placeholder={mobile ? '搜索名称' : '搜索项目或对话'} aria-label="搜索对话名称" allowClear value={search} onChange={(e) => setSearch(e.target.value)} />
+        {mobile && keyPicker}
       </div>
+      {!mobile && <div className="section-label projects-heading">
+        项目
+        <IconTip title="新建项目">
+          <button className="icon-btn" disabled={!online} aria-label="新建项目" onClick={() => setCreating(true)}><FolderAddOutlined /></button>
+        </IconTip>
+      </div>}
       <div className="sidebar-body">
-        {projects.length > 0 && <div className="section-label">项目</div>}
-        {projects.length === 0 && online && <div className="more-hint" style={{ paddingLeft: 8 }}>还没有项目。点“新建项目”，选择你电脑上的一个文件夹开始。</div>}
+        {mobile && projects.length > 0 && <div className="section-label">项目</div>}
+        {filtering && projects.length > 0 && !projects.some(visible) && <div className="more-hint">没有匹配的项目或对话</div>}
+        {projects.length === 0 && online && <div className="more-hint" style={{ paddingLeft: 8 }}>{serverOnly ? '还没有项目。点“新建项目”开始。' : '还没有项目。点“新建项目”，选择你电脑上的一个文件夹开始。'}</div>}
         {projects.map((p) => {
           const list = visible(p);
           if (!list) return null;
@@ -324,7 +381,7 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
           return (
             <div className="project" key={p.projectId}>
               <div className="row project-row" onClick={() => setCollapsed((c2) => ({ ...c2, [p.projectId]: open }))}>
-                <RightOutlined className={`chevron${open ? ' open' : ''}`} />
+                {mobile ? <RightOutlined className={`chevron${open ? ' open' : ''}`} /> : open ? <FolderOpenOutlined /> : <FolderOutlined />}
                 <span className="row-text" title={p.localFolder ?? '未绑定本机文件夹'}>{p.displayName}</span>
                 <span className="row-actions" onClick={stop}>
                   {choose ? (
@@ -342,7 +399,7 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
                   {list.map((s) => (
                     <div key={s.id} className={`row session-row${active?.sessionId === s.id ? ' active' : ''}`} onClick={() => onOpen({ projectId: p.projectId, sessionId: s.id })}>
                       <ProviderIcon provider={providerOf(s.provider)} />
-                      <span className="row-text" title={sessionTitle(s)}>{s.id.startsWith('cx-') ? '原生 · ' : ''}{sessionTitle(s)}</span>
+                      <span className="row-text" title={sessionTitle(s)}>{s.id.startsWith('cx-') ? (mobile ? '原生 · ' : <small className="native-badge">原生</small>) : null}{sessionTitle(s)}</span>
                       {working.has(s.id) ? (
                         <LoadingOutlined className="session-working" aria-label="正在工作" />
                       ) : queuedIds.has(s.id) ? (
@@ -370,6 +427,14 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
         })}
       </div>
       <div className="sidebar-foot">
+        {!mobile && <div className="desktop-key">
+          {keyPicker}
+          {online && <IconTip title="查询最新额度（结果会同步给所有人）">
+            <button className="icon-btn" aria-label="查询最新额度" disabled={quota.checking} onClick={() => void quota.check()}>
+              {quota.checking ? <LoadingOutlined /> : <ReloadOutlined />}
+            </button>
+          </IconTip>}
+        </div>}
         <div className="foot-status">
         {/* 连接状态和本机远程控制排在一行 */}
         <div className="status-row">
@@ -396,9 +461,9 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
         {online && <ServerLoad providers={providers} />}
         </div>
         {/* 左下角：主题、Key、用量 */}
-        <div className="foot-buttons">
-          <IconTip title={resolved === 'dark' ? '切换到浅色主题' : '切换到深色主题'}>
-            <button className="icon-btn" onClick={() => setMode(resolved === 'dark' ? 'light' : 'dark')}>{resolved === 'dark' ? <SunOutlined /> : <MoonOutlined />}</button>
+        {mobile && <div className="foot-buttons">
+          <IconTip title={themeLabel}>
+            <button className="icon-btn" onClick={switchTheme}>{resolved === 'dark' ? <SunOutlined /> : <MoonOutlined />}</button>
           </IconTip>
           <button className="icon-btn" onClick={onManageKeys}><KeyOutlined /> Key</button>
           <button className="icon-btn" onClick={onUsage} disabled={!online}><BarChartOutlined /> 用量</button>
@@ -410,7 +475,7 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
               </button>
             </IconTip>
           )}
-        </div>
+        </div>}
       </div>
     </div>
       <Modal open={!!draft} title={'项目提示词 · '+draft?.name} okText="保存" cancelText="取消" confirmLoading={savingPrompt}

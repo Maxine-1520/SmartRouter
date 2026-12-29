@@ -1,8 +1,8 @@
-import { MenuUnfoldOutlined } from '@ant-design/icons';
+import { FolderOutlined, KeyOutlined, MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { App as AntApp, Button } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppSettings, ConnState, KeyPolicy, Project } from '@shared/types';
-import { Desktop } from './workspace/Desktop';
+import { Desktop, LocalChanges } from './workspace/Desktop';
 import type { FollowUpQueue } from '@shared/follow-ups';
 import { ChatView } from './components/ChatView';
 import { KeyManager } from './components/KeyManager';
@@ -52,8 +52,18 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scheduledOpen, setScheduledOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(mobile);
+  // 窄窗口分屏时把项目列表改为抽屉，不覆盖用户手动收起侧栏的偏好。
+  const [compact, setCompact] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const hidden = compact ? !drawer : sidebarCollapsed;
+  const showSidebar = (show: boolean) => compact ? setDrawer(show) : setSidebarCollapsed(!show);
+  const setSplitMode = useCallback((narrow: boolean) => {
+    setCompact(narrow);
+    setDrawer(false);
+  }, []);
   const open = useCallback((target: { projectId: string; sessionId: string } | null) => {
     setActive(target);
+    setDrawer(false);
     if (mobile && target) setSidebarCollapsed(true);
   }, []);
   const [shortcuts, setShortcuts] = useState(DEFAULT_SHORTCUTS);
@@ -208,43 +218,37 @@ export function App() {
     }
   }, [conn.status, conn.keyId, refresh]);
 
+  const visibleProjects = conn.keyId === shownKey ? projects : [];
+  const project = active ? visibleProjects.find(p => p.projectId === active.projectId) : undefined;
+  const session = project?.sessions?.find(s => s.id === active?.sessionId);
+  const toggleLabel = hidden ? '展开侧栏' : '收起侧栏';
   return (
     <div className="app-root">
     {mobile ? (
       <div className="mobile-bar">
         <Button type="text" aria-label="打开侧栏" icon={<MenuUnfoldOutlined />} onClick={() => setSidebarCollapsed(false)} />
-        <span className="mobile-title">{(() => {
-          const x = active && projects.find((p) => p.projectId === active.projectId)?.sessions?.find((y) => y.id === active.sessionId);
-          return x ? sessionTitle(x) : 'SmartRouter';
-        })()}</span>
+        <span className="mobile-title">{session ? sessionTitle(session) : 'SmartRouter'}</span>
       </div>
     ) : (
-      <>
-    {/* 一体式标题栏：可拖动窗口；右侧留给系统的最小化/最大化/关闭按钮 */}
-    <div className="titlebar">
-      <span>SmartRouter Client</span>
-      <span style={{ flex: 1 }} />
-      <Button
-        type="text"
-        size="small"
-        className="titlebar-btn"
-        aria-label="隐藏到托盘"
-        title="隐藏到托盘"
-        onClick={async () => {
-          if (!(await cf.app.hideToTray())) message.warning('当前桌面没有托盘图标，无法隐藏窗口');
-        }}
-      >
-        隐藏到托盘
-      </Button>
-    </div>
-      </>
+      <div className="titlebar">
+        <Button className="titlebar-toggle" type="text" size="small" aria-expanded={!hidden}
+          title={toggleLabel} aria-label={toggleLabel} icon={hidden ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+          onClick={() => showSidebar(hidden)} />
+        <span className="titlebar-name">{project ? <><FolderOutlined /> {project.displayName}</> : 'SmartRouter'}</span>
+        <span style={{ flex: 1 }} />
+        <Button type="text" size="small" className="titlebar-btn" aria-label="隐藏到托盘" title="隐藏到托盘"
+          onClick={async () => {
+            if (!(await cf.app.hideToTray())) message.warning('当前桌面没有托盘图标，无法隐藏窗口');
+          }}>
+          隐藏到托盘
+        </Button>
+      </div>
     )}
-    <div className="layout">
-      {mobile && !sidebarCollapsed && <div className="sidebar-backdrop" onClick={() => setSidebarCollapsed(true)} />}
-      {!mobile && sidebarCollapsed && <Button className="sidebar-expand" type="text" aria-label="展开侧栏" title="展开侧栏" icon={<MenuUnfoldOutlined />} onClick={() => setSidebarCollapsed(false)} />}
-      {!sidebarCollapsed && <Sidebar key={(conn.keyId ?? '') + (conn.policy?.nativeOnly ? '-native' : '')}
+    <div className={compact ? 'layout compact-split' : 'layout'}>
+      {(mobile || compact) && !hidden && <div className="sidebar-backdrop" onClick={() => showSidebar(false)} />}
+      {(!mobile || !hidden) && <Sidebar key={(conn.keyId ?? '') + (conn.policy?.nativeOnly ? '-native' : '')}
         conn={conn}
-        projects={conn.keyId === shownKey ? projects : []}
+        projects={visibleProjects}
         listVersion={listVersion}
         active={active}
         onOpen={openHere}
@@ -252,20 +256,35 @@ export function App() {
         onManageKeys={() => setKeysOpen(true)}
         onUsage={() => setUsageOpen(true)}
         onSettings={() => setSettingsOpen(true)}
-        onCollapse={() => setSidebarCollapsed(true)}
+        hidden={hidden}
+        onShow={() => showSidebar(true)}
+        onCollapse={() => showSidebar(false)}
         onScheduled={() => setScheduledOpen(true)}
       />}
       <div className="main">
         <Desktop key={keyed} conn={conn} sessionId={active?.sessionId}
-          project={active && conn.keyId === shownKey ? projects.find(p => p.projectId === active.projectId) : undefined}
+          project={project} title={session ? sessionTitle(session) : '对话'} onSplitMode={setSplitMode}
           refresh={() => void refresh()}>
         {active && conn.keyId && conn.keyId === shownKey ? (
-          <ChatView followUps={followUps} key={active.sessionId} sessionId={active.sessionId} project={projects.find((p) => p.projectId === active.projectId)} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
+          <ChatView localChanges={<LocalChanges />} followUps={followUps} key={active.sessionId} sessionId={active.sessionId} project={project} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
             onFork={(sessionId) => { open({ projectId: active.projectId, sessionId }); void refresh(); }} />
         ) : (
           <div className="empty-hint">
             <div className="big">SmartRouter</div>
-            <div>{conn.status === 'connected' ? '在左侧选择一个对话，或新建项目开始。' : mobile ? '点左上角的按钮打开侧栏，再点左下角的“Key”，粘贴管理端签发的 Key 连接服务器。' : '点左下角的“Key”，粘贴管理端签发的 Key 连接服务器。'}</div>
+            {mobile ? <div>{conn.status === 'connected' ? '在左侧选择一个对话，或新建项目开始。' : '点左上角的按钮打开侧栏，再点左下角的“Key”，粘贴管理端签发的 Key 连接服务器。'}</div>
+              : conn.status !== 'connected' ? <>
+                <div>使用管理端签发的 Key 连接服务器。</div>
+                <Button icon={<KeyOutlined />} onClick={() => setKeysOpen(true)}>管理 Key</Button>
+              </> : <>
+                <div>{visibleProjects.length ? '选择一个对话，或在项目中发起新对话。' : '新建项目，开始第一段对话。'}</div>
+                {hidden && <Button onClick={() => showSidebar(true)}>展开项目列表</Button>}
+                <div className="start-sessions">
+                  {visibleProjects.flatMap(p => (p.sessions ?? []).slice(0, 2).map(s =>
+                    <button key={s.id} onClick={() => openHere({ projectId: p.projectId, sessionId: s.id })}>
+                      <span>{sessionTitle(s)}</span><small>{p.displayName}</small>
+                    </button>)).slice(0, 4)}
+                </div>
+              </>}
           </div>
         )}
         </Desktop>

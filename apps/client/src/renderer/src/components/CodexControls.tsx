@@ -55,7 +55,7 @@ export function CodexControls({ model, native, effort, fixed, context, onChange 
   };
   const custom = native && hasCodexContext(context.value);
   return <>
-    <Button size="small" aria-label="推理与上下文" type={custom || effort === 'persistent' ? 'primary' : 'default'}
+    <Button className="reasoning-trigger" size="small" aria-label="推理与上下文" type={custom || effort === 'persistent' ? 'primary' : 'default'}
       icon={<BulbOutlined />} onClick={show}>
       {effort === 'persistent' ? '持续' : effort ?? fallback ?? (native ? '上下文' : '推理')}
     </Button>
