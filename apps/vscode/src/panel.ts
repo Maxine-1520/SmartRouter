@@ -1,11 +1,11 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { applyFrame, emptyChat, fromHistory, addUserMessage } from '../../client/src/shared/chat';
-import { codexPanelFor, compatibleAction, compatibleConfirm, continuation, goalDrafts, goalConfirmation } from '../../client/src/shared/codex';
+import { nativeAccessLabel, nativeFullWarning, codexPanelFor, compatibleAction, compatibleConfirm, continuation, goalDrafts, goalConfirmation } from '../../client/src/shared/codex';
 import type { Frame, CodexGoalResult, GoalAction, HistoryPage, ModelOption, SendOptions } from '../../client/src/shared/types';
 import { GatewayHttpError, type GatewayClient } from '../../client/src/main/gateway';
 import { id, safeLabel } from './common';
-import { validKeyPolicy } from '../../client/src/shared/key-policy';
+import { canUseNativeFull, validKeyPolicy } from '../../client/src/shared/key-policy';
 
 type Change = { kind: string; [key: string]: unknown };
 
@@ -106,13 +106,29 @@ export class ChatPanel implements vscode.Disposable {
     return !!this.prefs && vscode.workspace.isTrusted && validKeyPolicy(policy) &&
       !policy.codexWorkspaceOnly && !policy.nativeOnly;
   }
-  private mayChoose() { return !this.native && this.allowsCloudFull(); }
-  private full() { return this.mayChoose() && this.prefs?.get(this.prefId) === true; }
+  // 仅保留在这个面板的宿主对象中。关闭、断线或管理员收回授权后须重新选择。
+  private nativeGrant = false;
+  private permissionEpoch = 0;
+  private mayChoose() {
+    return this.native ? vscode.workspace.isTrusted && canUseNativeFull(this.client.state().policy) : this.allowsCloudFull();
+  }
+  private full() {
+    return this.mayChoose() && (this.native ? this.nativeGrant : this.prefs?.get(this.prefId) === true);
+  }
+  private onConnection = () => {
+    if (this.native && (!this.online() || !this.mayChoose())) {
+      this.nativeGrant = false;
+      this.permissionEpoch++;
+    }
+    this.draw();
+  };
   accessChanged() { this.draw(); }
 
   private accessLabel() {
     if (!this.native) return this.full() ? '下次发送 · 完全放行' : '请求工作区写入';
-    return this.access ? (this.state.running ? '本轮 · ' : '上轮 · ') + this.access : '原生工作区沙箱';
+    if (this.state.running && this.access) return '本轮 · ' + this.access;
+    if (this.full()) return '下次发送 · 原生完全放行';
+    return this.access ? '上轮 · ' + this.access : '原生工作区沙箱';
   }
 
   private async explainAccess() {
@@ -120,7 +136,7 @@ export class ChatPanel implements vscode.Disposable {
     const title = (this.native ? '原生 Codex 执行权限' : 'CloudCLI 执行权限') + ' · ' + safeLabel(this.project);
     const details = [this.accessLabel()];
     if (this.native) {
-      details.push('原生对话在 VPS 项目中运行。网关要求使用沙箱，不能在此线程切换到完全放行。');
+      details.push('此原生对话在 VPS 项目中运行。启用完全放行需要网关 0.42.0 或更高版本，并在管理端的 Key 策略中勾选“允许原生 Codex 完全放行”。');
     }
     if (!validKeyPolicy(policy)) details.push('尚未取得有效的 Key 策略，请重新连接后再试。');
     else if (policy.nativeOnly) details.push('管理员为这把 Key 开启了“仅限原生 Codex”，无法创建 CloudCLI 对话。');
@@ -146,9 +162,24 @@ export class ChatPanel implements vscode.Disposable {
     if (this.changingAccess || !this.online()) return;
     this.changingAccess = true;
     try {
-      if (this.mayChoose()) await this.toggleCloudAccess();
-      else await this.explainAccess();
+      if (!this.mayChoose()) await this.explainAccess();
+      else if (this.native) await this.toggleNativeAccess();
+      else await this.toggleCloudAccess();
     } finally { this.changingAccess = false; }
+  }
+
+  private async toggleNativeAccess() {
+    if (this.nativeGrant) this.nativeGrant = false;
+    else {
+      const epoch = this.permissionEpoch;
+      const accept = '启用原生完全放行';
+      const answer = await vscode.window.showWarningMessage('在当前原生对话中启用 Full Access？', {
+        modal: true, detail: this.title + '\n\n' + nativeFullWarning + ' 已运行及排队的任务保持原权限。',
+      }, accept);
+      if (answer !== accept || !this.online() || !this.mayChoose() || epoch !== this.permissionEpoch) return;
+      this.nativeGrant = true;
+    }
+    this.draw();
   }
 
   private async toggleCloudAccess() {
@@ -185,7 +216,7 @@ export class ChatPanel implements vscode.Disposable {
       this.diff = '';
       this.draw();
     }
-    if (frame.kind === 'cf_policy') this.draw();
+    if (frame.kind === 'cf_policy') this.onConnection();
     if (frame.sessionId !== this.session) return;
     if (this.goalOpen && ['cf_goal_changed', 'cf_codex_goal', 'complete', 'cf_dispatched'].includes(String(frame.kind))) this.nextGoal(750);
     if (frame.kind === 'cf_codex_diff' && this.native) {
@@ -195,7 +226,7 @@ export class ChatPanel implements vscode.Disposable {
     if (frame.kind === 'cf_dispatched' && this.native) this.access = '';
     if (frame.kind === 'cf_codex_access' && this.native) {
       this.diff = '';
-      this.access = (frame.restrictReads ? '限制读取 · ' : '') + (frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批');
+      this.access = nativeAccessLabel(frame);
     }
     if (frame.kind === 'cf_codex_plan') this.plan = frame.plan;
     if (frame.kind === 'complete') this.plan = [];
@@ -234,7 +265,7 @@ export class ChatPanel implements vscode.Disposable {
     if (this.initialized) return;
     this.initialized = true;
     this.client.on('frame', this.onFrame);
-    this.client.on('state', this.draw);
+    this.client.on('state', this.onConnection);
     this.post({ kind: 'init', native: this.native, project: this.project });
     this.draw();
     for (const text of this.selections.splice(0)) this.insert(text);
@@ -368,11 +399,13 @@ export class ChatPanel implements vscode.Disposable {
         const effort = model?.effort?.values?.find((x) => x.value === m.effort)?.value;
         const full = this.full();
         if (!isSteer && full !== (m.full === true)) return this.warn(new Error('权限已变化，请核对后重新发送。'));
-        const options: SendOptions = { model: model?.value, effort, permissionMode: full ? 'bypassPermissions' : 'acceptEdits' };
+        const options: SendOptions = { model: model?.value, effort,
+          permissionMode: full && !this.native ? 'bypassPermissions' : 'acceptEdits',
+          ...(this.native && full ? {nativeFullAccess:true} : {}) };
         const confirmation = this.native && goalConfirmation(text);
         if (confirmation) {
           const ok = await vscode.window.showWarningMessage(confirmation, { modal: true }, '确认');
-          if (!ok || !this.online() || this.pending || this.state.running !== isSteer) return;
+          if (!ok || !this.online() || this.pending || this.state.running !== isSteer || this.full() !== full) return;
         }
         const mid = isSteer ? this.client.interject(this.session, text) : this.client.send(this.session, text, options);
         this.revision++;
@@ -392,7 +425,7 @@ export class ChatPanel implements vscode.Disposable {
     this.closed = true;
     clearTimeout(this.timer);
     clearTimeout(this.goalTimer);
-    this.client.off('state', this.draw);
+    this.client.off('state', this.onConnection);
     this.client.off('frame', this.onFrame);
     this.client.unwatch(this.session);
     for (const item of this.disposables) item.dispose();

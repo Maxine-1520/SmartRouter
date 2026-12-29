@@ -10,6 +10,7 @@ export interface Job {
   /** 对话类型，缺省按 Claude 算 */
   provider?: Pool;
   enqueuedAt: number;
+  nativeFullAccess?: boolean;
   /** 获准运行时调用：把消息真正发给 CloudCLI */
   dispatch(): void;
   /** 排队位置变化时通知客户端 */
@@ -122,11 +123,12 @@ export class Admission {
     return [...this.active].filter(([, a]) => a.keyId === keyId).map(([sessionId]) => sessionId);
   }
 
-  /** 取消这把 Key 全部排队中的消息，返回被取消的会话。 */
-  cancelQueuedOf(keyId: string): string[] {
-    const canceled = this.queue.filter((j) => j.keyId === keyId).map((j) => j.sessionId);
+  /** 可只取消该 Key 等待原生完全放行的消息。 */
+  cancelQueuedOf(keyId: string, fullOnly = false): string[] {
+    const matches = (j: Job) => j.keyId === keyId && (!fullOnly || j.nativeFullAccess === true);
+    const canceled = this.queue.filter(matches).map((j) => j.sessionId);
     if (canceled.length) {
-      this.queue = this.queue.filter((j) => j.keyId !== keyId);
+      this.queue = this.queue.filter((j) => !matches(j));
       this.notifyPositions();
     }
     return canceled;

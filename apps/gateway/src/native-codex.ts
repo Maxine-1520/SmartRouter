@@ -7,7 +7,7 @@ import { goalCommand, modelInput, NativeInputError, parseCommand } from './nativ
 import { codexLauncher } from './codex-rpc.js';
 import { serverGuidance } from './hostssh.js';
 import { managedRoot } from './project-files.js';
-import { policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
+import { nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 interface Config {
   stateDir: string;
@@ -26,6 +26,7 @@ interface Run {
   approvals?: NativeApprovals;
   started: boolean;
   restrictReads: boolean;
+  fullAccess: boolean;
   firstTurn: Promise<void>;
   ready(): void;
   turnId?: string;
@@ -61,7 +62,8 @@ export class NativeCodex extends NativeHistory {
   private authorized(run: Run): boolean {
     const key = this.cfg.state.byDigest(run.key.digest);
     return !!key && key.id === run.session.keyId && key.projects.includes(run.session.projectPath) &&
-      policyOf(key).native && !!policyOf(key).restrictReads === run.restrictReads && !providerDenied(key, 'codex') && !run.session.archived;
+      policyOf(key).native && (!run.fullAccess || nativeFullAllowed(policyOf(key))) &&
+      !!policyOf(key).restrictReads === run.restrictReads && !providerDenied(key, 'codex') && !run.session.archived;
   }
 
   private live(run: Run) { return this.runs.get(run.session.id) === run; }
@@ -104,7 +106,7 @@ export class NativeCodex extends NativeHistory {
     if (!session || session.keyId !== key.id || this.runs.has(id)) return false;
     let ready!: () => void;
     const firstTurn = new Promise<void>((resolve) => { ready = resolve; });
-    const run: Run = { key, session, ready, firstTurn, restrictReads: !!policyOf(key).restrictReads, started: false, canceling: false, compact: false, compacted: false,
+    const run: Run = { key, session, ready, firstTurn, fullAccess: false, restrictReads: !!policyOf(key).restrictReads, started: false, canceling: false, compact: false, compacted: false,
       nextSeq: 0, dropped: 0, replay: [], replayBytes: 0 };
     this.runs.set(id, run);
     void this.start(run, display, options).catch((err) => {
@@ -122,6 +124,11 @@ export class NativeCodex extends NativeHistory {
   private async start(run: Run, display: string, options: Frame) {
     const { session: s } = run;
     const command = parseCommand(display);
+    if (options.nativeFullAccess === true) {
+      if (!nativeFullAllowed(policyOf(run.key))) throw new NativeInputError('管理员未授权此 Key 使用原生完全放行。');
+      // 只有显式选择的普通轮次和 Goal 可以全权限运行，控制命令不会启动全权限线程。
+      run.fullAccess = command.kind === 'turn' || command.kind === 'goal' || command.kind === 'resume';
+    }
     if ((run.restrictReads || (command.kind !== 'turn' && command.kind !== 'plan')) &&
         ['images', 'files', 'attachments'].some((k) => items(options[k]).length)) throw new NativeInputError(
       run.restrictReads ? '限制项目外读取时不接受附件，请使用文本或选区。' : '此指令不接受附件，请分开发送。');
@@ -164,7 +171,7 @@ export class NativeCodex extends NativeHistory {
       }
     }
     this.requireLive(run);
-    const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads);
+    const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads, run.fullAccess);
     const model = typeof options.model === 'string' ? options.model : undefined;
     const settings = { ...request, model, developerInstructions: serverGuidance() };
     const result = original
@@ -233,7 +240,11 @@ export class NativeCodex extends NativeHistory {
   private event(run: Run, method: string, p: Frame, requestId?: string | number) {
     if (!this.live(run)) return;
     const s = run.session;
-    if (!this.authorized(run) && !run.canceling) return this.cancel(s.id);
+    if (!this.authorized(run)) {
+      if (!run.canceling) this.cancel(s.id);
+      if (method === 'turn/completed') this.finish(run);
+      return;
+    }
     if (!run.started || !s.threadId || p.threadId !== s.threadId) {
       if (requestId !== undefined) run.rpc?.reply(requestId);
       return;

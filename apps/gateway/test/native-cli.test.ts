@@ -22,6 +22,7 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
     const requests: number[] = [];
     let hold = false;
     let ask = true;
+    let commandSent = false;
     let sawAnswer = false;
     let responseText = '本地固定响应';
     const server = createServer((req, res) => {
@@ -39,6 +40,18 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
         emit('response.created', { response: { id, status: 'in_progress' } });
         // 保持模型流打开，确保网关插话和停止到达同一个正在执行的真实轮次。
         if (hold) return;
+        if (!commandSent && payload.includes('全权限回环测试')) {
+          // 只用固定本地响应执行输出标记，不读取项目数据，不访问外网。
+          commandSent = true;
+          const tool = payload.includes('"name":"shell_command"') ? 'shell_command' : 'exec_command';
+          const call = {type:'function_call', id:'fc_'+id, call_id:'call_'+id, name:tool,
+            arguments:JSON.stringify(tool === 'shell_command' ? {command:'echo SR_NATIVE_OK',login:false} : {cmd:'echo SR_NATIVE_OK',login:false}),
+            status:'completed'};
+          emit('response.output_item.added', {output_index:0, item:{...call,status:'in_progress',arguments:''}});
+          emit('response.output_item.done', {output_index:0, item:call});
+          emit('response.completed', {response:{id,status:'completed',output:[call],usage:{input_tokens:4,output_tokens:5,total_tokens:9}}});
+          return res.end();
+        }
         if (ask) {
           ask = false;
           const question = { header: '实验', id: 'experiment', question: '先复核哪个结果？', options: [
@@ -94,10 +107,10 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       return s && { path: s.projectPath, keyId: s.keyId, provider: 'codex' };
     });
     const tools = new CodexSessions({ cloud, ownership, state, config, native, busy: (s) => native.isRunning(s) });
-    const turn = async (session: string, text: string) => {
+    const turn = async (session: string, text: string, options = {}) => {
       frames.length = 0;
       const finished = new Promise<void>((resolve) => { signal = resolve; });
-      expect(native.send(session, key, text, {})).toBe(true);
+      expect(native.send(session, key, text, options)).toBe(true);
       await finished;
       expect(frames.filter((f) => f.kind === 'error'), text).toEqual([]);
       expect(frames.filter((f) => f.kind === 'complete')).toHaveLength(1);
@@ -120,6 +133,20 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       expect(requests).toHaveLength(0);
       await checkEditorTransport(lab, bin!, home, url);
       expect(sawAnswer).toBe(true);
+      requests.length = 0;
+      const full = native.create(id, project);
+      state.update(id, {policy:{native:true,host:false,files:false,codexWorkspaceOnly:false,nativeFullAccess:true}});
+      await turn(full.id, '原生完全放行测试', {nativeFullAccess:true});
+      expect(full.access).toBe('dangerFullAccess');
+      const fullThread = full.threadId;
+      await turn(full.id, '普通消息');
+      expect(full.access).not.toBe('dangerFullAccess');
+      await turn(full.id, '在同一线程再次确认', {nativeFullAccess:true});
+      expect(full.access).toBe('dangerFullAccess');
+      expect(full.threadId).toBe(fullThread);
+      await turn(full.id, '/plan 只读测试', {nativeFullAccess:true});
+      expect(full.access).toBe('readOnly');
+      state.update(id, {policy:{native:true,host:false,files:false,codexWorkspaceOnly:true}});
       requests.length = 0;
       const session = native.create(id, project);
       await turn(session.id, '/plan 准备测试');

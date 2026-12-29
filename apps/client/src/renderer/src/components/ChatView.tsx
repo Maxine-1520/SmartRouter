@@ -15,7 +15,8 @@ import { ScheduleBanner, SchedulePicker, useScheduled } from './Schedule';
 import { BackgroundBar, Checklist, PlanRecord, QuestionRecord } from './SpecialTools';
 import { UsageRing } from './UsageRing';
 import { CodexSession } from './CodexSession';
-import { codexAccess, codexPanelFor, compatibleAction, goalConfirmation, type CodexPanel } from '@shared/codex';
+import { canUseNativeFull } from '@shared/key-policy';
+import { nativeAccessLabel, codexAccess, codexPanelFor, compatibleAction, goalConfirmation, type CodexPanel } from '@shared/codex';
 
 const cf = window.claudefans;
 
@@ -77,6 +78,7 @@ function loadPrefs(provider: Provider, key: string | null): SendOptions {
   try {
     const stored = localStorage.getItem(prefsKey(provider, key)) ?? (provider === 'codex' ? localStorage.getItem(CODEX_PREFS_KEY) : null);
     const saved = { ...base, ...(JSON.parse(stored ?? '{}') as SendOptions) };
+    delete saved.nativeFullAccess;
     if (provider === 'codex') return { ...saved, permissionMode: codexAccess(saved.permissionMode) };
     return provider === 'claude' ? saved : { ...saved, permissionMode: 'bypassPermissions' };
   } catch {
@@ -140,7 +142,13 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const [models, setModels] = useState<ModelOption[]>([]);
   const [selected, setPrefs] = useState<SendOptions>(() => loadPrefs(provider, conn.keyId));
   const restricted = codex && !!conn.policy?.codexWorkspaceOnly;
-  const prefs: SendOptions = (restricted || native) ? { ...selected, permissionMode: 'acceptEdits' } : selected;
+  // 原生完全放行只存在于当前会话视图，绝不写入兼容会话的偏好。
+  const [nativeGrant, setNativeGrant] = useState<string>();
+  const canFull = native && !!conn.keyId && conn.status === 'connected' && canUseNativeFull(conn.policy);
+  const nativeFull = canFull && nativeGrant === conn.keyId;
+  useEffect(() => { if (!canFull || nativeGrant !== conn.keyId) setNativeGrant(undefined); }, [canFull, nativeGrant, conn.keyId]);
+  const prefs: SendOptions = (restricted || native)
+    ? { ...selected, permissionMode: 'acceptEdits', ...(nativeFull ? { nativeFullAccess: true } : {}) } : selected;
   const [panel, setPanel] = useState<CodexPanel>();
   const control = codex && !native ? compatibleAction(draft) : undefined;
   const localCommand = control ? 'goal' : codexPanelFor(provider, draft);
@@ -259,10 +267,11 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
           setPatch(typeof frame.diff === 'string' ? frame.diff : '');
           setShowPatch(false);
         }
+        if (frame.kind === 'cf_dispatched') setAccess('');
         if (frame.kind === 'cf_codex_access') {
           setPatch('');
           setShowPatch(false);
-          setAccess((frame.restrictReads ? '限制读取 · ' : '') + (frame.access === 'readOnly' ? '只读' : frame.approval === 'never' ? '工作区 · 禁止提权' : '工作区 · 按需审批'));
+          setAccess(nativeAccessLabel(frame));
           setSteps([]);
         }
         if (frame.kind === 'cf_codex_plan' && Array.isArray(frame.plan)) setSteps(frame.plan);
@@ -557,8 +566,8 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       {!other && <Select size="small" variant="filled" style={{ width: 124 }} value={prefs.permissionMode} options={MODES} onChange={(value) => setPrefs((p) => ({ ...p, permissionMode: value }))} />}
       {codex && (
         <IconTip title="Codex 会话设置、目标与分叉">
-          <Button className="codex-access" size="small" icon={<ControlOutlined />} aria-label="Codex 会话设置、目标与分叉" onClick={() => setPanel('status')}>
-            {native ? '原生 · VPS' : prefs.permissionMode === 'acceptEdits' ? '工作区' : '全权限'}
+          <Button className="codex-access" danger={nativeFull} size="small" icon={<ControlOutlined />} aria-label="Codex 会话设置、目标与分叉" onClick={() => setPanel('status')}>
+            {native ? (nativeFull ? '原生 · 完全放行' : '原生 · VPS') : prefs.permissionMode === 'acceptEdits' ? '工作区' : '全权限'}
           </Button>
         </IconTip>
       )}
@@ -567,7 +576,8 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   return (
     <>
       {codex && panel && (
-        <CodexSession key={sessionId} native={native} accessLabel={access} restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
+        <CodexSession key={sessionId} native={native} canFull={canFull}
+          onNativeFull={(value) => setNativeGrant(value && canFull && conn.keyId ? conn.keyId : undefined)} accessLabel={access} restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
           hasDraft={!!draft.trim() || !!attachments.length || uploading > 0} onClose={() => setPanel(undefined)}
           onDraft={(text) => { setPanel(undefined); setDraft(text); }}
           onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />
@@ -650,7 +660,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       <div className="composer">
         <div className="composer-box">
           {native && <div className="native-codex-strip">
-            <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : outsideFilesDisabled ? '限制读取 · 仅文本' : '工作区沙箱'}</span>
+            <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : outsideFilesDisabled ? '限制读取 · 仅文本' : nativeFull ? '下次发送 · 完全放行' : '工作区沙箱'}</span>
             {!busy && !draft && <div className="native-commands">{['/plan ', '/review', '/goal --budget 30000 '].map((cmd) =>
               <button type="button" key={cmd} onClick={() => setDraft(cmd)}>{cmd.trim().split(' ')[0]}</button>)}</div>}
             {conn.policy?.files && !!patch && <>

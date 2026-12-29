@@ -137,6 +137,56 @@ function permissionPanel(session: string, initialPolicy: unknown) {
   return { panel, client, connection, prefs, create };
 }
 
+it('native Full Access applies to the same thread only after confirmation, independent of CloudCLI', async () => {
+  const fullPolicy = {...policyDefaults,nativeOnly:true,host:false,nativeFullAccess:true};
+  const {panel,client,prefs,create} = permissionPanel('cx-original', fullPolicy);
+  try {
+    const snapshot = () => web.sent.filter(m=>m.kind==='chat').at(-1);
+    await vi.waitFor(()=>expect(snapshot()).toMatchObject({canChoose:true,full:false}));
+    vi.mocked(vscode.window.showWarningMessage).mockResolvedValueOnce(undefined);
+    await panel.changeAccess();
+    web.receive({kind:'send',text:'forged',full:true,nativeFullAccess:true});
+    expect(client.send).not.toHaveBeenCalled();
+    await panel.changeAccess();
+    await vi.waitFor(()=>expect(snapshot()?.full).toBe(true));
+    expect(prefs.update).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    web.receive({kind:'send',text:'work',full:true});
+    expect(client.send).toHaveBeenCalledWith('cx-original','work',expect.objectContaining({nativeFullAccess:true,permissionMode:'acceptEdits'}));
+    client.emit('frame',{sessionId:'cx-original',kind:'cf_dispatched',clientMessageId:'msg'});
+    client.emit('frame',{sessionId:'cx-original',kind:'cf_codex_access',access:'dangerFullAccess',approval:'never'});
+    await vi.waitFor(()=>expect(snapshot()?.access).toContain('本轮 · 完全放行'));
+    client.emit('frame',{sessionId:'cx-original',kind:'complete'});
+    await panel.changeAccess();
+    await vi.waitFor(()=>expect(snapshot()?.full).toBe(false));
+    web.receive({kind:'send',text:'normal',full:false,nativeFullAccess:true});
+    expect(client.send).toHaveBeenLastCalledWith('cx-original','normal',expect.not.objectContaining({nativeFullAccess:true}));
+  } finally {panel.dispose();}
+});
+
+it('a reconnect or policy revocation removes the native grant and invalidates outstanding confirmations', async () => {
+  const policy = {...policyDefaults,nativeFullAccess:true};
+  const {panel,connection,client}=permissionPanel('cx-temporary',policy);
+  try {
+    const snapshot = () => web.sent.filter(m=>m.kind==='chat').at(-1);
+    await panel.changeAccess();
+    await vi.waitFor(()=>expect(snapshot()?.full).toBe(true));
+    connection.status='reconnecting'; client.emit('state');
+    connection.status='connected'; client.emit('state');
+    await vi.waitFor(()=>expect(snapshot()?.full).toBe(false));
+    const consent = panel.changeAccess();
+    connection.policy=policyDefaults;client.emit('frame',{kind:'cf_policy',policy:policyDefaults});
+    connection.policy=policy;client.emit('state');
+    await consent;
+    web.receive({kind:'send',text:'stale',full:true});
+    expect(client.send).not.toHaveBeenCalled();
+    await panel.changeAccess();
+    await vi.waitFor(()=>expect(snapshot()?.full).toBe(true));
+    connection.policy=policyDefaults;client.emit('state');
+    await vi.waitFor(()=>expect(snapshot()).toMatchObject({canChoose:false,full:false}));
+  } finally {panel.dispose();}
+});
+
 it('shows native permissions, keeps the saved CloudCLI mode separate and only opens a new chat on explicit choice', async () => {
   const { panel, client, create, prefs } = permissionPanel('cx-native', policyDefaults);
   try {

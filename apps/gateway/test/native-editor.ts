@@ -65,6 +65,17 @@ export async function checkEditorTransport(lab: string, bin: string, home: strin
     expect(editor.state().outbox).toBe(0);
     const messages = await client.http<{ messages: Frame[] }>('GET', '/v1/sessions/' + sessionId + '/messages');
     expect(messages.messages.some((f) => f.content === '/plan 编辑器联调')).toBe(true);
+    // 从已有原生对话切换。全权限申请走独立字段，真实回执必须匹配。
+    gw.manage({op:'keys.update',id,policy:{...policy,codexWorkspaceOnly:false,nativeFullAccess:true}});
+    await vi.waitFor(() => expect(editor.state().policy?.nativeFullAccess).toBe(true));
+    received.length = 0;
+    editor.send(sessionId, '全权限回环测试', {permissionMode:'acceptEdits',nativeFullAccess:true});
+    await vi.waitFor(() => expect(received.some((f) => f.kind === 'complete')).toBe(true), {timeout:20000});
+    expect(received).toContainEqual(expect.objectContaining({kind:'cf_codex_access', access:'dangerFullAccess', approval:'never'}));
+    expect(received.some((f) => f.content === '本地固定响应')).toBe(true);
+    expect(received.some((f) => f.kind === 'permission_request')).toBe(false);
+    expect(received.some((f) => f.kind === 'tool_result' && (f.toolResult as Frame)?.isError === false &&
+      String((f.toolResult as Frame).content).includes('SR_NATIVE_OK')), JSON.stringify(received.map(f=>f.kind))).toBe(true);
     expect(legacy).not.toHaveBeenCalled();
     gw.manage({ op: 'keys.update', id, revoked: true });
     await vi.waitFor(() => expect(editor.state().status).toBe('disconnected'));

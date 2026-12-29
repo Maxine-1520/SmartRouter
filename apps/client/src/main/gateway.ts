@@ -5,7 +5,7 @@ import { connect, type Socket } from 'node:net';
 import { gunzip } from 'node:zlib';
 import WebSocket from 'ws';
 import type { ConnState, Frame, SendOptions } from '../shared/types';
-import { ConnectionPolicy, executionChanged, interruptedSend, POLICY_MISMATCH } from '../shared/key-policy';
+import { ConnectionPolicy, executionChanged, fullAccessInterrupted, interruptedSend, POLICY_MISMATCH } from '../shared/key-policy';
 import { LETSENCRYPT_ROOTS } from './roots';
 import type { Ticket } from './ticket';
 
@@ -336,6 +336,10 @@ export class GatewayClient extends EventEmitter {
       if (frame.kind === 'cf_policy') this.emit('state', this.state());
     }
     if (frame.kind === 'cf_hello') {
+      for (const [id, item] of this.outbox) {
+        const stopped = fullAccessInterrupted(item.frame);
+        if (stopped) { this.outbox.delete(id); this.emit('frame', stopped); }
+      }
       this.attempts = 0;
       // 重连后也应立即收回已撤销的文件浏览和本机控制权限。
       if (frame.policy) this.emit('frame', { kind: 'cf_policy', policy: frame.policy });

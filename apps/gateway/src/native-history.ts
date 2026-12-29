@@ -15,7 +15,7 @@ export interface NativeSession {
   updatedAt: number;
   archived?: boolean;
   context?: { used: number; total: number };
-  access?: 'readOnly' | 'workspaceWrite';
+  access?: 'readOnly' | 'workspaceWrite' | 'dangerFullAccess';
   approval?: 'never' | 'on-request';
 }
 

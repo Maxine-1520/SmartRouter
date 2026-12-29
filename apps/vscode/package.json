@@ -3,7 +3,7 @@
   "displayName": "SmartRouter 研究工作台",
   "description": "在 VS Code 中访问 SmartRouter 项目、Codex 对话与远程文本文件。",
   "publisher": "smartrouter-local",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "engines": {

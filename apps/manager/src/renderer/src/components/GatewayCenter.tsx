@@ -130,6 +130,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
   const usable = status.installed && status.active;
   const keys = status.keys ?? [];
   const keyNote = (id: string | null) => (id ? (keys.find((k) => k.id === id)?.note || id) : '');
+  const fullSupported = !!status.version && !olderVersion(status.version, '0.42.0');
   const providersSupported = Boolean(status.version) && !olderVersion(status.version!, '0.31.0');
   // Antigravity 需要网关 0.35.0：更早的网关不认识这一类，不显示它的开关（发过去会被拒）
   const agySupported = Boolean(status.version) && !olderVersion(status.version!, '0.35.0');
@@ -251,12 +252,12 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
               <Checkbox checked={!!editing.policy.nativeOnly} onChange={(e) => setEditing({ id: editing.id,
                 policy: e.target.checked
                   ? { nativeOnly: true, host: false, native: true, files: editing.policy.files, codexWorkspaceOnly: true }
-                  : { ...editing.policy, nativeOnly: false, restrictReads: undefined },
+                  : { ...editing.policy, nativeOnly: false, restrictReads: undefined, nativeFullAccess: undefined, codexWorkspaceOnly: true },
               })}>仅限原生 Codex，隐藏兼容会话与服务器额度</Checkbox>
               {editing.policy.nativeOnly && <Alert type="info" showIcon
                 message="仅显示本 Key 创建的托管项目和原生对话。请另外确保已开通 Codex。"
                 description="切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。" />}
-              {editing.policy.nativeOnly && <Checkbox checked={!!editing.policy.restrictReads}
+              {editing.policy.nativeOnly && <Checkbox disabled={!!editing.policy.nativeFullAccess} checked={!!editing.policy.restrictReads}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined } })}>
                 限制命令读取项目外文件（实验性）
               </Checkbox>}
@@ -267,8 +268,22 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
                 ['host', '允许客户端登记本机 SSH 回连'],
                 ['files', '允许只读浏览 VPS 项目文本及查看原生轮次差异'],
                 ['native', '允许创建并运行原生 Codex 对话（预览）'],
-              ] as const).map(([field, label]) => <Checkbox key={field} disabled={editing.policy.nativeOnly && field !== 'files'} checked={editing.policy[field]}
-                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked } })}>{label}</Checkbox>)}
+              ] as const).map(([field, label]) => <Checkbox key={field} disabled={(editing.policy.nativeOnly && field !== 'files') || (field === 'codexWorkspaceOnly' && !!editing.policy.nativeFullAccess)} checked={editing.policy[field]}
+                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked,
+                  ...(field === 'native' && !e.target.checked ? { nativeFullAccess: undefined } : {}) } })}>{label}</Checkbox>)}
+              <Checkbox checked={!!editing.policy.nativeFullAccess}
+                disabled={!fullSupported || !editing.policy.native || !!editing.policy.restrictReads || (!editing.policy.nativeOnly && editing.policy.codexWorkspaceOnly)}
+                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy,
+                  nativeFullAccess: e.target.checked || undefined,
+                  ...(editing.policy.nativeOnly ? { codexWorkspaceOnly: !e.target.checked } : {}),
+                } })}>允许原生 Codex 完全放行（Full Access）</Checkbox>
+              {editing.policy.nativeFullAccess
+                ? <Alert type="warning" showIcon message="这把 Key 可在 VPS 上以工作账户的全部权限执行命令"
+                    description="仅用于可信个人 Key。持有者可直接请求关闭沙箱和逐项审批，可能访问其他项目、密钥和网络。客户端仍需选择完全放行。撤销时会取消相关排队任务并请求停止运行中的全权限任务。" />
+                : <Typography.Text type="secondary">{!fullSupported ? '请先更新网关至 0.42.0。' :
+                    !editing.policy.native ? '请先允许原生 Codex 对话。' : editing.policy.restrictReads ? '限制项目外读取时无法完全放行。' :
+                    editing.policy.nativeOnly ? '此处授权会解除强制工作区限制，仍然只开放原生对话。关闭授权将恢复限制。' :
+                    editing.policy.codexWorkspaceOnly ? '强制仅写工作区时无法完全放行。' : '只给可信个人 Key 开放此权限。'}</Typography.Text>}
               <Typography.Text type="secondary">关闭 SSH 不会抹去历史中的路径。原生对话在 VPS 执行，默认使用工作区写入。</Typography.Text>
             </Space>}
           </Modal>

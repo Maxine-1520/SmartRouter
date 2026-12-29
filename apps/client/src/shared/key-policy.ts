@@ -6,9 +6,15 @@ export function validKeyPolicy(input: unknown): input is KeyPolicy {
   const p = input as Partial<KeyPolicy>;
   return typeof p.host === 'boolean' && typeof p.files === 'boolean' && typeof p.native === 'boolean' &&
     typeof p.codexWorkspaceOnly === 'boolean' && (p.nativeOnly === undefined || typeof p.nativeOnly === 'boolean') &&
-    (!p.nativeOnly || (p.native && p.codexWorkspaceOnly && !p.host)) &&
+    (p.nativeFullAccess === undefined || typeof p.nativeFullAccess === 'boolean') &&
+    (!p.nativeFullAccess || (p.native && !p.codexWorkspaceOnly && !p.restrictReads)) &&
+    (!p.nativeOnly || (p.native && (p.codexWorkspaceOnly || !!p.nativeFullAccess) && !p.host)) &&
     (p.restrictReads === undefined || typeof p.restrictReads === 'boolean') &&
     (!p.restrictReads || !!p.nativeOnly);
+}
+
+export function canUseNativeFull(policy: KeyPolicy | undefined) {
+  return validKeyPolicy(policy) && policy.nativeFullAccess === true;
 }
 
 /** 桌面和手机可首次连接旧网关。一个连接实例见过新策略后，不再接受无策略的重连。 */
@@ -30,7 +36,14 @@ export function executionChanged(previous: KeyPolicy | undefined, next: KeyPolic
   if (!previous || !next) return false;
   return previous.host !== next.host || previous.native !== next.native ||
     previous.codexWorkspaceOnly !== next.codexWorkspaceOnly ||
+    !!previous.nativeFullAccess !== !!next.nativeFullAccess ||
     !!previous.nativeOnly !== !!next.nativeOnly || !!previous.restrictReads !== !!next.restrictReads;
+}
+
+/** 权限选择仅在本次连接中有效。断线时无法确认的全权限发送不能在重连后自动补发。 */
+export function fullAccessInterrupted(frame: Frame): Frame | undefined {
+  if ((frame.options as Frame | undefined)?.nativeFullAccess !== true) return;
+  return { ...interruptedSend(frame), error: '断线前的原生完全放行消息未自动重发。请先核对历史和运行状态。' };
 }
 
 export function interruptedSend(frame: Frame): Frame {

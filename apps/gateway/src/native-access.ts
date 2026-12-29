@@ -2,11 +2,15 @@ import { randomUUID } from 'node:crypto';
 import type { NativeFrame as Frame } from './codex-channel.js';
 
 /** 只为网关原生线程设置。计划、审阅和复制历史都不授权写入或提权。 */
-export function accessRequest(root: string, readOnly: boolean, noApproval: boolean, restrictReads = false) {
+export function accessRequest(root: string, readOnly: boolean, noApproval: boolean, restrictReads = false, fullAccess = false) {
   const base = {
     cwd: root, runtimeWorkspaceRoots: [root], approvalsReviewer: 'user',
     approvalPolicy: readOnly || noApproval || restrictReads ? 'never' : 'on-request',
   };
+  if (fullAccess) {
+    if (readOnly || noApproval || restrictReads) throw new Error('冲突的原生权限请求');
+    return { ...base, sandbox: 'danger-full-access', approvalPolicy: 'never' };
+  }
   if (!restrictReads) return {
     ...base,
     sandbox: readOnly ? 'read-only' : 'workspace-write',
@@ -40,7 +44,13 @@ export function verifiedAccess(request: ReturnType<typeof accessRequest>, reply:
   const approval = reply.approvalPolicy;
   const roots = reply.runtimeWorkspaceRoots;
   if (reply.cwd !== request.cwd || !Array.isArray(roots) || roots.length !== 1 || roots[0] !== request.cwd ||
-      reply.approvalsReviewer !== 'user' || sandbox?.networkAccess !== false ||
+      reply.approvalsReviewer !== 'user') return;
+  if ('sandbox' in request && request.sandbox === 'danger-full-access') {
+    if (approval !== 'never' || sandbox?.type !== 'dangerFullAccess' || sandbox.networkAccess === false ||
+        reply.activePermissionProfile != null) return;
+    return { access: 'dangerFullAccess', approval } as const;
+  }
+  if (sandbox?.networkAccess !== false ||
       (approval !== 'never' && (request.approvalPolicy === 'never' || approval !== 'on-request'))) return;
   let canWrite = 'sandbox' in request && request.sandbox === 'workspace-write';
   if ('permissions' in request) {

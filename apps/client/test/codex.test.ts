@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ConnectionPolicy, executionChanged, validKeyPolicy } from '../src/shared/key-policy';
+import { canUseNativeFull, fullAccessInterrupted, ConnectionPolicy, executionChanged, validKeyPolicy } from '../src/shared/key-policy';
 import { compatibleAction, codexAccess, codexPanelFor, goalConfirmation, goalDrafts } from '../src/shared/codex';
 
 describe('Codex 会话入口', () => {
@@ -22,6 +22,18 @@ describe('Codex 会话入口', () => {
     expect(executionChanged({ ...policy, restrictReads: true }, policy)).toBe(true);
     expect(executionChanged({ ...policy, files: false }, policy)).toBe(false);
     expect(gate.current).toEqual(policy);
+  });
+  it('原生权限按 Key 显式开启，禁止与强制沙箱共存，断线不重发全权限消息', () => {
+    const p = {files:false, host:false, native:true, nativeOnly:true, codexWorkspaceOnly:false, nativeFullAccess:true};
+    expect(canUseNativeFull(p)).toBe(true);
+    expect(canUseNativeFull({...p, nativeOnly:false, host:true})).toBe(true);
+    expect(canUseNativeFull({...p, nativeFullAccess:undefined, nativeOnly:false})).toBe(false);
+    for (const patch of [{native:false}, {nativeFullAccess:'true'}, {restrictReads:true}, {codexWorkspaceOnly:true}, {host:true}]) {
+      expect(validKeyPolicy({...p, ...patch})).toBe(false);
+    }
+    expect(executionChanged({...p, nativeOnly:false}, {...p, nativeOnly:false, nativeFullAccess:false})).toBe(true);
+    expect(fullAccessInterrupted({options:{nativeFullAccess:true},clientMessageId:'fa'})).toMatchObject({code:'ACCESS_CHANGED',clientMessageId:'fa'});
+    expect(fullAccessInterrupted({options:{permissionMode:'bypassPermissions'}})).toBeUndefined();
   });
   it('只对完整的 Codex 查询和分叉命令打开本地界面', () => {
     expect(codexPanelFor('codex', ' /goal  ')).toBe('goal');

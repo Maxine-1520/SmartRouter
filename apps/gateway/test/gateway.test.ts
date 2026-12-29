@@ -276,7 +276,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const activePermissionProfile = profile ? {id:named,extends:profile.extends} : null;
     return send({id:m.id,result:{thread:{id:threadId,cwd},cwd,activePermissionProfile,model:'mock',approvalPolicy:m.params.approvalPolicy,
       approvalsReviewer:m.params.approvalsReviewer,runtimeWorkspaceRoots:m.params.runtimeWorkspaceRoots,
-      sandbox:{type:m.params.sandbox==='read-only'||profile?.extends===':read-only'?'readOnly':'workspaceWrite',networkAccess:false,
+      sandbox:m.params.sandbox==='danger-full-access'?{type:'dangerFullAccess'}:{type:m.params.sandbox==='read-only'||profile?.extends===':read-only'?'readOnly':'workspaceWrite',networkAccess:false,
         writableRoots:[],excludeTmpdirEnvVar:true,excludeSlashTmp:true}}});
   }
   if (m.method === 'turn/start' || m.method === 'review/start' || m.method === 'thread/compact/start') {
@@ -855,6 +855,78 @@ describe('gateway', () => {
       gateway.manage({ op: 'keys.delete', id });
     }
   });
+
+  it('grants native Full Access per Key and per send, enforcing revocation for active and queued requests', async () => {
+    const secret = 'F'.repeat(43);
+    const { id } = gateway.state.issue(digestOf(secret), 'full-access');
+    const locked = { host: false, nativeOnly: true, native: true, files: false, codexWorkspaceOnly: true };
+    const allowed = { ...locked, codexWorkspaceOnly: false, nativeFullAccess: true };
+    const update = (policy: unknown) => gateway.manage({ op: 'keys.update', id, policy });
+    for (const change of [{host:true}, {native:false}, {restrictReads:true}, {codexWorkspaceOnly:true}, {nativeFullAccess:'true'}]) {
+      expect(() => update({...allowed, ...change})).toThrow();
+    }
+    update(locked);
+    const { projectId } = (await api(secret, 'POST', '/v1/projects', { name:'full-access' })).body.project;
+    const { sessionId } = (await api(secret, 'POST', '/v1/codex/sessions', {projectId})).body;
+    const peer = await client(secret, 'vscode');
+    const foreign = await client(secretB, true);
+    const blocker = 'full-test-blocker';
+    let n = 0;
+    const send = (content: string, options: Record<string, unknown> = {nativeFullAccess:true}) => {
+      peer.frames.length = 0;
+      peer.ws.send(JSON.stringify({ type:'chat.send', sessionId, content, options, clientMessageId:'fa-'+(++n) }));
+    };
+    const done = () => peer.next((f) => f.kind === 'complete', 6000);
+    const access = () => peer.next((f) => f.kind === 'cf_codex_access', 6000);
+    try {
+      await peer.next((f) => f.kind === 'cf_hello');
+      await foreign.next((f) => f.kind === 'cf_hello');
+      send('unauthorized');
+      await peer.next((f) => f.code === 'NATIVE_FULL_DENIED');
+      update(allowed);
+      expect((await peer.next((f) => f.kind === 'cf_policy')).policy).toEqual(allowed);
+      expect((await api(secret, 'POST', '/v1/sessions', {projectId,provider:'codex'})).status).toBe(403);
+      foreign.ws.send(JSON.stringify({type:'chat.send', sessionId, content:'foreign', options:{nativeFullAccess:true}, clientMessageId:'other'}));
+      await foreign.next((f) => f.code === 'SESSION_NOT_OWNED');
+      send('malformed', {nativeFullAccess:'true'});
+      await peer.next((f) => f.code === 'INVALID_OPTIONS');
+      send('first');
+      expect(await access()).toMatchObject({ access:'dangerFullAccess', approval:'never' });
+      await done();
+      send('legacy', {permissionMode:'bypassPermissions',sandbox:'danger-full-access'});
+      expect((await access()).access).toBe('workspaceWrite');
+      await done();
+      for (const text of ['/plan 规划', '/review']) {
+        send(text);
+        expect((await access()).access).toBe('readOnly');
+        await done();
+      }
+      send('/goal --budget 100 整理摘要');
+      expect((await access()).access).toBe('dangerFullAccess');
+      await done();
+      gateway.admission.markRunning(blocker,id,'codex');
+      send('queued');
+      await peer.next((f) => f.kind === 'cf_queued');
+      update(locked);
+      await peer.next((f) => f.kind === 'cf_canceled');
+      expect(gateway.admission.isQueued(sessionId)).toBe(false);
+      gateway.admission.release(blocker);
+      update(allowed);
+      send('hold');
+      expect((await access()).access).toBe('dangerFullAccess');
+      await peer.next((f) => f.kind === 'cf_codex_turn');
+      update(locked);
+      expect((await done()).aborted).toBe(true);
+      send('revoked');
+      await peer.next((f) => f.code === 'NATIVE_FULL_DENIED');
+    } finally {
+      gateway.admission.release(blocker);
+      peer.ws.close();
+      foreign.ws.close();
+      gateway.manage({ op:'keys.update', id, revoked:true });
+      gateway.manage({ op:'keys.delete', id });
+    }
+  }, 30_000);
 
   it('requires the named permission profile on new turns, resume and fork, and rejects shared uploads', async () => {
     const secret = 'J'.repeat(43);

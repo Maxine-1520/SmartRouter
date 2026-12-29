@@ -10,7 +10,7 @@ import type { Ownership } from './ownership.js';
 import type { NativeCodex } from './native-codex.js';
 import type { AgyRuntime } from './agy.js';
 import { sessionOptions } from './session-policy.js';
-import { policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
+import { nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 type Frame = Record<string, unknown>;
 
@@ -123,6 +123,11 @@ export class ChatHub {
 
   /** 撤销时立即断掉所有终端。关闭本机控制时终止现有隧道并让客户端重取策略。 */
   policyChanged(key: KeyRecord, reconnect: boolean, restrict = false) {
+    if (!nativeFullAllowed(policyOf(key)) || providerDenied(key, 'codex')) {
+      for (const sessionId of this.ctx.admission.cancelQueuedOf(key.id, true)) {
+        this.notifyAll(key.id, { kind: 'cf_canceled', sessionId });
+      }
+    }
     if (key.revokedAt || restrict) this.stopKey(key.id, key.revokedAt ? 'Key 已撤销' : '原生会话访问策略已变化');
     for (const b of this.bridges) {
       if (b.key.id !== key.id) continue;
@@ -634,6 +639,13 @@ class Bridge implements TunnelPeer {
       if (denied) return this.reject(frame, 'PROVIDER_DENIED', denied);
     }
 
+    // 原生完全放行单独授权，不继承旧客户端、兼容会话或上次发送的 permissionMode。
+    const full = (frame.options as Frame | null)?.nativeFullAccess;
+    if (full !== undefined && typeof full !== 'boolean') return this.reject(frame, 'INVALID_OPTIONS', '原生执行权限无效');
+    if (full && (!native || !nativeFullAllowed(policyOf(this.key)))) {
+      return this.reject(frame, 'NATIVE_FULL_DENIED', '此会话或 Key 未获原生完全放行授权，请核对管理端策略');
+    }
+
     // 立即发送：先停下这个对话正在做的事（这一轮和后台任务），确认停了再按普通消息发出
     if (type === 'cf.sendNow') {
       const clientMessageId = typeof frame.clientMessageId === 'string' ? frame.clientMessageId.slice(0, 80) : '';
@@ -743,7 +755,7 @@ class Bridge implements TunnelPeer {
     if (ctx.isChanging?.(sessionId)) return this.reject(frame, 'SESSION_BUSY', '正在更新目标，请稍后重新发送');
     if (ctx.isForking?.(sessionId)) return this.reject(frame, 'SESSION_FORKING', '正在分叉，请稍后重新发送');
     const result = ctx.admission.admit({
-      keyId,
+      keyId, nativeFullAccess: full === true,
       sessionId,
       provider,
       enqueuedAt: Date.now(),
@@ -751,7 +763,7 @@ class Bridge implements TunnelPeer {
         // 消息可能已经排队很久。实际派发前重新校验，不能携带已经失效的本机说明或权限。
         const current = ctx.state.byDigest(this.key.digest);
         if (!current || !projectPath || !current.projects.includes(projectPath) || providerDenied(current, provider) ||
-            (!native && policyOf(current).nativeOnly) ||
+            (full && !nativeFullAllowed(policyOf(current))) || (!native && policyOf(current).nativeOnly) ||
             (native && (!policyOf(current).native || native.archived || !!policy.restrictReads !== !!policyOf(current).restrictReads)) ||
             (host && (!policyOf(current).host || (provider === 'codex' && policyOf(current).codexWorkspaceOnly))) ||
             (host && (folder !== ctx.state.folderOf(keyId, projectPath) || host !== current.host))) {
@@ -764,7 +776,9 @@ class Bridge implements TunnelPeer {
         // 新的一轮开始：之前针对这个会话的停止复查作废
         ctx.stopGuard.cancel(sessionId);
         if (native) {
-          if (!ctx.native!.send(sessionId, current, original, outbound.options as Frame)) {
+          const nativeOptions = outbound.options as Frame;
+          if (full === true) nativeOptions.nativeFullAccess = true;
+          if (!ctx.native!.send(sessionId, current, original, nativeOptions)) {
             return this.reject(frame, 'RUN_IN_PROGRESS', '原生会话正在运行');
           }
           this.send({ kind: 'cf_dispatched', sessionId, clientMessageId });

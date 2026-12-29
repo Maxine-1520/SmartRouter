@@ -6,7 +6,7 @@
 // - 从后台回到前台立即重连（手机锁屏、切后台时连接经常被系统断掉）。
 // 手机掉线不会让网关停止任务（连接带 client=mobile），回来后接着看结果。
 import type { ConnState, Frame, SendOptions } from '@shared/types';
-import { ConnectionPolicy, executionChanged, interruptedSend, POLICY_MISMATCH } from '@shared/key-policy';
+import { ConnectionPolicy, executionChanged, fullAccessInterrupted, interruptedSend, POLICY_MISMATCH } from '@shared/key-policy';
 import { openSocket, request, type Endpoint } from './native';
 import type { Ticket } from './ticket';
 
@@ -239,6 +239,10 @@ export class MobileGateway {
       if (frame.kind === 'cf_policy') this.setStatus(this.status, this.lastError);
     }
     if (frame.kind === 'cf_hello') {
+      for (const [id, item] of this.outbox) {
+        const stopped = fullAccessInterrupted(item);
+        if (stopped) { this.outbox.delete(id); this.emitFrame(stopped); }
+      }
       if (frame.policy) this.emitFrame({ kind: 'cf_policy', policy: frame.policy });
       this.attempts = 0;
       this.setStatus('connected');

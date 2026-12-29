@@ -112,6 +112,8 @@ export interface KeyPolicy {
   nativeOnly?: boolean;
   /** 为沙箱命令请求最小系统读取和单个项目访问。依赖 Codex 命名权限配置。 */
   restrictReads?: boolean;
+  /** 仅允许此 Key 显式申请原生 Full Access。缺省关闭，不决定某一轮的执行权限。 */
+  nativeFullAccess?: boolean;
 }
 export type KeyPatch = { policy?: KeyPolicy; note?: string; revoked?: boolean; providers?: KeyProvider[] };
 

@@ -2,7 +2,7 @@ import { BranchesOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Alert, App, Button, Modal, Radio, Tag } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import type { CodexGoalResult, CodexGoalStatus, GoalAction, SendOptions } from '@shared/types';
-import { codexAccess, compatibleAction, compatibleConfirm, continuation, goalDrafts, type CodexAccess, type CodexPanel } from '@shared/codex';
+import { nativeFullWarning, codexAccess, compatibleAction, compatibleConfirm, continuation, goalDrafts, type CodexAccess, type CodexPanel } from '@shared/codex';
 import { cleanError } from '../util';
 
 const statusLabel: Record<CodexGoalStatus, string> = {
@@ -30,6 +30,8 @@ interface Props {
   online: boolean;
   restricted: boolean;
   native: boolean;
+  canFull: boolean;
+  onNativeFull(enabled: boolean): void;
   accessLabel: string;
   hasDraft: boolean;
   prefs: SendOptions;
@@ -41,7 +43,7 @@ interface Props {
 }
 
 /** 只在面板展开时查目标。运行期间低频更新，状态变化后重新核对。 */
-export function CodexSession({ sessionId, section, busy, online, native, accessLabel, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose, onDraft }: Props) {
+export function CodexSession({ sessionId, section, busy, online, native, canFull, onNativeFull, accessLabel, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose, onDraft }: Props) {
   const { modal, message } = App.useApp();
   const [goal, setGoal] = useState<CodexGoalResult>();
   const [error, setError] = useState('');
@@ -70,8 +72,15 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
       if (alive.current) setPending(undefined);
     }
   };
-  const latest = useRef({ busy, online, hasDraft, run });
-  latest.current = { busy, online, hasDraft, run };
+  const latest = useRef({ busy, online, hasDraft, run, canFull });
+  latest.current = { busy, online, hasDraft, run, canFull };
+  const chooseNative = async (enabled: boolean) => {
+    if (enabled && (!canFull || !await modal.confirm({
+      title: '为当前原生对话启用完全放行？', content: nativeFullWarning,
+      okText: '启用完全放行', okButtonProps: { danger: true }, cancelText: '取消',
+    }))) return;
+    if (alive.current && (!enabled || latest.current.canFull)) onNativeFull(enabled);
+  };
   useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; };
@@ -129,8 +138,16 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
         </div>
         {usage?.total && usage.used !== undefined ? <p>上下文约 {usage.used.toLocaleString()} / {usage.total.toLocaleString()} tokens</p> : null}
         {native ? <section>
-          <strong>原生 Codex · VPS 项目目录</strong>
-          <p>{accessLabel ? (busy ? '本轮' : '上轮') + accessLabel + '。' : ''}普通任务请求工作区写入，计划和审阅请求只读。{restricted ? '管理员已禁止提权。' : '如需超出沙箱的操作，支持逐次命令审批。'}</p>
+          <div className="codex-row">
+            <strong>原生 · 下次发送的权限</strong>
+            <Radio.Group size="small" value={prefs.nativeFullAccess ? 'full' : 'workspace'} optionType="button"
+              options={[{ value: 'workspace', label: '工作区写入' }, { value: 'full', label: '完全放行', disabled: !canFull }]}
+              onChange={(e) => void chooseNative(e.target.value === 'full')} />
+          </div>
+          {accessLabel && <p>{busy ? '本轮' : '上轮'} · {accessLabel}</p>}
+          {prefs.nativeFullAccess ? <Alert type="warning" showIcon message="普通任务和 Goal 使用 VPS 完全放行，计划和审阅仍只读。" /> :
+            <p>{canFull ? '默认在 VPS 工作区内执行。只为本次打开的对话切换，已运行和排队的任务不变。' :
+              restricted ? '此 Key 已强制使用工作区沙箱。' : '完全放行需要网关 0.42.0 及管理员在此 Key 的策略中授权。'}</p>}
           <p><code>/plan 任务</code> 规划一轮，<code>/review</code> 审阅未提交改动，<code>/compact</code> 压缩。</p>
           <p><code>/goal --budget 30000 目标</code> 会启动任务并可能自动续跑多轮。改写目标可能保留用量，开启独立目标前可先清除旧目标。运行中请先停止再操作。</p>
         </section> : <section>

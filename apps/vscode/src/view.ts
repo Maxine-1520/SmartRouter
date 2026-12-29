@@ -127,12 +127,13 @@ function draw(state: Snapshot) {
   el('stop').hidden = !(running || state.queuePosition);
   el<HTMLButtonElement>('fork').disabled = running || !enabled;
   background = !!state.background;
-  full = !native && !!state.canChoose && !!state.full;
+  full = !!state.canChoose && !!state.full;
   const mode = el<HTMLButtonElement>('mode');
   mode.disabled = !state.online;
-  mode.textContent = native ? '权限 · 原生' : full ? '完全放行' : state.canChoose ? '工作区写入' : '权限 · 受限';
-  mode.title = !state.online ? '正在等待网关连接' : native ? '查看原生会话的执行权限和可选方式' :
-    full ? '切回工作区写入。只影响后续发送。' : state.canChoose ? '切换到完全放行。需要在 VS Code 确认。' : '查看权限限制原因';
+  mode.textContent = native ? full ? '原生 · 完全放行' : state.canChoose ? '原生 · 工作区' : '权限 · 原生'
+    : full ? '完全放行' : state.canChoose ? '工作区写入' : '权限 · 受限';
+  mode.title = !state.online ? '正在等待网关连接' : full ? '切回工作区写入。只影响后续发送。' :
+    state.canChoose ? '切换到完全放行。需要在 VS Code 确认。' : native ? '查看原生会话的权限和授权方法' : '查看权限限制原因';
   mode.setAttribute('aria-label', 'Codex 执行权限 · ' + mode.textContent + '。' + mode.title);
   mode.classList.toggle('full', full);
   el('status').textContent = [!state.online ? '等待重连' : state.pending ? '正在发送' : state.queuePosition ? '排队 · ' + state.queuePosition : running ? '运行中' : '在线', state.access || (native ? '工作区沙箱' : full ? '下次发送 · 完全放行' : '请求工作区写入')].join(' · ');

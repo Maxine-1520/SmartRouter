@@ -32,6 +32,21 @@ describe('Native session policy', () => {
     expect(verifiedAccess(accessRequest(root, false, true), res)).toBeUndefined();
   });
 
+  it('requires an exact effective Full Access reply and never accepts it on sandboxed turns', () => {
+    const full = accessRequest(root, false, false, false, true);
+    expect(full).toMatchObject({sandbox:'danger-full-access',approvalPolicy:'never'});
+    const effective = {...full, sandbox:{type:'dangerFullAccess'}, activePermissionProfile:null};
+    expect(verifiedAccess(full, effective)).toEqual({access:'dangerFullAccess',approval:'never'});
+    expect(verifiedAccess(accessRequest(root,false,false), effective)).toBeUndefined();
+    for (const patch of [{cwd:'wrong'}, {approvalPolicy:'on-request'}, {approvalsReviewer:'other'},
+      {runtimeWorkspaceRoots:[]}, {sandbox:{type:'readOnly',networkAccess:false}}, {activePermissionProfile:{id:'unexpected'}}]) {
+      expect(verifiedAccess(full, {...effective,...patch})).toBeUndefined();
+    }
+    expect(() => accessRequest(root, true, false, false, true)).toThrow();
+    expect(() => accessRequest(root, false, true, false, true)).toThrow();
+    expect(() => accessRequest(root, false, false, true, true)).toThrow();
+  });
+
   it('checks the requested permission profile on every restricted turn, without a legacy fallback', () => {
     for (const readOnly of [true, false]) {
       const request = accessRequest(root, readOnly, false, true);

@@ -191,7 +191,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (!target || current !== client) return;
     const choices = policy?.nativeOnly ? [] : [{ label: 'Codex · CloudCLI', native: false,
       description: policy?.codexWorkspaceOnly ? '工作区写入 · Key 策略限制' : '可切换工作区写入和完全放行' }];
-    if (policy?.native) choices.unshift({ label: 'Codex 原生 · VPS', description: '沙箱执行 · 计划、Goal、审阅与直接插话', native: true });
+    if (policy?.native) choices.unshift({ label: 'Codex 原生 · VPS', description: policy.nativeFullAccess ? '可切换原生完全放行 · Goal、审阅与直接插话' : '沙箱执行 · 计划、Goal、审阅与直接插话', native: true });
     const choice = await vscode.window.showQuickPick(choices, { title: '选择执行方式 · ' + safeLabel(target.project.name) });
     if (!choice || current !== client) return;
     await startChat(client, target.project, choice.native);
