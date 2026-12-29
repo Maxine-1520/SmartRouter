@@ -321,7 +321,7 @@ public class MainActivity extends Activity {
       // 清掉上次留下的照片
       java.io.File[] old = PhotoProvider.dir(this).listFiles();
       if (old != null) for (java.io.File f : old) f.delete();
-      photoUri = PhotoProvider.uriFor("photo-" + System.currentTimeMillis() + ".jpg");
+      photoUri = PhotoProvider.uriFor(this, "photo-" + System.currentTimeMillis() + ".jpg");
       Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
       intent.putExtra(MediaStore.EXTRA_OUTPUT, photoUri);
       intent.setClipData(ClipData.newRawUri("photo", photoUri));

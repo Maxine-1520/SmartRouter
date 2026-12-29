@@ -15,16 +15,14 @@ import java.io.FileNotFoundException;
  * 只对被临时授权的相机应用开放（exported=false + grantUriPermissions），不需要相机或存储权限。
  */
 public class PhotoProvider extends ContentProvider {
-  static final String AUTHORITY = "io.github.smartrouter.mobile.photos";
-
   static File dir(android.content.Context context) {
     File d = new File(context.getCacheDir(), "photos");
     if (!d.exists()) d.mkdirs();
     return d;
   }
 
-  static Uri uriFor(String name) {
-    return Uri.parse("content://" + AUTHORITY + "/" + name);
+  static Uri uriFor(android.content.Context context, String name) {
+    return Uri.parse("content://" + context.getPackageName() + ".photos/" + name);
   }
 
   private File fileOf(Uri uri) throws FileNotFoundException {

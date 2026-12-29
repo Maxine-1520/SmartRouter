@@ -1,7 +1,7 @@
 {
   "name": "@claudefans/mobile",
   "productName": "SmartRouter",
-  "version": "2.5.0",
+  "version": "2.5.2",
   "private": true,
   "description": "SmartRouter 手机客户端：安卓版与 iPhone 网页版，界面复用电脑客户端",
   "license": "AGPL-3.0-only",
@@ -10,6 +10,7 @@
     "build:web": "vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "apk": "node scripts/build-apk.mjs",
+    "apk:research": "node scripts/build-apk.mjs --research",
     "build:webapp": "vite build --mode webapp"
   },
   "devDependencies": {

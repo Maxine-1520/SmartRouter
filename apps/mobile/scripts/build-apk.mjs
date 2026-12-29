@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto';
 
 const root = resolve(import.meta.dirname, '..');
 const android = join(root, 'android');
+const research = process.argv.includes('--research');
 const win = process.platform === 'win32';
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: 'inherit', shell: win, ...opts });
 
@@ -19,25 +20,26 @@ copyFileSync(resolve(root, '../client/resources/icon.png'), icon);
 // 2) 网页界面 → android/app/src/main/assets/web
 run('pnpm', ['exec', 'vite', 'build'], { cwd: root });
 
-// 3) SDK 位置与发布签名（密钥库放在仓库之外，首次自动生成）
+// 3) SDK 位置与发布签名（研究版在项目内的 Git 忽略目录使用独立密钥库）
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || join(homedir(), 'AppData/Local/Android/Sdk');
 if (!existsSync(sdk)) throw new Error('找不到 Android SDK，请设置 ANDROID_HOME');
 writeFileSync(join(android, 'local.properties'), `sdk.dir=${sdk.replace(/\\/g, '\\\\')}\n`);
 
-const dir = join(homedir(), '.smartrouter');
+const dir = research ? resolve(root, '../../.cf-android-signing') : join(homedir(), '.smartrouter');
 const jks = join(dir, 'android-release.jks');
 const secretFile = join(dir, 'android-release.secret');
 mkdirSync(dir, { recursive: true });
+if (existsSync(jks) !== existsSync(secretFile)) throw new Error('发布签名不完整，请恢复原密钥库和口令文件');
 if (!existsSync(jks)) {
   const password = randomBytes(18).toString('base64url');
   const keytool = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', win ? 'keytool.exe' : 'keytool') : 'keytool';
-  execFileSync(keytool, ['-genkeypair', '-keystore', jks, '-alias', 'smartrouter', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '20000', '-storepass', password, '-keypass', password, '-dname', 'CN=SmartRouter'], { stdio: 'inherit' });
+  execFileSync(keytool, ['-genkeypair', '-keystore', jks, '-alias', 'smartrouter', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '20000', '-storepass:env', 'SR_KEY_PASS', '-keypass:env', 'SR_KEY_PASS', '-dname', 'CN=SmartRouter'], { stdio: 'inherit', env: { ...process.env, SR_KEY_PASS: password } });
   writeFileSync(secretFile, password);
   console.log('已生成发布签名：' + jks + '（请妥善保管，丢失后无法覆盖安装升级）');
 }
 const password = readFileSync(secretFile, 'utf8').trim();
 writeFileSync(
-  join(android, 'keystore.properties'),
+  join(research ? dir : android, 'keystore.properties'),
   [`storeFile=${jks.replace(/\\/g, '/')}`, `storePassword=${password}`, 'keyAlias=smartrouter', `keyPassword=${password}`, ''].join('\n'),
 );
 
@@ -61,12 +63,12 @@ function localGradle() {
 }
 const gradle = localGradle();
 if (gradle) console.log('使用本机已有的 Gradle：' + gradle);
-run(gradle ?? (win ? 'gradlew.bat' : './gradlew'), ['--no-daemon', 'assembleRelease'], { cwd: android });
+run(gradle ?? (win ? 'gradlew.bat' : './gradlew'), ['--no-daemon', '-PsmartRouterResearch=' + research, 'assembleRelease'], { cwd: android });
 
 // 5) 复制成品
 const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 const out = join(root, 'release');
 mkdirSync(out, { recursive: true });
-const target = join(out, `SmartRouter-${version}.apk`);
+const target = join(out, research ? `SmartRouter-Research-${version}.apk` : `SmartRouter-${version}.apk`);
 copyFileSync(join(android, 'app/build/outputs/apk/release/app-release.apk'), target);
 console.log('安卓安装包：' + target);
