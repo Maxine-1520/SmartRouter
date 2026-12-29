@@ -298,7 +298,13 @@ async function test(app, page) {
   const draft = page.getByLabel('模拟主对话草稿');
   const sendNote = button('添加到主对话草稿');
   const startComment = async (native = false) => {
-    const old = await info();
+    // Esc removes the editor before the next animation frame resizes the native view.
+    // Wait for both layers to agree before measuring how much space a new comment takes.
+    const height = await page.locator('.bp-viewport').evaluate(el => el.getBoundingClientRect().height);
+    await wait(async () => {
+      const view = await info();
+      return view?.visible && Math.abs(view.bounds.height - height) < 2;
+    }, '评论开始前原生预览高度未与页面同步');
     if (native) await app.evaluate(() => {
       const web = globalThis.previewWindow.contentView.children[0].webContents;
       web.focus();
@@ -306,7 +312,7 @@ async function test(app, page) {
     });
     else await button('评论模式').click();
     await noteBox.waitFor();
-    await wait(async () => (await info()).bounds.height < old.bounds.height - 60, '标注区域未就绪');
+    await wait(async () => (await info()).bounds.height < height - 60, '标注区域未就绪');
   };
   const pick = async (x, y) => {
     await app.evaluate((_m, { x, y }) => {
