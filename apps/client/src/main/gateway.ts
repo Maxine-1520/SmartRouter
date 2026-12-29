@@ -5,7 +5,7 @@ import { connect, type Socket } from 'node:net';
 import { gunzip } from 'node:zlib';
 import WebSocket from 'ws';
 import type { ConnState, Frame, SendOptions } from '../shared/types';
-import { ConnectionPolicy, executionChanged, fullAccessInterrupted, interruptedSend, POLICY_MISMATCH } from '../shared/key-policy';
+import { ConnectionPolicy, executionChanged, interruptedOnReconnect, interruptedSend, POLICY_MISMATCH } from '../shared/key-policy';
 import { RaceAgent, raceTls, type RaceTarget } from './race';
 import { LETSENCRYPT_ROOTS } from './roots';
 import type { Ticket } from './ticket';
@@ -57,6 +57,7 @@ export class GatewayClient extends EventEmitter {
   /** 本机 sshd 端口；登记成功后才接受网关的回连数据流 */
   private hostPort: number | undefined;
   private hostHello: unknown;
+  private nativeControls = false;
   private readonly permissions = new ConnectionPolicy();
   /** 回连数据流：编号（32 位十六进制）→ 本机 sshd 连接 */
   private readonly streams = new Map<string, Socket>();
@@ -79,7 +80,7 @@ export class GatewayClient extends EventEmitter {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, nativeControls: this.nativeControls, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
@@ -358,8 +359,9 @@ export class GatewayClient extends EventEmitter {
       if (frame.kind === 'cf_policy') this.emit('state', this.state());
     }
     if (frame.kind === 'cf_hello') {
+      this.nativeControls = frame.nativeControls === true;
       for (const [id, item] of this.outbox) {
-        const stopped = fullAccessInterrupted(item.frame);
+        const stopped = interruptedOnReconnect(item.frame);
         if (stopped) { this.outbox.delete(id); this.emit('frame', stopped); }
       }
       this.attempts = 0;
@@ -470,12 +472,15 @@ export class GatewayClient extends EventEmitter {
     this.watched.delete(sessionId);
   }
 
-  send(sessionId: string, content: string, options: SendOptions): string {
+  send(sessionId: string, content: string, options: SendOptions, followUpKey?: string): string {
+    if (followUpKey !== undefined && (followUpKey !== this.ticket.id || this.status !== 'connected' ||
+        !this.watched.has(sessionId) || options.nativeFullAccess)) throw new Error('会话或执行权限已变化，后续消息已暂停');
     const clientMessageId = randomUUID();
     const frame: Frame = { type: 'chat.send', sessionId, content, options, clientMessageId };
-    this.outbox.set(clientMessageId, { clientMessageId, frame });
+    const stored = followUpKey === undefined ? frame : { ...frame, followUp: true };
     this.watch(sessionId);
-    this.raw(frame);
+    if (!this.raw(frame) && followUpKey !== undefined) throw new Error('连接已断开，后续消息已暂停');
+    this.outbox.set(clientMessageId, { clientMessageId, frame: stored });
     this.emit('state', this.state());
     return clientMessageId;
   }

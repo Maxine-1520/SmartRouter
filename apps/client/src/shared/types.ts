@@ -33,6 +33,7 @@ export interface KeyPolicy {
 }
 
 export interface ConnState {
+  nativeControls?: boolean;
   policy?: KeyPolicy;
   status: ConnStatus;
   keyId: string | null;
@@ -267,6 +268,8 @@ export interface AppSettings {
 }
 
 export interface SendOptions {
+  modelContextWindow?: number;
+  modelAutoCompactTokenLimit?: number;
   /** 仅当前原生发送。与兼容会话的 permissionMode 独立。 */
   nativeFullAccess?: boolean;
   model?: string;
@@ -352,7 +355,7 @@ export interface ClientApi {
     history(sessionId: string, page?: { limit?: number; offset?: number }): Promise<HistoryPage>;
     renameSession(sessionId: string, summary: string): Promise<void>;
     archiveSession(sessionId: string): Promise<void>;
-    models(provider?: Provider): Promise<ModelOption[]>;
+    models(provider?: Provider, native?: boolean): Promise<ModelOption[]>;
     /** 按内容搜索本 Key 的对话（CloudCLI 全文搜索） */
     search(q: string): Promise<SearchResult[]>;
     /** 这个对话里已送达的插话（不在 CloudCLI 对话记录里，由网关记录） */
@@ -385,7 +388,7 @@ export interface ClientApi {
   chat: {
     watch(sessionId: string): void;
     unwatch(sessionId: string): void;
-    send(sessionId: string, content: string, options: SendOptions): Promise<string>;
+    send(sessionId: string, content: string, options: SendOptions, followUpKey?: string): Promise<string>;
     abort(sessionId: string): void;
     /** 停止一个后台任务（这一轮结束后仍在运行的后台命令、子代理、工作流） */
     stopTask(sessionId: string, taskId: string): void;

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
 import { checkEditorTransport } from './native-editor.js';
+import { NativeModelList } from '../src/native-models.js';
 import { NativeCodex } from '../src/native-codex.js';
 import { CodexRpcError, withCodexAppServer } from '../src/codex-rpc.js';
 import { accessRequest, verifiedAccess } from '../src/native-access.js';
@@ -118,6 +119,11 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       expect(frames.filter((f) => f.kind === 'complete')).toHaveLength(1);
     };
     try {
+      const catalog = new NativeModelList();
+      const lookup = catalog.list(bin!, home);
+      expect(catalog.list(bin!, home)).toBe(lookup);
+      const models = await lookup;
+      expect(models.some(model => model.value && model.effort.values.length > 0)).toBe(true);
       // 不请求模型。支持精细读取限制时必须回报匹配的配置。Windows 非特权沙箱应明确拒绝，不能回退。
       for (const readOnly of [true, false]) {
         const requested = accessRequest(project, readOnly, true, true);
@@ -140,7 +146,9 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       state.update(id, {policy:{native:true,host:false,files:false,codexWorkspaceOnly:false,nativeFullAccess:true}});
       state.update(id,{guidanceSession:full.id,guidanceTemplate:'{{default}} SR_GUIDE_01'});
       state.setPrompt(id,project,'SR_BEFORE_01','SR_AFTER_01');
-      await turn(full.id, '原生完全放行测试', {nativeFullAccess:true});
+      await turn(full.id, '原生完全放行测试', { nativeFullAccess: true, model: 'gpt-5.4',
+        modelContextWindow: 128000, modelAutoCompactTokenLimit: 90000, effort: 'high' });
+      expect(full.context?.total).toBe(121600);
       expect(observedPrompts).toBe(true);
       const history = (await native.history(full,100,0)).messages;
       expect(history.some(x=>x.role==='user' && x.content==='原生完全放行测试')).toBe(true);
@@ -152,11 +160,13 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       state.update(id,{guidanceSession:full.id,guidanceTemplate:''});
       expect(full.access).toBe('dangerFullAccess');
       const fullThread = full.threadId;
-      await turn(full.id, '普通消息');
+      await turn(full.id, '普通消息', { model: 'gpt-5.4', modelContextWindow: 100000 });
+      expect(full.context?.total).toBe(95000);
       expect(full.access).not.toBe('dangerFullAccess');
       await turn(full.id, '在同一线程再次确认', {nativeFullAccess:true});
       expect(full.access).toBe('dangerFullAccess');
       expect(full.threadId).toBe(fullThread);
+      expect(full.context?.total).toBeGreaterThan(95000);
       await turn(full.id, '/plan 只读测试', {nativeFullAccess:true});
       expect(full.access).toBe('readOnly');
       state.update(id, {policy:{native:true,host:false,files:false,codexWorkspaceOnly:true}});

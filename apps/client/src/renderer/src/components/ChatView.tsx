@@ -14,6 +14,10 @@ import { PermissionCard } from './PermissionCard';
 import { ScheduleBanner, SchedulePicker, useScheduled } from './Schedule';
 import { BackgroundBar, Checklist, PlanRecord, QuestionRecord } from './SpecialTools';
 import { UsageRing } from './UsageRing';
+import type { FollowUpQueue } from '@shared/follow-ups';
+import { FollowUps } from './FollowUps';
+import { CodexControls, useModelContext } from './CodexControls';
+import { reasoningLevels } from '@shared/codex-controls';
 import { CodexSession } from './CodexSession';
 import { canUseNativeFull } from '@shared/key-policy';
 import { nativeAccessLabel, codexAccess, codexPanelFor, compatibleAction, goalConfirmation, type CodexPanel } from '@shared/codex';
@@ -79,6 +83,9 @@ function loadPrefs(provider: Provider, key: string | null): SendOptions {
     const stored = localStorage.getItem(prefsKey(provider, key)) ?? (provider === 'codex' ? localStorage.getItem(CODEX_PREFS_KEY) : null);
     const saved = { ...base, ...(JSON.parse(stored ?? '{}') as SendOptions) };
     delete saved.nativeFullAccess;
+    delete saved.modelContextWindow;
+    delete saved.modelAutoCompactTokenLimit;
+    if (saved.effort === 'persistent') delete saved.effort;
     if (provider === 'codex') return { ...saved, permissionMode: codexAccess(saved.permissionMode) };
     return provider === 'claude' ? saved : { ...saved, permissionMode: 'bypassPermissions' };
   } catch {
@@ -97,7 +104,7 @@ const MODES: Array<{ value: NonNullable<SendOptions['permissionMode']>; label: s
   { value: 'plan', label: '计划模式' },
 ];
 
-type ChatProps = { sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
+type ChatProps = { followUps: Map<string, FollowUpQueue>; sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
 
 /** 先弄清这段对话是 Claude、Codex 还是 Antigravity（对话列表里有就直接用，没有再问网关），再显示对话 */
 export function ChatView(props: ChatProps) {
@@ -121,7 +128,7 @@ export function ChatView(props: ChatProps) {
   return <ChatBody key={provider} {...props} provider={provider} />;
 }
 
-function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
+function ChatBody({ followUps, sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
   const { message, modal } = AntApp.useApp();
   const codex = provider === 'codex';
   const native = codex && sessionId.startsWith('cx-');
@@ -155,8 +162,20 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const canFull = native && !!conn.keyId && conn.status === 'connected' && canUseNativeFull(conn.policy);
   const nativeFull = canFull && nativeGrant === conn.keyId;
   useEffect(() => { if (!canFull || nativeGrant !== conn.keyId) setNativeGrant(undefined); }, [canFull, nativeGrant, conn.keyId]);
-  const prefs: SendOptions = (restricted || native)
-    ? { ...selected, permissionMode: 'acceptEdits', ...(nativeFull ? { nativeFullAccess: true } : {}) } : selected;
+  const controls = native && conn.nativeControls === true;
+  const model = models.find(m => m.value === selected.model);
+  const context = useModelContext(controls ? conn.keyId : null, model?.value);
+  const { canPersist, levels, fallback } = reasoningLevels(model, controls);
+  const [persistent, setPersistent] = useState(false);
+  useEffect(() => {
+    if (!canPersist || conn.status !== 'connected') setPersistent(false);
+  }, [canPersist, conn.status]);
+  const fixed = codex && model && !levels.includes(selected.effort ?? '') ? fallback : selected.effort;
+  const prefs: SendOptions = {
+    ...selected, ...context.value, effort: canPersist && persistent ? 'persistent' : fixed,
+    ...(restricted || native ? { permissionMode: 'acceptEdits' } : {}),
+    ...(nativeFull ? { nativeFullAccess: true } : {}),
+  };
   const [panel, setPanel] = useState<CodexPanel>();
   const control = codex && !native ? compatibleAction(draft) : undefined;
   const localCommand = control ? 'goal' : codexPanelFor(provider, draft);
@@ -315,12 +334,17 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   }, [state.needsReload]);
 
   useEffect(() => {
-    if (online) void cf.api.models(provider).then(setModels).catch(() => undefined);
-  }, [online, provider]);
+    let active = true;
+    if (online) void cf.api.models(provider, controls).then(list => { if (active) setModels(list); }).catch(() => undefined);
+    return () => { active = false; };
+  }, [online, provider, controls]);
   // Codex、Antigravity：记住的模型不在列表里（第一次用，或服务器换了模型表）时选第一个
   useEffect(() => {
     const first = models[0];
-    if (other && first && !models.some((m) => m.value === prefs.model)) setPrefs((p) => ({ ...p, model: first.value, effort: first.effort?.default }));
+    if (other && first && !model) {
+      setPersistent(false);
+      setPrefs(p => ({ ...p, model: first.value, effort: reasoningLevels(first, controls).fallback }));
+    }
   }, [models]);
 
   // 以服务器为准自我校正：客户端认为还在运行（或有后台任务）时，每 8 秒问一次网关这个对话是否真的还在跑。
@@ -490,7 +514,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const interject = async () => {
     const text = draft.trim();
     if (!text || !ready) return;
-    if (native && /^\/(goal|plan|review|compact)(?:\s|$)/.test(text)) {
+    if (native && /^\/(goal|plan|review|compact|persistent)(?:\s|$)/.test(text)) {
       message.info('请先停止当前任务或等它结束，再发送原生命令。');
       return;
     }
@@ -513,7 +537,9 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const queued = state.queuePosition != null;
 
   /** 立即发送：先停下 Claude 正在做的事（这一轮和后台任务），确认停了再发这条消息。 */
+  const persistCommand = native && /^\/persistent(?:\s+([\s\S]+))?$/.exec(draft.trim());
   const sendNow = async () => {
+    if (persistCommand) return void message.info('请在空闲时设置持续模式。');
     const text = draft.trim();
     if ((!text && !attachments.length) || !ready || uploading) return;
     if (native && !await confirmGoal(text)) return;
@@ -539,10 +565,22 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
 
   const send = async () => {
     if (openCommand()) return;
+    if (persistCommand) {
+      if (!canPersist || !online) return void message.info('此模型或网关未提供持续推理，可用 /goal --budget 30000 目标。');
+      if (busy) return void message.info('请等当前任务结束后再设置持续模式。');
+      const task = persistCommand[1]?.trim();
+      if (task?.startsWith('/')) return void message.info('请分开发送持续模式和其他命令。');
+      setPersistent(task !== 'off');
+      if (!task || task === 'off' || task === 'on') {
+        setDraft('');
+        message.info(task === 'off' ? '已关闭持续模式' : '持续模式已开启，可能增加耗时和用量。');
+        return;
+      }
+    }
     if (queued) return void message.info('上一条还在排队，开始后才能再发；想改内容可以先点“取消排队”');
     // Claude 还在工作（包括这一轮结束后只剩后台任务）：作为插话送达，不打断任何任务
     if (state.running || state.background.length > 0) return interject();
-    const text = draft.trim();
+    const text = persistCommand && persistCommand[1] ? persistCommand[1].trim() : draft.trim();
     if ((!text && !attachments.length) || !ready || uploading) return;
     if (native && !await confirmGoal(text)) return;
     const plain = ({ path, name, size, mimeType }: Pending) => ({ path, name, size, mimeType });
@@ -553,6 +591,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     };
     const content = text || '请查看附件。';
     try {
+      if (persistCommand) options.effort = 'persistent';
       const id = await cf.chat.send(sessionId, content, options);
       remember(id, text, attachments);
       dispatch({ type: 'user', text: content, id, attachments: bubbleAttachments(attachments) });
@@ -564,7 +603,6 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     }
   };
 
-  const model = models.find((m) => m.value === prefs.model);
   const efforts = model?.effort?.values ?? [];
   const usage = state.tokenUsage;
   const busy = state.running || state.queuePosition != null || state.background.length > 0;
@@ -573,13 +611,22 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
     void cf.chat.send(sessionId, '/compact', prefs).then((id) => dispatch({ type: 'user', text: '/compact', id }), (e) => message.error(cleanError(e)));
   };
   const last = state.items[state.items.length - 1];
+  const scope = JSON.stringify([project?.projectId, sessionId, folder]);
   const waiting = state.running && !streaming && state.queuePosition == null && last?.type !== 'tool' && state.permissions.length === 0;
 
   // 模型、推理强度、权限模式：电脑上与按钮排在一行；手机上单独一行、三个平分宽度
   const selects = (
     <>
-      <Select size="small" variant="filled" style={{ width: 150 }} value={prefs.model} options={models.map((m) => ({ value: m.value, label: shortModelName(m.label) }))} onChange={(value) => setPrefs((p) => ({ ...p, model: value, effort: models.find((m) => m.value === value)?.effort?.values?.some((e) => e.value === p.effort) ? p.effort : undefined }))} />
-      {efforts.length > 0 && (
+      <Select size="small" variant="filled" style={{ width: 150 }} value={prefs.model} options={models.map((m) => ({ value: m.value, label: shortModelName(m.label) }))} onChange={(value) => {
+        setPersistent(false);
+        const next = reasoningLevels(models.find(m => m.value === value), controls);
+        setPrefs(p => ({ ...p, model: value, effort: next.levels.includes(p.effort ?? '') ? p.effort : next.fallback }));
+      }} />
+      {codex && model && (controls || levels.length > 0) && (
+        <CodexControls key={model.value} model={model} native={controls} effort={prefs.effort} fixed={fixed} context={context}
+          onChange={(effort, enabled) => { setPersistent(enabled); setPrefs(p => ({ ...p, effort })); }} />
+      )}
+      {!codex && efforts.length > 0 && (
         <Select size="small" variant="filled" style={{ width: 104 }} prefix={<BulbOutlined />} value={prefs.effort} placeholder="推理" options={efforts.map((e) => ({ value: e.value, label: e.value }))} onChange={(value) => setPrefs((p) => ({ ...p, effort: value }))} />
       )}
       {!other && <Select size="small" variant="filled" style={{ width: 124 }} value={prefs.permissionMode} options={MODES} onChange={(value) => setPrefs((p) => ({ ...p, permissionMode: value }))} />}
@@ -685,6 +732,14 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       </div>
       <div className="composer">
         <div className="composer-box">
+          {codex && project && <FollowUps key={scope} store={followUps} scope={scope} conn={conn} sessionId={sessionId}
+            options={prefs} ready={ready && !loading} busy={busy} canInterject={state.running && !queued}
+            draft={draft} hasFiles={!!attachments.length || !!uploading} clear={() => setDraft('')}
+            onSent={(id, text, interject) => {
+              remember(id, text);
+              dispatch({ type: 'user', text, id, interject });
+              stick.current = true;
+            }} />}
           {native && <div className="native-codex-strip">
             <span>VPS 项目目录 · {access ? (busy ? '本轮' : '上轮') + access : outsideFilesDisabled ? '限制读取 · 仅文本' : nativeFull ? '下次发送 · 完全放行' : '工作区沙箱'}</span>
             {!busy && !draft && <div className="native-commands">{['/plan ', '/review', '/goal --budget 30000 '].map((cmd) =>

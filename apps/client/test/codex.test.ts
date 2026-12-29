@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canUseNativeFull, fullAccessInterrupted, ConnectionPolicy, executionChanged, validKeyPolicy } from '../src/shared/key-policy';
+import { canUseNativeFull, interruptedOnReconnect, ConnectionPolicy, executionChanged, validKeyPolicy } from '../src/shared/key-policy';
 import { compatibleAction, codexAccess, codexPanelFor, goalConfirmation, goalDrafts } from '../src/shared/codex';
 
 describe('Codex 会话入口', () => {
@@ -32,8 +32,8 @@ describe('Codex 会话入口', () => {
       expect(validKeyPolicy({...p, ...patch})).toBe(false);
     }
     expect(executionChanged({...p, nativeOnly:false}, {...p, nativeOnly:false, nativeFullAccess:false})).toBe(true);
-    expect(fullAccessInterrupted({options:{nativeFullAccess:true},clientMessageId:'fa'})).toMatchObject({code:'ACCESS_CHANGED',clientMessageId:'fa'});
-    expect(fullAccessInterrupted({options:{permissionMode:'bypassPermissions'}})).toBeUndefined();
+    expect(interruptedOnReconnect({options:{nativeFullAccess:true},clientMessageId:'fa'})).toMatchObject({code:'ACCESS_CHANGED',clientMessageId:'fa'});
+    expect(interruptedOnReconnect({options:{permissionMode:'bypassPermissions'}})).toBeUndefined();
   });
   it('只对完整的 Codex 查询和分叉命令打开本地界面', () => {
     expect(codexPanelFor('codex', ' /goal  ')).toBe('goal');

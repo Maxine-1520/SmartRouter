@@ -126,6 +126,41 @@ describe('trusting the gateway', () => {
     } finally { c.stop(); }
   });
 
+  it('binds automatic follow-ups to the watched Key and never retries after a lost acknowledgement', async () => {
+    const delivered: Frame[] = [];
+    const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), wss => {
+      wss.on('connection', ws => {
+        ws.on('message', raw => {
+          const frame = JSON.parse(String(raw));
+          if (frame.type !== 'chat.send') return;
+          delivered.push(frame);
+          if (delivered.length === 1) ws.close();
+        });
+        ws.send(JSON.stringify({kind:'cf_hello', keyId, nativeControls:true, policy}));
+      });
+    });
+    const c = new GatewayClient(parseTicket(ticket('https://127.0.0.1:' + port)), [ROOT]);
+    try {
+      const online = new Promise<void>(resolve => c.on('state', state => { if (state.status === 'connected') resolve(); }));
+      const restored = new Promise<Frame>(resolve => c.on('frame', frame => { if (frame.code === 'ACCESS_CHANGED') resolve(frame); }));
+      expect(() => c.send('sid','offline',{},keyId)).toThrow();
+      c.start();
+      await online;
+      expect(c.state().nativeControls).toBe(true);
+      expect(() => c.send('sid','unwatched',{},keyId)).toThrow();
+      c.watch('sid');
+      expect(() => c.send('sid','other',{},'other')).toThrow();
+      expect(() => c.send('sid','full',{nativeFullAccess:true},keyId)).toThrow();
+      const id = c.send('sid','once',{model:'mock',modelContextWindow:128000},keyId);
+      expect(await restored).toMatchObject({sessionId:'sid',clientMessageId:id});
+      await new Promise(resolve => setTimeout(resolve, 80));
+      expect(c.state().outbox).toBe(0);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({content:'once',options:{modelContextWindow:128000}});
+      expect(delivered[0]).not.toHaveProperty('followUp');
+    } finally { c.stop(); }
+  });
+
   it('does not register SSH after the gateway disables host control', async () => {
     const sent: string[] = [];
     const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {

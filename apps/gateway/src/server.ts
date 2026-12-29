@@ -22,6 +22,7 @@ import { Tunnels } from './tunnel.js';
 import { CodexUsageIndex, encodeProjectDir, UsageIndex, summarize, type UsageRecord } from './usage.js';
 import { QuotaProbe, readCodexQuota, type QuotaView } from './quota.js';
 import { codexLauncher } from './codex-rpc.js';
+import { NativeModelList } from './native-models.js';
 import { CodexSkills } from './skills.js';
 import { NativeCodex } from './native-codex.js';
 import { inspectFile, managedRoot } from './project-files.js';
@@ -286,6 +287,7 @@ export class Gateway {
   /** Antigravity 对话：网关直接驱动 agy acp */
   readonly agy: AgyRuntime;
   readonly native: NativeCodex;
+  private readonly nativeModels = new NativeModelList();
   readonly skills: CodexSkills;
   /** 额度：只在管理端手动刷新时查询，查到新数值就推送给所有在线客户端 */
   readonly quota: QuotaProbe;
@@ -1021,6 +1023,11 @@ export class Gateway {
       if (nativeOnly() && url.searchParams.get('provider') !== 'codex') throw new NotFound('模型');
       if (url.searchParams.get('provider') === 'agy') return json(res, 200, { provider: 'agy', models: { OPTIONS: await this.agy.models() } });
       const provider = url.searchParams.get('provider') === 'codex' ? 'codex' : 'claude';
+      if (provider === 'codex' && url.searchParams.get('native') === '1') {
+        if (!policyOf(key).native || providerDenied(key, provider)) throw new NotFound('模型');
+        const list = await this.nativeModels.list(this.config.codexBin, this.config.codexHome);
+        if (list.length) return json(res, 200, { provider, models: { OPTIONS: list } });
+      }
       return json(res, 200, await this.cloud.data('GET', `/api/providers/${provider}/models`));
     }
     if (method === 'GET' && path === '/v1/providers') {

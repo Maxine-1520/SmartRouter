@@ -334,7 +334,7 @@ export const api: ClientApi = {
     },
     renameSession: async (sessionId, summary) => void (await http('PUT', `/v1/sessions/${enc(sessionId)}`, { summary })),
     archiveSession: async (sessionId) => void (await http('DELETE', `/v1/sessions/${enc(sessionId)}`)),
-    models: async (provider) => (await http<{ models?: { OPTIONS?: ModelOption[] } }>('GET', provider && provider !== 'claude' ? `/v1/models?provider=${provider}` : '/v1/models')).models?.OPTIONS ?? [],
+    models: async (provider, native) => (await http<{ models?: { OPTIONS?: ModelOption[] } }>('GET', provider && provider !== 'claude' ? `/v1/models?provider=${provider}${native ? '&native=1' : ''}` : '/v1/models')).models?.OPTIONS ?? [],
     search: async (q) => (await http<{ results: SearchResult[] }>('GET', `/v1/search?q=${enc(String(q).slice(0, 200))}`, undefined, 30_000)).results,
     running: async () => runningList(await http<RunningReply>('GET', '/v1/running')),
     interjections: async (sessionId) => (await http<{ interjections: Interjection[] }>('GET', `/v1/sessions/${enc(sessionId)}/interjections`)).interjections,
@@ -377,7 +377,7 @@ export const api: ClientApi = {
   chat: {
     watch: (sessionId) => client?.watch(sessionId),
     unwatch: (sessionId) => client?.unwatch(sessionId),
-    send: async (sessionId, content, options) => requireClient().send(sessionId, content, options),
+    send: async (sessionId, content, options, followUpKey) => requireClient().send(sessionId, content, options, followUpKey),
     abort: (sessionId) => client?.abort(sessionId),
     stopTask: (sessionId, taskId) => client?.stopTask(sessionId, taskId),
     answer: (a) => client?.answer(a.requestId, a.allow, a.updatedInput, a.message),

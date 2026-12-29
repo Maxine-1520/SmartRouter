@@ -1,6 +1,6 @@
 # 在 SmartRouter 中使用 Codex 研究工作台
 
-研究工作台基于上游 SmartRouter 2.5.0（`3f82120`）。此前的独立补丁已迁入，无需再次应用。当前桌面和 Android 研究版源码为 `2.9.1`，网关为 `0.49.0`，VS Code 扩展为 `0.4.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
+研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[三阶段集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.9.1`，网关为 `0.49.0`，VS Code 扩展为 `0.4.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
 
 ## 先选执行位置
 
@@ -15,11 +15,31 @@
 
 ## 从测试实例开始
 
-1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。确认管理端显示网关 `0.43.0`。VS Code 要求网关提供 Key 策略。
+1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。确认管理端显示网关 `0.49.0`。VS Code 要求网关提供 Key 策略。
 2. 核对 CloudCLI 和 Codex。部署脚本 `vps/agent/agent.py` 固定 CloudCLI 1.37.7，其随附的 Codex 可以单独更新。网关默认查找 `/opt/safe-code/cloudcli/node_modules/@openai/codex/bin/codex.js`，与服务器 PATH 上的其他版本可能不同。用维护模块检查 Codex 版本、模型和当前工作账户的登录状态。离线协议测试使用 0.179.0。版本变化后请再次测试。
 3. 在“全体网关管理”中签发**测试 Key**，在“可用”里开通 Codex，打开“策略”。建议先勾选“仅限原生 Codex”，需要看文件时再启用只读浏览。保留默认工作区限制，关闭 SSH 和提权审批，暂不开启原生完全放行。自己的日常兼容 Key 可以继续使用原设置。
 4. 在 VS Code 扩展菜单选择“从 VSIX 安装”，打开 `apps/vscode/release/smartrouter-workbench.vsix`。在可信工作区打开 SmartRouter 活动栏，点击插头，输入管理端签发的 `cf2.` Key。也可使用本分支的 Windows 客户端。iPhone 网页由新版网关内嵌。Android 原生应用须从同一分支重新打包。
 5. 新建一个空白 VPS 项目，在项目右侧点加号，选择“Codex 原生 · VPS”。先用不含隐私的样例做下面的验收。原有兼容会话不会自动转换引擎。分叉与源会话使用同一种引擎。
+
+## Windows 本机工作区
+
+在对话顶部选择文件，再核对本机项目路径。确认后可以在多个标签中查看和编辑，按 Ctrl+S 保存。文件在磁盘上被改过时先核对新版本。草稿留在当前窗口，切换 Key、关闭应用或更新前请保存。Ctrl+Shift+E 打开文件，Ctrl+P 查找，Ctrl+Shift+G 打开 Git，Ctrl+J 切换终端。
+
+- Git 面板可查看当前差异、暂存、提交、切换分支及管理工作树。推送前检查目标分支与远端地址。
+- 终端从已确认目录启动，继承 Windows 当前用户权限，可以操作项目以外的内容。终端命令由使用者自行核对。
+- 预览用于本机运行的网站。先启动本机开发服务，打开预览并输入本地地址。选点后将反馈加入草稿，复核后发送。
+- Codex 项目技能由管理员在 Key 策略中开启。技能保存在 VPS 托管项目的 `.agents/skills` 下。导入只生成可检查的文本草稿。启停会修改服务器工作账户的 Codex 技能配置。仅为可信项目授权。启用了限制读取的 Key 无此入口。
+
+## 推理、上下文与后续消息
+
+在桌面、网页或 Android 端打开 Codex 对话，点击模型旁的灯泡。滑块按模型声明的档位显示。使用网关 0.49.0 的原生会话另有以下选项。
+
+- **上下文窗口和自动压缩阈值**按本机 Key 及模型保存，下一轮启动或恢复时生效。可单独留空。两项都填时，阈值不超过窗口的 90%。例如填写 128000 和 90000。模型可能预留一部分 token，用量环显示 Codex 回报的可用量。填写更大的数值不能提高模型本身的上限。点击“恢复模型默认值”再应用可取消覆盖。
+- **持续模式**只在模型声明 `persistent` 时提供。开启后替代固定推理强度，可能增加耗时和用量。也可以发送 `/persistent`、`/persistent 任务` 或 `/persistent off`。切换模型、离开当前对话或断线都会关闭。若要按目标持续执行并限制预算，单独使用 `/goal --budget 30000 任务` 并确认。
+
+两类 Codex 对话都可在任务运行或等待网关调度时写入文本，点“加入下轮”。本轮正常完成后按顺序逐条发送。按 Enter 仍遵循当前发送快捷键，运行中为插话。列表支持上移、下移、编辑、移除和转为插话。每个队列最多 20 条，每条最多 20000 字符。附件和斜杠命令在主输入框单独发送。
+
+队列仅保留在当前窗口内存，离开对话会暂停，切换 Key 或关闭窗口会清空。编辑、改变执行设置、断线、报错或中止后，先核对历史和模型，再点“继续队列”。确认收到前断线的自动消息不会重发。启用原生完全放行期间不能使用队列。已经交给网关的消息按原来的排队和取消规则处理。
 
 ## 一次研究任务
 
@@ -146,7 +166,7 @@ flowchart LR
 
 ## 结构与兼容
 
-- 客户端只持有 SmartRouter 应用会话 ID。网关仍依赖 CloudCLI 提供项目索引、登录检查、模型列表和附件等能力。[CloudCLI 的 Codex 适配器](https://github.com/siteboon/claudecodeui/blob/v1.37.7/server/modules/providers/list/codex/codex-runtime.provider.ts) 继续管理原会话。兼容模式的 Goal 查询用 `provider-id` 找到线程，`thread/read` 核对目录再读取 `thread/goal/get`。兼容目标修改由 `POST /v1/sessions/:id/codex/goal/control` 接收动作和目标版本。核对归属、目录、会话空闲及版本后，调用 `thread/goal/set` 或 `thread/goal/clear`，重新查询确认。兼容分叉交给 CloudCLI。
+- 客户端只持有 SmartRouter 应用会话 ID。网关仍依赖 CloudCLI 提供项目索引、登录检查、兼容模型列表和附件等能力。原生会话优先用 App Server 的 `model/list` 查询，不可用时回退到兼容模型列表。[CloudCLI 的 Codex 适配器](https://github.com/siteboon/claudecodeui/blob/v1.37.7/server/modules/providers/list/codex/codex-runtime.provider.ts) 继续管理原会话。兼容模式的 Goal 查询用 `provider-id` 找到线程，`thread/read` 核对目录再读取 `thread/goal/get`。兼容目标修改由 `POST /v1/sessions/:id/codex/goal/control` 接收动作和目标版本。核对归属、目录、会话空闲及版本后，调用 `thread/goal/set` 或 `thread/goal/clear`，重新查询确认。兼容分叉交给 CloudCLI。
 - 原生会话由 `POST /v1/codex/sessions` 创建，编号以 `cx-` 开头。网关按活跃会话使用独立的 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 标准输入输出通道。没有对公网开放原始 RPC。轮次完成后释放进程，后续用同一线程恢复。实验性协议升级可能需要调整校验。网关不向 CloudCLI 回写原生会话，不并发接管同一个旧线程。
 - 网关在状态目录的 `native-codex/` 保存会话索引和逐行写入的用户可见历史，Codex 自己还会保存线程日志。实时补发缓存限每个运行中会话 1200 条和 1 MiB，超出时依赖重新加载历史。图片缓存按 Key 划分，上传附件仍按原保留策略处理。更换 Key、归档和清除 Goal 都不能代替数据保留策略。
 - VS Code 连接使用 `/v1/ws?client=vscode`，不会登记 SSH 主机或把桌面端挤下线。扩展宿主通过 [SecretStorage](https://code.visualstudio.com/api/references/vscode-api#SecretStorage) 保存凭证，用[只读虚拟文档](https://code.visualstudio.com/api/extension-guides/virtual-documents)打开远程文本。聊天 Webview 禁止直接联网、命令链接、外链图片和原始 HTML。扩展只支持一把活动 Key，切换前应保存草稿。已打开的文件仍可被用户及其他被信任的编辑器扩展访问。
@@ -167,7 +187,7 @@ pnpm --filter @claudefans/mobile build:web
 
 可选的真实协议测试通过环境变量 `SMARTROUTER_TEST_CODEX` 指向一份**原生可执行文件**。设置后运行 `pnpm --filter @claudefans/gateway exec vitest run test/native-cli.test.ts`。测试采用临时 HOME、本地 HTTP 模型和测试证书，不需要真实 Key。未设置时跳过这项测试。`CF_TICKET_FILE` 是另一项真实在线测试的入口，常规离线回归请保持为空。
 
-本次在 Windows 使用 Node 24、pnpm 10、Codex 0.179.0 和 VS Code 1.151 验证。离线测试覆盖真实 HTTPS/WSS、原生握手、计划模式结构化问答、模型流、Goal 预算续跑与暂停恢复、停止、同轮插话、审阅、压缩和分叉。模型是固定响应，CloudCLI 使用测试数据。Windows 测试实例的普通写入请求被 Codex 收紧成只读。额外开启限制读取时，普通权限的 Windows 沙箱明确拒绝启动，两种授权请求均未向本地模型发送数据。模拟协议另行覆盖了具备该能力时的新建、恢复与分叉。尚需在目标 Ubuntu 环境验证真实沙箱写入、Linux 文件描述符路径、真实模型与 SSH。桌面和手机宽度的界面在浏览器中用模拟接口验证。Android 研究版已构建签名 APK，仍需手机实机验收。
+本次在 Windows 使用 Node 24、pnpm 10、Codex 0.179.0 和 VS Code 1.151 验证。离线测试覆盖真实 HTTPS/WSS、原生握手、计划模式结构化问答、模型流、Goal 预算续跑与暂停恢复、停止、同轮插话、审阅、压缩和分叉。模型是固定响应，CloudCLI 使用测试数据。Windows 测试实例的普通写入请求被 Codex 收紧成只读。额外开启限制读取时，普通权限的 Windows 沙箱明确拒绝启动，两种授权请求均未向本地模型发送数据。模拟协议另行覆盖了具备该能力时的新建、恢复与分叉。尚需在目标 Ubuntu 环境验证真实沙箱写入、Linux 文件描述符路径、真实模型与 SSH。2.9.1 的构建与验收范围见[集成记录](INTEGRATION.md)。旧版签名 APK 的验证结果仅适用于当时的构建。
 
 上线前至少做以下四项检查。
 
@@ -178,4 +198,4 @@ pnpm --filter @claudefans/mobile build:web
 
 ## 下一阶段
 
-优先把运行环境按信任域分开。完成隔离验收后，才考虑开放受限的本机工作区连接、逐块接受或拒绝补丁、独立 Git worktree 和 VS Code 诊断。实验和论文可以再增加记录 Git 版本、命令、种子、环境和指标的实验清单，以及本地渲染 LaTeX 和验证引用。官方客户端的浏览器、系统操作、托管插件、工作树管理和云端权益没有随协议自动获得。
+优先把运行环境按信任域分开。当前 Windows 本机工具由用户直接操作。后续可继续验证代理操作本机工作区时的授权边界、逐块接受或拒绝模型补丁及 VS Code 诊断。实验和论文可以再增加记录 Git 版本、命令、种子、环境和指标的实验清单，以及本地渲染 LaTeX 和验证引用。官方客户端的浏览器、系统操作、托管插件、工作树管理和云端权益没有随协议自动获得。

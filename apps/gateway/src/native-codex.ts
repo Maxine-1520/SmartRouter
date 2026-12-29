@@ -1,3 +1,5 @@
+import { codexContextError, hasCodexContext } from '../../../packages/core/src/codexContext.js';
+import { nativeModels } from './native-models.js';
 import { randomUUID } from 'node:crypto';
 import { CodexChannel, type NativeFrame as Frame, type NativeChannel, type ChannelHandlers } from './codex-channel.js';
 import { accessRequest, verifiedAccess } from './native-access.js';
@@ -124,6 +126,8 @@ export class NativeCodex extends NativeHistory {
   private async start(run: Run, display: string, options: Frame) {
     const { session: s } = run;
     const command = parseCommand(display);
+    const contextError = codexContextError(options);
+    if (contextError) throw new NativeInputError(contextError);
     if (options.nativeFullAccess === true) {
       if (!nativeFullAllowed(policyOf(run.key))) throw new NativeInputError('管理员未授权此 Key 使用原生完全放行。');
       // 只有显式选择的普通轮次和 Goal 可以全权限运行，控制命令不会启动全权限线程。
@@ -147,6 +151,16 @@ export class NativeCodex extends NativeHistory {
     run.approvals = new NativeApprovals(rpc, root, (frame) => this.emit(run, frame, false));
     await rpc.request('initialize', { clientInfo: { name: 'smartrouter_gateway', version: '1' }, capabilities: { experimentalApi: true } });
     this.requireLive(run);
+    const model = typeof options.model === 'string' ? options.model : undefined;
+    const effort = typeof options.effort === 'string' ? options.effort : undefined;
+    if (effort && !/^(none|minimal|low|medium|high|xhigh)$/.test(effort) &&
+        ['turn', 'plan', 'goal', 'resume'].includes(command.kind)) {
+      const list = await nativeModels((method, params) => rpc.request(method, params as Frame));
+      this.requireLive(run);
+      if (!list.some(m => m.value === model && m.effort.values.some(v => v.value === effort))) {
+        throw new NativeInputError('当前模型不支持该推理强度，请重新选择。');
+      }
+    }
     const original = s.threadId;
     if (original) {
       const thread = (await rpc.request('thread/read', { threadId: original, includeTurns: false })).thread as Frame;
@@ -172,8 +186,12 @@ export class NativeCodex extends NativeHistory {
     }
     this.requireLive(run);
     const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads, run.fullAccess);
-    const model = typeof options.model === 'string' ? options.model : undefined;
-    const settings = { ...request, model, developerInstructions: guidanceFor(sessionTemplate(run.key, s.id), serverGuidance(), root) };
+    const context = hasCodexContext(options) ? { config: {
+      ...('config' in request ? request.config : {}),
+      ...(options.modelContextWindow !== undefined && { model_context_window: options.modelContextWindow }),
+      ...(options.modelAutoCompactTokenLimit !== undefined && { model_auto_compact_token_limit: options.modelAutoCompactTokenLimit }),
+    } } : {};
+    const settings = { ...request, ...context, model, developerInstructions: guidanceFor(sessionTemplate(run.key, s.id), serverGuidance(), root) };
     const result = original
       ? await rpc.request('thread/resume', { ...settings, threadId: original, excludeTurns: true })
       : await rpc.request('thread/start', settings);
@@ -216,7 +234,6 @@ export class NativeCodex extends NativeHistory {
         text = action.text!;
         run.goalActive = true;
       }
-      const effort = typeof options.effort === 'string' && /^(none|minimal|low|medium|high|xhigh)$/.test(options.effort) ? options.effort : undefined;
       const collaborationMode = run.model ? { mode: command.kind === 'plan' ? 'plan' : 'default',
         settings: { model: run.model, reasoning_effort: effort ?? result.reasoningEffort ?? null, developer_instructions: null } } : undefined;
       response = await rpc.request('turn/start', { threadId, input: modelInput(projectInput(text, run.key.projectPrompts?.[s.projectPath]), options), model, effort, collaborationMode });

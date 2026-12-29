@@ -42,7 +42,8 @@ export function executionChanged(previous: KeyPolicy | undefined, next: KeyPolic
 }
 
 /** 权限选择仅在本次连接中有效。断线时无法确认的全权限发送不能在重连后自动补发。 */
-export function fullAccessInterrupted(frame: Frame): Frame | undefined {
+export function interruptedOnReconnect(frame: Frame): Frame | undefined {
+  if (frame.followUp) return { ...interruptedSend(frame), error: '后续消息送达状态未知，未自动重发。请先核对历史。' };
   if ((frame.options as Frame | undefined)?.nativeFullAccess !== true) return;
   return { ...interruptedSend(frame), error: '断线前的原生完全放行消息未自动重发。请先核对历史和运行状态。' };
 }

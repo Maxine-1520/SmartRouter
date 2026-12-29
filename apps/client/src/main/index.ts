@@ -419,14 +419,15 @@ async function start() {
   handle('api:renameSession', (sessionId: string, summary: string) => requireClient().http('PUT', `/v1/sessions/${enc(sessionId)}`, { summary }));
   handle('api:archiveSession', (sessionId: string) => requireClient().http('DELETE', `/v1/sessions/${enc(sessionId)}`));
   handle('api:search', async (q: string) => (await requireClient().http<{ results: SearchResult[] }>('GET', `/v1/search?q=${enc(String(q).slice(0, 200))}`, undefined, 30_000)).results);
-  handle('api:models', async (provider?: Provider) => {
-    const data = await requireClient().http<{ models?: { OPTIONS?: ModelOption[] } }>('GET', provider && provider !== 'claude' ? `/v1/models?provider=${provider}` : '/v1/models');
+  handle('api:models', async (provider?: Provider, native?: boolean) => {
+    const data = await requireClient().http<{ models?: { OPTIONS?: ModelOption[] } }>('GET', provider && provider !== 'claude' ? `/v1/models?provider=${provider}${native ? '&native=1' : ''}` : '/v1/models');
     return data.models?.OPTIONS ?? [];
   });
 
   ipcMain.on('chat:watch', (_e, sessionId: string) => client?.watch(sessionId));
   ipcMain.on('chat:unwatch', (_e, sessionId: string) => client?.unwatch(sessionId));
-  handle('chat:send', (sessionId: string, content: string, options: SendOptions) => requireClient().send(sessionId, content, options));
+  handle('chat:send', (sessionId: string, content: string, options: SendOptions, followUpKey?: string) =>
+    requireClient().send(sessionId, content, options, followUpKey));
   ipcMain.on('chat:abort', (_e, sessionId: string) => client?.abort(sessionId));
   ipcMain.on('chat:stopTask', (_e, sessionId: string, taskId: string) => client?.stopTask(String(sessionId), String(taskId)));
   handle('api:running', async () => runningList(await requireClient().http<RunningReply>('GET', '/v1/running')));

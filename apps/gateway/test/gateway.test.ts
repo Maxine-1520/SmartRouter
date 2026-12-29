@@ -272,6 +272,10 @@ const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'fake' } });
+  if (m.method === 'model/list') return send({ id:m.id, result:{ data:[
+    { model:'mock', displayName:'Test', defaultReasoningEffort:'high', supportedReasoningEfforts:[{reasoningEffort:'high'},{reasoningEffort:'persistent'}] },
+    { id:'hidden', hidden:true },
+  ] } });
   if (m.method === 'skills/list') {
     const cwd = m.params.cwds[0];
     const root = path.join(cwd, '.agents', 'skills');
@@ -286,6 +290,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     cwd = m.params.cwd;
     threadId = m.method === 'thread/resume' ? m.params.threadId : uid();
     fs.writeFileSync(path.join(home,threadId),cwd);
+    if (m.params.config?.model_context_window) fs.writeFileSync(path.join(home, 'native-settings.json'), JSON.stringify(m.params));
     const named = m.params.permissions;
     const profile = named && m.params.config?.permissions?.[named];
     const activePermissionProfile = profile ? {id:named,extends:profile.extends} : null;
@@ -304,6 +309,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
     if (m.method === 'review/start') { echo(m.params.target.type);return finish() }
     const text = m.params.input[0]?.text;
+    if (text === 'persistent-test') echo(m.params.effort + '/' + m.params.collaborationMode.settings.reasoning_effort);
     if (text === 'approve') {
       return send({id:m.id,method:'item/commandExecution/requestApproval',params:{threadId,turnId,command:'echo sample',cwd}});
     }
@@ -1217,6 +1223,30 @@ describe('gateway', () => {
     const answer = (socket: WebSocket, requestId: unknown) => socket.send(JSON.stringify({ type: 'chat.permission-response', requestId, allow: true }));
     const subscribe = (socket: WebSocket) => socket.send(JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId, lastSeq: 0 }] }));
     try {
+      const models = (await api(secret, 'GET', '/v1/models?provider=codex&native=1')).body.models.OPTIONS;
+      expect(models.map((m: { value: string }) => m.value)).toEqual(['mock']);
+      expect(models[0].effort.values).toEqual([{value:'high'}, {value:'persistent'}]);
+      const custom = (options: object) => peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content: 'persistent-test',
+        options, clientMessageId: crypto.randomUUID() }));
+      for (const options of [{ modelContextWindow: 8192 }, { model: 'mock', modelContextWindow: -1 },
+        { model: 'mock', modelAutoCompactTokenLimit: '9000' }, {model:'mock', modelContextWindow:100,modelAutoCompactTokenLimit:91}]) {
+        peer.frames.length = 0;
+        custom(options);
+        await peer.next(f => f.code === 'INVALID_OPTIONS');
+      }
+      peer.frames.length = 0;
+      custom({ model:'mock', modelContextWindow:128000, modelAutoCompactTokenLimit:90000, effort:'persistent',
+        config:{sandbox_workspace_write:{network_access:true}}, sandbox:'danger-full-access' });
+      await done();
+      expect(peer.frames.some(f => f.content === 'persistent/persistent')).toBe(true);
+      expect(JSON.parse(readFileSync(join(codexHome, 'native-settings.json'), 'utf8'))).toMatchObject({
+        sandbox:'workspace-write', config:{model_context_window:128000,model_auto_compact_token_limit:90000,
+          sandbox_workspace_write:{network_access:false}},
+      });
+      peer.frames.length = 0;
+      custom({model:'other', effort:'persistent'});
+      await done();
+      expect(peer.frames.some(f => f.kind === 'error' && String(f.content).includes('不支持'))).toBe(true);
       send('/plan 测试');
       await done();
       expect(peer.frames.find((f) => f.kind === 'cf_codex_access')?.access).toBe('readOnly');

@@ -1,3 +1,4 @@
+import { codexContextError, hasCodexContext } from '../../../packages/core/src/codexContext.js';
 import WebSocket from 'ws';
 import type { UploadStore } from './uploads.js';
 import { poolOf, type Admission, type Job, type QueueInfo } from './admission.js';
@@ -547,7 +548,7 @@ class Bridge implements TunnelPeer {
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {
-      this.send({ kind: 'cf_hello', keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key) });
+      this.send({ kind: 'cf_hello', nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key) });
       this.upstreamReady();
       return;
     }
@@ -572,7 +573,7 @@ class Bridge implements TunnelPeer {
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), host });
+    this.send({ kind: 'cf_hello', nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();
@@ -689,7 +690,12 @@ class Bridge implements TunnelPeer {
     }
 
     // 原生完全放行单独授权，不继承旧客户端、兼容会话或上次发送的 permissionMode。
-    const full = (frame.options as Frame | null)?.nativeFullAccess;
+    const rawOptions = (frame.options ?? {}) as Frame;
+    if (hasCodexContext(rawOptions)) {
+      const error = native ? codexContextError(rawOptions) : '仅原生 Codex 支持自定义上下文';
+      if (error) return this.reject(frame, 'INVALID_OPTIONS', error);
+    }
+    const full = rawOptions.nativeFullAccess;
     if (full !== undefined && typeof full !== 'boolean') return this.reject(frame, 'INVALID_OPTIONS', '原生执行权限无效');
     if (full && (!native || !nativeFullAllowed(policyOf(this.key)))) {
       return this.reject(frame, 'NATIVE_FULL_DENIED', '此会话或 Key 未获原生完全放行授权，请核对管理端策略');
@@ -797,7 +803,7 @@ class Bridge implements TunnelPeer {
       const items = (frame.options as Frame | null)?.[k];
       return Array.isArray(items) && items.length > 0;
     })) return this.reject(frame, 'ASSETS_DISABLED', '此 Key 已限制项目外读取，请移除附件后重发。');
-    const options = sessionOptions(this.key, provider, frame.options, ctx.uploads);
+    const options = sessionOptions(this.key, provider, frame.options, ctx.uploads, !!native);
     const outbound: Frame = { ...frame, content, options };
     {
       const { images: _i, files: _f, attachments: _a, ...remembered } = options;
@@ -833,7 +839,7 @@ class Bridge implements TunnelPeer {
           queueMicrotask(() => ctx.admission.release(sessionId));
           return this.reject(frame, 'ACCESS_CHANGED', '项目归属或权限已变更，请检查后重新发送');
         }
-        outbound.options = sessionOptions(current, provider, options, ctx.uploads);
+        outbound.options = sessionOptions(current, provider, options, ctx.uploads, !!native);
         // 真正发出后才记下"已注入"，被拒或排队取消的消息不影响下一条
         if (signature) ctx.state.setContext(sessionId, signature);
         // 新的一轮开始：之前针对这个会话的停止复查作废

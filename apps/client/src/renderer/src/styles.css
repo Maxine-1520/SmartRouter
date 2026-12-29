@@ -454,3 +454,20 @@ body {
 .native-codex-strip button:hover { background:#8882; }
 .native-codex-strip details { flex-basis:100%; max-height:115px; overflow:auto; overflow-wrap:anywhere; }
 .native-codex-strip summary { cursor:pointer; }
+
+.codex-controls { display: grid; gap: 14px; margin-top: 16px; }
+.codex-controls label { display: grid; gap: 4px; }
+.codex-controls .ant-switch { justify-self: start; }
+.codex-controls .ant-slider { margin-inline: 20px; }
+.codex-controls small { opacity: .75; }
+.follow-ups { padding: 4px 6px; border-bottom: 1px solid #8883; }
+.follow-actions { display: flex; gap: 4px; align-items: center; min-width: 0; }
+.follow-actions small { opacity: .7; }
+.follow-actions span[title] { flex: 1; min-width: 24px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-ups ol { max-height: min(19vh, 156px); overflow: auto; padding-left: 24px; margin: 2px 0; font-size: 13px; }
+.follow-ups li { padding-block: 2px; }
+.follow-ups textarea + div { margin-top: 4px; }
+@media (max-width: 520px) {
+  .follow-actions { flex-wrap: wrap; }
+  .follow-actions span[title] { flex-basis: 100%; }
+}

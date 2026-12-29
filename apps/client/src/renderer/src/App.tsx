@@ -1,8 +1,9 @@
 import { MenuUnfoldOutlined } from '@ant-design/icons';
 import { App as AntApp, Button } from 'antd';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppSettings, ConnState, KeyPolicy, Project } from '@shared/types';
 import { Desktop } from './workspace/Desktop';
+import type { FollowUpQueue } from '@shared/follow-ups';
 import { ChatView } from './components/ChatView';
 import { KeyManager } from './components/KeyManager';
 import { ScheduledOverview } from './components/Schedule';
@@ -25,6 +26,7 @@ export function App() {
   /** 最近连的是哪把 Key：请求回来时 Key 已经换了，就不能再用它的结果 */
   const keyNow = useRef<string | null>(null);
   const [connection, setConn] = useState<ConnState>({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0 });
+  const followUps = useMemo(() => new Map<string, FollowUpQueue>(), [connection.keyId]);
   const [access, setAccess] = useState<{ keyId: string; policy?: KeyPolicy }>();
   const conn = { ...connection, policy: connection.policy ?? (access?.keyId === connection.keyId ? access?.policy : undefined) };
   useEffect(() => {
@@ -258,7 +260,7 @@ export function App() {
           project={active && conn.keyId === shownKey ? projects.find(p => p.projectId === active.projectId) : undefined}
           refresh={() => void refresh()}>
         {active && conn.keyId && conn.keyId === shownKey ? (
-          <ChatView key={active.sessionId} sessionId={active.sessionId} project={projects.find((p) => p.projectId === active.projectId)} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
+          <ChatView followUps={followUps} key={active.sessionId} sessionId={active.sessionId} project={projects.find((p) => p.projectId === active.projectId)} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
             onFork={(sessionId) => { open({ projectId: active.projectId, sessionId }); void refresh(); }} />
         ) : (
           <div className="empty-hint">

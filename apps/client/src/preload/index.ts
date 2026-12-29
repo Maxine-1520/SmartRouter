@@ -57,7 +57,7 @@ const api: ClientApi = {
     history: (sessionId, page) => invoke('api:history', sessionId, page),
     renameSession: (sessionId, summary) => invoke('api:renameSession', sessionId, summary),
     archiveSession: (sessionId) => invoke('api:archiveSession', sessionId),
-    models: (provider) => invoke('api:models', provider),
+    models: (provider, native) => invoke('api:models', provider, native),
     search: (q) => invoke('api:search', q),
     interjections: (sessionId) => invoke('api:interjections', sessionId),
     running: () => invoke('api:running'),
@@ -80,7 +80,7 @@ const api: ClientApi = {
   chat: {
     watch: (sessionId) => ipcRenderer.send('chat:watch', sessionId),
     unwatch: (sessionId) => ipcRenderer.send('chat:unwatch', sessionId),
-    send: (sessionId, content, options) => invoke('chat:send', sessionId, content, options),
+    send: (sessionId, content, options, followUpKey) => invoke('chat:send', sessionId, content, options, followUpKey),
     abort: (sessionId) => ipcRenderer.send('chat:abort', sessionId),
     stopTask: (sessionId, taskId) => ipcRenderer.send('chat:stopTask', sessionId, taskId),
     interject: (sessionId, content) => invoke('chat:interject', sessionId, content),
