@@ -1073,7 +1073,7 @@ const Item = memo(function Item({ item, index }: { item: ChatItem; index: number
           <div className="reply-actions">
             <button aria-label="复制整条回复" title="复制整条回复" onClick={copyFull}><CopyOutlined /></button>
             <button aria-label="引用到草稿" title="引用到草稿" onClick={() => {
-              const text = item.text.replace(/^/gm, '> ') + '\n\n';
+              const text = item.text.replace(/\r\n?/g, '\n').replace(/^/gm, '> ') + '\n\n';
               window.dispatchEvent(new CustomEvent('codex:compose', { detail: { text } }));
             }}><CommentOutlined /></button>
             <MessageTime at={item.at} />

@@ -14,6 +14,7 @@ async function main() {
     for (const dir of ['home','project']) fs.mkdirSync(path.join(tmp,dir));
     require('node:child_process').execFileSync('git', ['init', '-q', '-b', 'main', path.join(tmp,'project')]);
     fs.writeFileSync(path.join(tmp,'project','notes.txt'), 'Hello smart workspace');
+    const reply = 'Answer\r\n第二行\r\n\r\n新段落\n最后一行';
     await esbuild.build({
       bundle:true, platform:'node', external:['electron'], outfile:path.join(tmp,'host.cjs'),
       stdin: { resolveDir: client, contents: `
@@ -47,7 +48,7 @@ async function main() {
             ],
             'api:running':[], 'api:quota':{}, 'api:usage':{}, 'api:scheduled':[], 'api:interjections':[],
             'api:sessionProvider':'codex','api:models':[{value:'gpt-fixture',label:'Fixture',effort:{default:'high',values:[{value:'low'},{value:'high'},{value:'persistent'}]}}],
-            'api:history':{messages:[{id:'reply',kind:'text',role:'assistant',content:'Answer',timestamp:'2026-01-01T00:00:00Z'}],total:1,hasMore:false,tokenUsage:{used:2300,total:128000}},'api:skills':[{name:'verify',id:'one',enabled:true,canToggle:true,description:'fixture'}],
+            'api:history':{messages:[{id:'reply',kind:'text',role:'assistant',content:${JSON.stringify(reply)},timestamp:'2026-01-01T00:00:00Z'}],total:1,hasMore:false,tokenUsage:{used:2300,total:128000}},'api:skills':[{name:'verify',id:'one',enabled:true,canToggle:true,description:'fixture'}],
           };
           for (const [channel,value] of Object.entries(replies)) ipcMain.handle(channel,()=>value);
           globalThis.sent = [];
@@ -105,9 +106,12 @@ async function main() {
     await button('技能').click();
     await page.getByText('插入草稿').click();
     await page.waitForFunction(()=>Array.from(document.querySelectorAll('textarea')).some(x=>x.value.includes('$verify')));
+    const draftBeforeQuote = await page.locator('.composer textarea').first().inputValue();
+    assert.ok(draftBeforeQuote.startsWith('$verify'));
     await button('引用到草稿').click();
     await page.waitForFunction(()=>document.activeElement?.value?.includes('> Answer'));
-    assert.match(await page.locator('.composer textarea').first().inputValue(),/^\$verify[\s\S]+> Answer/);
+    assert.equal(await page.locator('.composer textarea').first().inputValue(),
+      draftBeforeQuote + '\n> Answer\n> 第二行\n> \n> 新段落\n> 最后一行\n\n');
     assert.equal(await app.evaluate(()=>globalThis.sent.length),0);
     await button('项目文件').click();
     await page.locator('.ws-node[title="notes.txt"]').click();
