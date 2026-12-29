@@ -13,7 +13,7 @@ function markup(web: vscode.Webview, base: vscode.Uri) {
   const local = (name: string) => web.asWebviewUri(vscode.Uri.joinPath(base, name)).toString();
   const nonce = randomBytes(24).toString('base64');
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'none'; font-src ${web.cspSource}; style-src ${web.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'none'; base-uri 'none'; form-action 'none';">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src ${web.cspSource}; style-src ${web.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'none'; base-uri 'none'; form-action 'none';">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="stylesheet" href="${local('dist/math.css')}">
     <link rel="stylesheet" href="${local('media/chat.css')}">

@@ -1,3 +1,4 @@
+import { diagrams } from '../../client/src/renderer/src/rich/flowchart';
 import MarkdownIt from 'markdown-it';
 import renderMath from 'katex/contrib/auto-render';
 import { formatTime } from '../../client/src/shared/chat';
@@ -36,6 +37,7 @@ function markdown(parent: HTMLElement, text: string) {
   try {
     // 只接受 markdown-it 生成的静态标记，禁用原始 HTML、链接、外部图片和 KaTeX 信任模式。
     parent.innerHTML = md.render(text);
+    diagrams(parent);
     if (text.includes('$')) renderMath(parent, {
       delimiters: [{ left: '$$', right: '$$', display: true }, { left: '$', right: '$', display: false }],
       trust: false, throwOnError: false, maxSize: 12, maxExpand: 500,
@@ -65,7 +67,8 @@ function message(item: ChatItem) {
     const body = make('div');
     body.className = 'body';
     if (item.type === 'user') {
-      body.textContent = item.text;
+      if (/^```(?:flowchart|mermaid)\b/m.test(item.text)) markdown(body,item.text);
+      else body.textContent = item.text;
       for (const file of item.attachments ?? []) body.append(make('small', '附件 · ' + file.name));
     } else markdown(body, item.text);
     node.append(make('strong', role));

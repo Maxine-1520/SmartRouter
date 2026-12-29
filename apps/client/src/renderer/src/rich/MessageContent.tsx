@@ -4,7 +4,8 @@ import hljs from 'highlight.js';
 import katex from 'katex';
 import markdownit from 'markdown-it';
 import texmath from 'markdown-it-texmath';
-import { memo, useCallback, useMemo, useRef } from 'react';
+import { diagrams } from './flowchart';
+import { useEffect, memo, useCallback, useMemo, useRef } from 'react';
 import { splitStreamText } from './streamText';
 
 // html:false —— 模型输出里的 HTML 一律按文本显示，不会被执行。
@@ -95,6 +96,7 @@ export function renderRich(content: string): string {
 function MessageContentImpl({ content, copyable = false, className }: { content: string; copyable?: boolean; className?: string }) {
   const html = renderRich(content);
   const ref = useRef<HTMLDivElement>(null);
+  useEffect(()=>{if(ref.current) diagrams(ref.current)},[html]);
   const onClick = useCallback((e: React.MouseEvent) => {
     if (!(e.target instanceof Element) || e.button !== 0) return;
     const button = e.target.closest<HTMLButtonElement>('.code-copy-btn');
