@@ -2,6 +2,8 @@
 
 从 main 的 `a4726fb` 建立 `feat/workbench-integration`。前三阶段按顺序集成功能，第四阶段根据实际桌面截图改进交互。各阶段分别提交和验收。保持 CloudCLI 兼容会话、独立原生线程、Claude、Codex、Antigravity、VS Code、研究版 Android 和现有 Key 策略。线上部署和签名发布需单独安排。
 
+第五至第十阶段见[研究工作台开发设计](WORKBENCH-DESIGN.md)。该文档记录已确认的需求、实施顺序和验收条件，已完成的工作继续在本页登记。
+
 ## 第一阶段 · 同步上游 2.9
 
 合并 yunjuyihao/SmartRouter 的 `eb1b17a`。验证弱网重连、压缩、排队与资源保护、长历史、跨端同步和手机切换 Key。重点检查历史过滤与自定义提示词、原生会话与撤权、兼容聊天及已有安装升级。
