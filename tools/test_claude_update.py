@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,7 +26,9 @@ def program(release, code=0):
 
 class ClaudeUpdate(unittest.TestCase):
     def setUp(self):
-        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.folder = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.home = self.folder / 'home'
         self.versions = self.home / '.local/share/claude/versions'
         self.link = self.home / '.local/bin/claude'
@@ -65,8 +68,8 @@ class ClaudeUpdate(unittest.TestCase):
             (agent.tempfile, 'TemporaryDirectory', lambda prefix=None, dir=None: real_temporary(prefix=prefix, dir=self.folder)),
             (agent.shutil, 'disk_usage', lambda path: type('U', (), {'free': self.free})()),
         ]:
-            self.enterContext(patch.object(target, name, value))
-        self.enterContext(patch('urllib.request.OpenerDirector.open', fetch))
+            stack.enter_context(patch.object(target, name, value))
+        stack.enter_context(patch('urllib.request.OpenerDirector.open', fetch))
 
     def have(self, *releases):
         """装好这些版本，当前用最后一个。"""

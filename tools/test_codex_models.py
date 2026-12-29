@@ -2,9 +2,11 @@
 运行：python3 -I tools/test_codex_models.py"""
 import importlib.util
 import json
+import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,23 +28,36 @@ def done(stdout='', code=0):
 
 class CodexModels(unittest.TestCase):
     def setUp(self):
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.app = folder / 'cloudcli'
         (self.app / 'node_modules/@cloudcli-ai/cloudcli').mkdir(parents=True)
         (folder / 'node/bin').mkdir(parents=True)
-        (folder / 'node/bin/node').write_text('')
+        # 维护模块同时检查 SDK、命令行启动器和平台程序。只在临时目录模拟这三者。
+        node = folder / 'node/bin/node'
+        node.write_text('#!/bin/sh\n[ -f "$1" ] && [ "$2" = "--version" ] || exit 1\necho "codex-cli 0.177.3"\n')
+        node.chmod(0o755)
+        launcher = self.app / 'node_modules/@openai/codex/bin/codex.js'
+        launcher.parent.mkdir(parents=True)
+        launcher.touch()
+        stack.enter_context(patch.object(agent, 'CODEX_LAUNCHER', launcher))
+        suffix = {'x86_64': 'linux-x64', 'aarch64': 'linux-arm64'}[os.uname().machine]
+        self.binary = self.app / f'node_modules/@openai/codex-{suffix}/vendor' / agent.CODEX_TRIPLES[suffix] / 'bin/codex'
+        self.binary.parent.mkdir(parents=True)
+        self.binary.touch()
         self.state = folder / 'state'
         self.state.mkdir()
         for name, value in [('STATE', self.state), ('CODEX_STATE', self.state / 'codex-models.json'), ('CODEX_BACKUPS', self.state / 'backups'),
                             ('CLOUD_APP', self.app), ('NODE_ROOT', folder / 'node'), ('CODEX_COMMAND', folder / 'codex')]:
-            self.enterContext(patch.object(agent, name, value))
-        self.enterContext(patch.object(agent, 'log', lambda message: self.lines.append(message)))
+            stack.enter_context(patch.object(agent, name, value))
+        stack.enter_context(patch.object(agent, 'log', lambda message: self.lines.append(message)))
         self.lines = []
         self.versions = {'@openai/codex': '0.177.3', '@openai/codex-sdk': '0.177.3', '@cloudcli-ai/cloudcli': '1.37.7'}
-        self.enterContext(patch.object(agent, 'package_version', lambda name: self.versions.get(name, '')))
+        stack.enter_context(patch.object(agent, 'package_version', lambda name: self.versions.get(name, '')))
         self.latest = '0.177.3'
-        self.enterContext(patch.object(agent, 'npm_latest', lambda name: {'version': self.latest, 'dependencies': {'@openai/codex': self.latest}}))
-        self.restart = self.enterContext(patch.object(agent, 'restart_cloud'))
+        stack.enter_context(patch.object(agent, 'npm_latest', lambda name: {'version': self.latest, 'dependencies': {'@openai/codex': self.latest}}))
+        self.restart = stack.enter_context(patch.object(agent, 'restart_cloud'))
         self.written = []
 
         def work_user(args, stdin=None, timeout=180):
@@ -52,7 +67,7 @@ class CodexModels(unittest.TestCase):
             return done(json.dumps({'added': [], 'updated': [], 'removed': [], 'kept': []}))
 
         self.listing = MODELS
-        self.enterContext(patch.object(agent, 'as_work_user', work_user))
+        stack.enter_context(patch.object(agent, 'as_work_user', work_user))
 
     def test_up_to_date_only_refreshes_models(self):
         with patch.object(agent, 'codex_probe', return_value=(PROBE, '')), patch.object(agent, 'upgrade_codex') as upgrade:
@@ -74,11 +89,20 @@ class CodexModels(unittest.TestCase):
         self.assertEqual(upgrade.call_args.args[:2], ('0.178.0', '0.178.0'))
         self.restart.assert_called_once()
 
-    def test_broken_install_is_reinstalled(self):
-        with patch.object(agent, 'codex_probe', return_value=(None, '缺少 Codex 平台程序')), patch.object(agent, 'upgrade_codex') as upgrade:
+    def test_same_version_is_repaired_without_restarting_cloudcli(self):
+        with patch.object(agent, 'codex_probe', return_value=(None, '平台程序无法运行')), patch.object(agent, 'upgrade_codex') as upgrade:
             agent.setup_codex_models({})
         upgrade.assert_called_once()
-        self.restart.assert_called_once()
+        self.restart.assert_not_called()
+
+    def test_missing_platform_requires_install_before_refresh(self):
+        self.binary.unlink()
+        with patch.object(agent, 'codex_probe', return_value=(None, '缺少 Codex 平台程序')), patch.object(agent, 'upgrade_codex') as upgrade:
+            with self.assertRaisesRegex(RuntimeError, '安装 Codex'):
+                agent.setup_codex_models({})
+        upgrade.assert_not_called()
+        self.restart.assert_not_called()
+        self.assertEqual(self.written, [])
 
     def test_not_logged_in_leaves_models_alone(self):
         self.listing = {'login': False}
@@ -88,15 +112,16 @@ class CodexModels(unittest.TestCase):
         self.assertEqual(self.written, [])
         self.assertFalse((self.state / 'codex-models.json').exists())
 
-    def test_not_logged_in_during_full_deploy_is_not_a_failure(self):
+    def test_upgrade_still_requires_login_before_writing_models(self):
         self.listing = {'login': False}
         self.latest = '0.178.0'
         with patch.object(agent, 'codex_probe', return_value=(PROBE, '')), patch.object(agent, 'upgrade_codex') as upgrade:
-            agent.setup_codex_models({'deferLogin': True})
+            with self.assertRaisesRegex(RuntimeError, 'codex login'):
+                agent.setup_codex_models({'deferLogin': True})
         upgrade.assert_called_once()
+        self.restart.assert_called_once()
         self.assertEqual(self.written, [])
         self.assertFalse((self.state / 'codex-models.json').exists())
-        self.assertTrue(any('codex login' in line for line in self.lines))
 
     def test_failed_upgrade_restores_package_files(self):
         original = {'dependencies': {'@cloudcli-ai/cloudcli': '^1.37.7', '@openai/codex-linux-x64': 'npm:@openai/codex@0.156.1-linux-x64'}}
