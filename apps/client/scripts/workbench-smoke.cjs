@@ -50,7 +50,20 @@ async function main() {
             'api:sessionProvider':'codex','api:models':[{value:'gpt-fixture',label:'Fixture',effort:{default:'high',values:[{value:'low'},{value:'high'},{value:'persistent'}]}}],
             'api:history':{messages:[{id:'reply',kind:'text',role:'assistant',content:${JSON.stringify(reply)},timestamp:'2026-01-01T00:00:00Z'}],total:1,hasMore:false,tokenUsage:{used:2300,total:128000}},'api:skills':[{name:'verify',id:'one',enabled:true,canToggle:true,description:'fixture'}],
           };
-          for (const [channel,value] of Object.entries(replies)) ipcMain.handle(channel,()=>value);
+          globalThis.traces = {watch:[],unwatch:[],history:[]};
+          for(const action of ['watch','unwatch']) ipcMain.on('chat:'+action,(_,id)=>globalThis.traces[action].push(id));
+          for (const [channel,value] of Object.entries(replies)) ipcMain.handle(channel,(_,id) => {
+            if(!globalThis.switching) return value;
+            if(channel==='api:projects' && globalThis.moved) return [];
+            if(channel==='api:running') return project.sessions.slice(0,3).map(s=>({sessionId:s.id,projectId:'p',tasks:[],background:false}));
+            if(channel!=='api:history') return value;
+            globalThis.traces.history.push(id);
+            if(id!=='cx-12345678') return value;
+            const records=Array.from({length:80},(_,i)=>({kind:'text',role:'assistant',id:String(i),content:'History row '+i}));
+            const result={messages:records,total:80,hasMore:false};
+            if(globalThis.released) return result;
+            return new Promise(resolve=>{globalThis.release=()=>{globalThis.released=true;resolve(result);};});
+          });
           globalThis.sent = [];
           ipcMain.handle('chat:send', (_,sessionId,content,options,key) => {
             const id = 'send-' + globalThis.sent.push({sessionId,content,options,key});
@@ -98,6 +111,84 @@ async function main() {
       assert.ok(metrics.chat>=330 && metrics.overlap<=1 && metrics.overflow<=1 &&
         Math.abs(metrics.gap)<2 && !metrics.clipped && metrics.aligned,JSON.stringify(metrics));
     };
+    const switchTest = async () => {
+      await app.evaluate(({BrowserWindow})=>{
+        globalThis.switching=true;
+        globalThis.traces={watch:[],unwatch:[],history:[]};
+        BrowserWindow.getAllWindows()[0].webContents.send('conn:state',{
+          status:'connected',keyId:'switch',attempts:0,outbox:0,nativeControls:true,
+          policy:{native:true,host:true,files:true,codexWorkspaceOnly:true,projectSkills:true}});
+      });
+      await page.waitForFunction(()=>!document.querySelector('.composer'));
+      const show = name => page.locator('.session-row').filter({hasText:name}).first().evaluate(el=>el.click());
+      const chunks = (id,count) => app.evaluate(({BrowserWindow},[sessionId,n])=>{
+        const win=BrowserWindow.getAllWindows()[0];
+        for(let i=0;i<n;i++)win.webContents.send('chat:frame',{sessionId,kind:'stream_delta',content:'x'});
+      },[id,count]);
+      const A='cx-12345678', B='claude-test', C='agy-test';
+      await show('Offline chat');
+      await button('推理与上下文').waitFor();
+      const prompt = page.locator('.composer textarea').first();
+      await prompt.fill('A 的草稿');
+      await page.clock.install();
+      await chunks(A,100);
+      await page.clock.runFor(1600);
+      await page.waitForFunction(()=>document.querySelector('.streaming-caret')?.innerText.trim().length===100);
+      await app.evaluate(()=>globalThis.release());
+      await page.getByText('History row 79',{exact:true}).waitFor();
+      await page.clock.runFor(120);
+      const afterLatePage=await page.locator('.streaming-caret').allTextContents();
+      console.log('100 chunks after delayed history',afterLatePage.join('').trim().length);
+      await page.locator('.load-older button').evaluate(el=>el.click());
+      await page.getByText('History row 0',{exact:true}).waitFor();
+      const scroll=page.locator('.chat-scroll');
+      await scroll.evaluate(el=>{el.scrollTop=431;el.dispatchEvent(new Event('scroll'));});
+      const before=await scroll.evaluate(el=>el.scrollTop);
+      await show('Claude sample');
+      await prompt.fill('B 的草稿');
+      await chunks(B,3);
+      await show('Antigravity sample');
+      await chunks(C,4);
+      await chunks(A,20);
+      const start=Date.now();
+      await show('Offline chat');
+      await button('推理与上下文').waitFor();
+      const elapsed=Date.now()-start;
+      const log=await app.evaluate(()=>globalThis.traces);
+      const result={afterLatePage:afterLatePage.join('').trim().length,
+        returned:(await page.locator('.streaming-caret').allTextContents()).join('').trim().length,
+        draft:await prompt.inputValue(),rows:await page.getByText('History row 0',{exact:true}).count(),
+        top:await scroll.evaluate(el=>el.scrollTop),before,reads:log.history.filter(x=>x===A).length,elapsed};
+      console.log('A → B → C → A',JSON.stringify(result));
+      assert.equal(result.afterLatePage,100);
+      assert.equal(result.returned,120);
+      assert.equal(result.draft,'A 的草稿');
+      assert.equal(result.rows,1);
+      assert.ok(before>0 && Math.abs(result.top-before)<3);
+      assert.equal(result.reads,1);
+      for(const id of [A,B,C]) assert.equal(log.watch.filter(x=>x===id).length,1);
+      await show('Claude sample');
+      assert.equal(await prompt.inputValue(),'B 的草稿');
+      await app.evaluate(({BrowserWindow})=>{
+        const win=BrowserWindow.getAllWindows()[0];
+        const state={keyId:'switch',nativeControls:true,attempts:0,outbox:0,
+          policy:{native:true,host:true,files:true,codexWorkspaceOnly:true,projectSkills:true}};
+        win.webContents.send('conn:state',{...state,status:'reconnecting'});
+        globalThis.moved=true;
+        setTimeout(()=>win.webContents.send('conn:state',{...state,status:'connected'}),50);
+      });
+      await page.locator('.session-row').first().waitFor({state:'detached'});
+      assert.equal(await prompt.count(),0);
+      assert.equal(await page.locator('.streaming-caret').count(),0);
+      console.log('PASS same-key project transfer while offline');
+      console.log('PASS three running sessions, late history, draft, scroll and subscription reuse');
+    };
+    if(process.argv.includes('--switch-only')) {
+      await page.locator('.session-row').first().waitFor();
+      await switchTest();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     await page.locator('.session-row').first().click();
     await button('新对话').click();
     await page.getByText('Codex 原生 · VPS',{exact:true}).first().waitFor();
@@ -233,6 +324,8 @@ async function main() {
       await page.locator('.sidebar').waitFor();
     }
     console.log('PASS 900–1360px split view, themes, search drawer, local Git, native and compatible Codex, Claude, Antigravity');
+    await resize(1280);
+    await switchTest();
     assert.deepEqual(errors,[]);
     console.log('PASS built desktop, quote, project skill to draft, real file IPC, CodeMirror edit and save');
   } catch(e) {

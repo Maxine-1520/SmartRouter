@@ -1199,6 +1199,71 @@ describe('gateway', () => {
     }
   }, 20_000);
 
+  it('unsubscribes a single WSS peer, checks the native run on resume and resets unverified CloudCLI cursors', async () => {
+    const secret = 'R'.repeat(43);
+    const { id } = gateway.state.issue(digestOf(secret), 'resume');
+    const { projectId } = (await api(secret, 'POST', '/v1/projects', { name: 'resume' })).body.project;
+    gateway.manage({ op: 'keys.update', id, policy: { host: false, codexWorkspaceOnly: true, files: false, native: true } });
+    const { sessionId } = (await api(secret, 'POST', '/v1/codex/sessions', { projectId })).body;
+    const cloud = (await api(secret, 'POST', '/v1/sessions', { projectId })).body.sessionId;
+    const writer = await client(secret, true);
+    const peer = await client(secret, true);
+    const send = (f: Frame) => peer.ws.send(JSON.stringify(f));
+    const unsubscribe = async (target: string) => {
+      peer.frames.length = 0;
+      send({ type: 'chat.unsubscribe', sessionId: target });
+      send({ type: 'cf.ping' }); // 入站按顺序处理，以 pong 确认撤订已完成
+      await peer.next(f => f.kind === 'cf_pong');
+      expect(peer.frames.some(f => f.kind === 'protocol_error')).toBe(false);
+      peer.frames.length = 0;
+    };
+    try {
+      expect(await peer.next(f => f.kind === 'cf_hello')).toMatchObject({ streamResume: true });
+      await writer.next(f => f.kind === 'cf_hello');
+      send({ type: 'chat.subscribe', sessions: [{ sessionId, lastSeq: 0 }] });
+      await peer.next(f => f.kind === 'chat_subscribed' && !f.isProcessing);
+      await unsubscribe(sessionId);
+      writer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content: 'hold', clientMessageId: 'resume-native' }));
+      const { runId } = await writer.next(f => f.kind === 'cf_codex_access');
+      expect(runId).toEqual(expect.any(String));
+      await writer.next(f => f.kind === 'cf_codex_turn');
+      await peer.next(f => f.kind === 'session_upserted' && f.sessionId === sessionId);
+      expect(peer.frames.some(f => f.seq)).toBe(false);
+
+      send({ type: 'chat.subscribe', sessions: [{ sessionId, runId, lastSeq: 1 }, { sessionId, lastSeq: 0 }] });
+      send({ type: 'cf.ping' });
+      await peer.next(f => f.kind === 'cf_pong');
+      expect(peer.frames.filter(f => f.kind === 'chat_subscribed')).toMatchObject([{ isProcessing: true, runId }]);
+      expect(peer.frames.filter(f => f.seq)).toMatchObject([{ seq: 2, runId, role: 'user' }]);
+      send({ type: 'chat.subscribe', sessions: [{ sessionId, runId: 'previous', lastSeq: 1 }] });
+      expect(await peer.next(f => f.seq === 1)).toMatchObject({ runId });
+      writer.ws.send(JSON.stringify({ type: 'chat.abort', sessionId }));
+      expect(await peer.next(f => f.kind === 'complete')).toMatchObject({ runId, aborted: true });
+
+      running.add(cloud);
+      runEvents.set(cloud, [{ kind: 'stream_delta', sessionId: cloud, runId: 'upstream', seq: 1, content: 'start' }]);
+      send({ type: 'chat.subscribe', sessions: [{ sessionId: cloud, runId, lastSeq: 100 }] });
+      expect((await peer.next(f => f.sessionId === cloud && f.seq === 1)).runId).toBeUndefined();
+      await unsubscribe(cloud);
+      for (const socket of upstreamSockets) {
+        socket.send(JSON.stringify({ kind: 'stream_delta', sessionId: cloud, seq: 2, content: 'hidden' }));
+        socket.send(JSON.stringify({ kind: 'permission_request', sessionId: cloud, requestId: 'hidden' }));
+        socket.send(JSON.stringify({ kind: 'session_upserted', sessionId: cloud, marker: 'end' }));
+      }
+      await peer.next(f => f.marker === 'end');
+      expect(peer.frames.filter(f => f.sessionId === cloud).map(f => f.kind)).toEqual(['session_upserted']);
+      send({ type: 'chat.permission-response', sessionId: cloud, requestId: 'hidden', allow: true });
+      await peer.next(f => f.code === 'UNKNOWN_REQUEST');
+    } finally {
+      running.delete(cloud);
+      runEvents.delete(cloud);
+      writer.ws.close();
+      peer.ws.close();
+      gateway.manage({ op: 'keys.update', id, revoked: true });
+      gateway.manage({ op: 'keys.delete', id });
+    }
+  }, 15_000);
+
   it('drives native sessions without CloudCLI turns, bounds approvals and handles reconnect, steer, fork and stop', async () => {
     const secret = 'v'.repeat(43);
     const { id } = gateway.state.issue(digestOf(secret), 'native');

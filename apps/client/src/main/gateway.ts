@@ -5,6 +5,7 @@ import { connect, type Socket } from 'node:net';
 import { gunzip } from 'node:zlib';
 import WebSocket from 'ws';
 import type { ConnState, Frame, SendOptions } from '../shared/types';
+import { SessionSubscriptions } from '../shared/session-subscriptions';
 import { ConnectionPolicy, executionChanged, interruptedOnReconnect, interruptedSend, POLICY_MISMATCH } from '../shared/key-policy';
 import { RaceAgent, raceTls, type RaceTarget } from './race';
 import { LETSENCRYPT_ROOTS } from './roots';
@@ -38,7 +39,7 @@ interface Outgoing {
  * 与一台网关的全部通信。可靠性要点：
  * - TLS 只信任 Let's Encrypt 的根证书，并核对证书写的正是 Key 里的 IP；
  * - 建立连接时迟迟不通就同时再试一条，先通的先用（见 race.ts），少受丢包影响；
- * - WebSocket 断线后自动重连（指数退避），重连后按每个会话的 lastSeq 重新订阅，由 CloudCLI 补发；
+ * - WebSocket 断线后自动重连（指数退避），重连后按会话和轮次续传，旧网关或无法确认轮次的上游从头补发；
  * - 发出的消息在得到网关确认（已派发/排队/重复）之前留在发件箱，重连后原样重发，网关按消息 ID 去重；
  * - 应用层心跳：20 秒无任何数据就发探测，45 秒无响应主动断开重连，识别丢包造成的半开连接。
  */
@@ -51,8 +52,8 @@ export class GatewayClient extends EventEmitter {
   private retryTimer: NodeJS.Timeout | undefined;
   private watchdog: NodeJS.Timeout | undefined;
   private lastTraffic = 0;
-  /** 正在关注的会话 → 已收到的最大序号 */
-  private readonly watched = new Map<string, number>();
+  /** 关注中的会话及各轮最后连续收到的序号 */
+  private readonly watched = new SessionSubscriptions(frame => this.raw(frame), frame => this.emit('frame', frame));
   private readonly outbox = new Map<string, Outgoing>();
   /** 本机 sshd 端口；登记成功后才接受网关的回连数据流 */
   private hostPort: number | undefined;
@@ -80,7 +81,7 @@ export class GatewayClient extends EventEmitter {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, nativeControls: this.nativeControls, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
@@ -342,6 +343,9 @@ export class GatewayClient extends EventEmitter {
   }
 
   private onFrame(frame: Frame) {
+    // 握手前只接受身份应答和连接级错误，不能用未验证来源的帧更新缓存或确认发件箱。
+    if (this.status !== 'connected' && frame.kind !== 'cf_hello' &&
+        !(frame.kind === 'protocol_error' && frame.sessionId == null && frame.clientMessageId == null)) return;
     if (frame.kind === 'cf_hello' || frame.kind === 'cf_policy') {
       const previous = this.permissions.current;
       if (!this.permissions.accept(frame, this.ticket.id, this.surface === 'vscode')) return this.stop(POLICY_MISMATCH);
@@ -367,8 +371,9 @@ export class GatewayClient extends EventEmitter {
       this.attempts = 0;
       // 重连后也应立即收回已撤销的文件浏览和本机控制权限。
       if (frame.policy) this.emit('frame', { kind: 'cf_policy', policy: frame.policy });
+      this.watched.open(frame.streamResume === true);
       this.setStatus('connected');
-      this.resubscribe();
+      this.watched.resubscribe();
       for (const item of this.outbox.values()) this.raw(item.frame);
       // 每次（重）连都重新登记本机远程控制：由主进程确认 sshd 就绪后调用 registerHost
       if (this.surface === 'desktop' && this.permissions.current?.host !== false) {
@@ -387,12 +392,7 @@ export class GatewayClient extends EventEmitter {
       if (this.outbox.delete(ack)) this.emit('state', this.state());
     }
     const sessionId = typeof frame.sessionId === 'string' ? frame.sessionId : undefined;
-    // 记下这个会话收到的最新序号，重连后从它之后补发。每一轮的序号从 1 重新开始（别的设备发起的新一轮也会推过来），
-    // 所以直接取最新一条的序号，不取历史最大值；这一轮已结束时清零，下一轮从头补发。
-    if (sessionId && this.watched.has(sessionId)) {
-      if (frame.kind === 'complete' || (frame.kind === 'chat_subscribed' && !frame.isProcessing)) this.watched.set(sessionId, 0);
-      else if (typeof frame.seq === 'number') this.watched.set(sessionId, frame.seq);
-    }
+    if (!this.watched.accept(frame)) return;
     if (frame.kind === 'cf_pong') return;
     // 插话没赶上这一轮：网关请本机把它作为下一条普通消息发出（沿用该会话上次的选项）
     if (frame.kind === 'cf_interject_fallback' && sessionId && typeof frame.content === 'string' && frame.content.trim()) {
@@ -457,19 +457,13 @@ export class GatewayClient extends EventEmitter {
     return true;
   }
 
-  private resubscribe() {
-    if (!this.watched.size) return;
-    this.raw({ type: 'chat.subscribe', sessions: [...this.watched].map(([sessionId, lastSeq]) => ({ sessionId, lastSeq })) });
-  }
-
-  /** 关注会话：立即订阅（获取是否运行中、待审批项），重连后自动重新订阅。 */
   watch(sessionId: string) {
-    if (!this.watched.has(sessionId)) this.watched.set(sessionId, 0);
-    this.raw({ type: 'chat.subscribe', sessions: [{ sessionId, lastSeq: this.watched.get(sessionId) }] });
+    // VS Code 的手动刷新按钮还会通过 watch 请求最新审批快照。
+    this.watched.watch(sessionId, this.surface === 'vscode');
   }
 
   unwatch(sessionId: string) {
-    this.watched.delete(sessionId);
+    this.watched.unwatch(sessionId);
   }
 
   send(sessionId: string, content: string, options: SendOptions, followUpKey?: string): string {
@@ -478,7 +472,7 @@ export class GatewayClient extends EventEmitter {
     const clientMessageId = randomUUID();
     const frame: Frame = { type: 'chat.send', sessionId, content, options, clientMessageId };
     const stored = followUpKey === undefined ? frame : { ...frame, followUp: true };
-    this.watch(sessionId);
+    this.watched.watch(sessionId);
     if (!this.raw(frame) && followUpKey !== undefined) throw new Error('连接已断开，后续消息已暂停');
     this.outbox.set(clientMessageId, { clientMessageId, frame: stored });
     this.emit('state', this.state());
@@ -490,7 +484,7 @@ export class GatewayClient extends EventEmitter {
     const clientMessageId = randomUUID();
     const frame: Frame = { type: 'cf.sendNow', sessionId, content, options, clientMessageId };
     this.outbox.set(clientMessageId, { clientMessageId, frame });
-    this.watch(sessionId);
+    this.watched.watch(sessionId);
     this.raw(frame);
     this.emit('state', this.state());
     return clientMessageId;

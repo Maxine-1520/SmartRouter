@@ -1,0 +1,285 @@
+import { describe, expect, it, vi } from 'vitest';
+import { SessionCache } from '../src/shared/chat-sessions';
+import type { Frame, HistoryPage, RunningSession } from '../src/shared/types';
+
+const page = (...messages: Frame[]): HistoryPage => ({ messages, hasMore: false, total: messages.length });
+const text = (id: string, content = id) => ({ kind: 'text', role: 'assistant', id, content });
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const result = new Promise<T>(r => { resolve = r; });
+  return { result, resolve };
+}
+
+function fixture(limits?: ConstructorParameters<typeof SessionCache>[3]) {
+  const api = {
+    history: vi.fn(async (_id: string, _page?: unknown) => page()),
+    interjections: vi.fn(async () => []),
+    running: vi.fn(async (): Promise<RunningSession[]> => []),
+  };
+  const chat = { watch: vi.fn(), unwatch: vi.fn() };
+  const notice = vi.fn(), changed = vi.fn();
+  const cache = new SessionCache({ api, chat }, notice, changed, limits);
+  cache.setOnline(true);
+  return { cache, chat, api, notice, changed };
+}
+
+describe('跨视图会话状态', () => {
+  it('100 + 后台 20，A → B → C → A 的晚到空页不覆盖输出、工具和审批', async () => {
+    const { cache, chat, api } = fixture();
+    api.running.mockResolvedValue(['A', 'B', 'C'].map(sessionId => ({ sessionId, projectId: 'p', tasks: [], background: false })));
+    await cache.running();
+    const a = cache.get('p', 'A');
+    const delayed = pending<HistoryPage>();
+    api.history.mockReturnValueOnce(delayed.result);
+    const close = cache.open(a);
+    a.setDraft('稍后再发');
+    a.reading = { stick: false, top: 370, id: 'x', offset: -3 };
+    const emit = (frame: Frame) => cache.frame({ sessionId: 'A', ...frame });
+    emit({ kind: 'tool_use', id: 'x', toolId: 't' });
+    for (let i = 0; i < 100; i++) emit({ kind: 'stream_delta', content: 'a' });
+    close();
+    cache.open(cache.get('p', 'B'))();
+    cache.open(cache.get('p', 'C'))();
+    emit({ kind: 'permission_request', requestId: 'p1' });
+    emit({ kind: 'permission_request', requestId: 'p1' });
+    for (let i = 0; i < 20; i++) emit({ kind: 'stream_delta', content: 'b' });
+    emit({ kind: 'tool_result', toolId: 't', content: '成功' });
+    delayed.resolve(page());
+    await tick();
+    cache.open(cache.get('p', 'A'));
+    const s = a.snapshot();
+    expect(s.chat.streaming).toBe('a'.repeat(100) + 'b'.repeat(20));
+    expect(s.chat.items).toMatchObject([{ id: 'x', result: { content: '成功' } }]);
+    expect(s.chat.permissions).toHaveLength(1);
+    expect(s.draft).toBe('稍后再发');
+    expect(a.reading.offset).toBe(-3);
+    expect(chat.watch.mock.calls).toEqual([['A'], ['B'], ['C']]);
+    expect(chat.unwatch).not.toHaveBeenCalled();
+    expect(api.history.mock.calls.map(c => c[0])).toEqual(['A', 'B', 'C']);
+    emit({ kind: 'history_truncated', resetStream: true });
+    expect(a.snapshot().chat).toMatchObject({ streaming: '', permissions: [] });
+  });
+
+  it('用户消息正式 ID 接替乐观 ID，后台完成时从最新历史对齐，旧响应不能覆盖', async () => {
+    const { cache, api, changed } = fixture();
+    const a = cache.get('p', 'A');
+    const late = pending<HistoryPage>();
+    api.history.mockReturnValueOnce(late.result);
+    const close = cache.open(a);
+    a.dispatch({ type: 'user', id: 'temp', text: 'Hi' });
+    const sent = { kind: 'text', id: 'real', content: 'Hi', role: 'user' };
+    a.frame(sent);
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 'real', pending: false }]);
+    a.frame({ kind: 'stream_delta', content: 'abc' });
+    api.history.mockResolvedValueOnce(page(sent, text('answer')));
+    close();
+    a.frame({ kind: 'complete' });
+    await tick();
+    late.resolve(page(text('stale')));
+    await tick();
+    expect(a.snapshot().chat.items.map(i => i.id)).toEqual(['real', 'answer']);
+    expect(a.snapshot().chat).toMatchObject({ streaming: '', running: false });
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('重连先淘汰旧请求，后台已结束时补历史，取消的排队草稿只放回一次', async () => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    const late = pending<HistoryPage>();
+    api.history.mockReturnValueOnce(late.result);
+    const close = cache.open(a);
+    a.frame({ kind: 'stream_delta', content: 'abc' });
+    close();
+    cache.setOnline(false);
+    late.resolve(page(text('过期')));
+    cache.setOnline(true);
+    api.history.mockResolvedValueOnce(page(text('ok')));
+    a.frame({ kind: 'chat_subscribed', isProcessing: false });
+    await tick();
+    expect(a.snapshot().chat).toMatchObject({ streaming: '', items: [{ id: 'ok' }] });
+    a.setDraft('草稿');
+    a.remember('q', '被取消');
+    a.frame({ kind: 'cf_queued', clientMessageId: 'q', content: '被取消' });
+    for (let n = 0; n < 2; n++) a.frame({ kind: 'cf_canceled', clientMessageId: 'q', restore: true, content: '被取消' });
+    expect(a.snapshot().draft).toBe('被取消\n\n草稿');
+    expect(a.snapshot().chat.items).toHaveLength(1);
+  });
+
+  it('不同归属不共用缓存，删除后旧页、旧 IPC 和旧运行清单均不能复活', async () => {
+    const { cache, api, chat } = fixture();
+    const stale = pending<RunningSession[]>();
+    api.running.mockReturnValueOnce(stale.result);
+    const running = cache.running();
+    const old = cache.get('p', 'A');
+    cache.open(old);
+    old.setDraft('绝密');
+    const other = cache.get('p2', 'A');
+    expect(old.disposed).toBe(true);
+    expect(other.snapshot().draft).toBe('');
+    cache.remove(() => true);
+    stale.resolve([{ sessionId: 'A', projectId: 'p', tasks: [], background: false }]);
+    await running;
+    old.setDraft('晚到');
+    expect(old.snapshot().draft).toBe('');
+    expect(chat.watch).toHaveBeenCalledTimes(1);
+    expect(chat.unwatch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ bytes: 1, records: 100, idle: 8 }, { bytes: 10000, records: 0, idle: 8 }, { bytes: 10000, records: 100, idle: 0 }])(
+    '限制空闲历史，不回收运行态和草稿 %j', async limits => {
+      const { cache, chat, api } = fixture(limits);
+      api.history.mockResolvedValue(page(text('hello')));
+      const a = cache.get('p', 'A'), b = cache.get('p', 'B');
+      const close = cache.open(a);
+      a.setDraft('保留');
+      a.reading = { stick: false, top: 35 };
+      await tick();
+      close();
+      const leave = cache.open(b);
+      b.frame({ kind: 'stream_delta', content: '运行' });
+      await tick();
+      leave();
+      expect(chat.unwatch.mock.calls).toEqual([['A']]);
+      expect(a.snapshot()).toMatchObject({ draft: '保留', rawLength: 0 });
+      expect(a.reading.top).toBe(35);
+      expect(b.snapshot()).toMatchObject({ rawLength: 1, chat: { streaming: '运行' } });
+      cache.open(a);
+      await tick();
+      expect(a.snapshot().rawLength).toBe(1);
+    });
+
+  it.each(['ij-cid', 'legacy-random-id'])('已落盘的插话替换临时记录 %s', async id => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    cache.open(a);
+    await tick();
+    a.frame({ kind: 'cf_dispatched' });
+    a.dispatch({ type: 'user', text: '补充', id: 'cid', interject: true });
+    a.frame({ kind: 'cf_interject_delivered', clientMessageIds: ['cid'] });
+    api.history.mockResolvedValue(page({ role: 'user', kind: 'text', id, content: '补充' }));
+    a.frame({ kind: 'complete' });
+    a.frame({ kind: 'session_upserted' });
+    await tick();
+    expect(a.snapshot().chat.items).toMatchObject([{ id, text: '补充' }]);
+    expect(api.history).toHaveBeenCalledTimes(2);
+  });
+
+  it('先收到工具结果，迟到的历史页再补上工具调用', async () => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    api.history.mockResolvedValueOnce(page({ kind: 'tool_use', id: 't1', toolId: 'call' }));
+    cache.open(a);
+    a.frame({ kind: 'tool_result', id: 'r1', toolId: 'call', toolResult: { content: 'done' } });
+    await tick();
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 't1', result: { content: 'done' } }]);
+  });
+
+  it('同一 Key 离线期间移交项目，复核完整项目列表，只删除无权继续访问的会话', async () => {
+    const { cache, api, chat } = fixture();
+    const a = cache.get('p', 'A'), b = cache.get('q', 'B');
+    cache.open(a)();
+    cache.open(b);
+    a.setDraft('A');
+    b.setDraft('B');
+    cache.setOnline(false);
+    cache.setOnline(true);
+    expect(cache.authorize(new Set(['q']))).toBe(true);
+    api.running.mockResolvedValue([{ sessionId: 'A', projectId: 'p', tasks: [], background: false }]);
+    await cache.running();
+    expect(a.disposed).toBe(true);
+    expect(a.snapshot().draft).toBe('');
+    expect(b.snapshot().draft).toBe('B');
+    expect(chat.unwatch.mock.calls).toEqual([['A']]);
+    expect(chat.watch.mock.calls).toEqual([['A'], ['B']]);
+  });
+
+  it('同文旧消息不能吞掉请求期间新排队的消息', async () => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    api.history.mockResolvedValueOnce(page({ id: 'old', kind: 'text', role: 'user', content: 'yes' }));
+    cache.open(a);
+    a.dispatch({ type: 'user', text: 'yes', id: 'next' });
+    a.frame({ kind: 'cf_queued', position: 2, clientMessageId: 'next', content: 'yes' });
+    await tick();
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 'old' }, { id: 'next', pending: true }]);
+  });
+
+  it('晚到的权限拒绝关闭会话，瞬时网络错误保留草稿', async () => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    const closed = vi.fn();
+    cache.onDenied = closed;
+    cache.open(a);
+    a.setDraft('私人内容');
+    api.history.mockRejectedValueOnce(new Error('网络超时'));
+    await a.reload();
+    expect(a.snapshot().draft).toBe('私人内容');
+    api.history.mockRejectedValueOnce({ status: 403 });
+    await a.reload();
+    expect(a.disposed).toBe(true);
+    expect(a.snapshot().draft).toBe('');
+    expect(closed).toHaveBeenCalledWith('A');
+  });
+
+  it('旧上游思考重放和已落盘思考只展示一份', async () => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    cache.open(a);
+    const emit = () => {
+      for (const content of ['0', '1']) a.frame({ kind: 'thinking', id: 'idea', content });
+    };
+    emit();
+    a.frame({ kind: 'history_truncated', resetStream: true });
+    emit();
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 'idea', text: '01' }]);
+    api.history.mockResolvedValueOnce(page({ kind: 'thinking', id: 'idea', content: '01' }));
+    await a.reload();
+    emit();
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 'idea', text: '01' }]);
+  });
+
+  it('从未打开的后台会话也计入内存预算', async () => {
+    const { cache, api, chat } = fixture({ bytes: 1, records: 1, idle: 20 });
+    api.running.mockResolvedValueOnce([{ sessionId: 'A', projectId: 'p', tasks: [], background: false }]);
+    await cache.running();
+    const a = cache.get('p', 'A');
+    for (let n = 0; n < 15; n++) a.frame(text(String(n), 'a'.repeat(1024)));
+    a.frame({ kind: 'complete' });
+    await cache.running();
+    expect(chat.unwatch).toHaveBeenCalledWith('A');
+    expect(a.snapshot().chat.items).toEqual([]);
+  });
+
+  it.each([5, 50, 60, 80])('已有 %i 条，新增超过 80 条时向前补到已读页，保留阅读锚点', async initial => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    const rows = Array.from({ length: 270 }, (_, i) => text(String(i)));
+    api.history.mockResolvedValueOnce(page(...rows.slice(0, initial)));
+    cache.open(a);
+    await tick();
+    a.reading = { id: String(initial - 4), offset: 28, top: 700, stick: false };
+    for (const end of [270, 190, 110, 30]) {
+      api.history.mockResolvedValueOnce({ messages: rows.slice(Math.max(0, end - 80), end), total: 270, hasMore: end > 80 });
+    }
+    await a.reload();
+    expect(a.snapshot().rawLength).toBe(270);
+    expect(a.snapshot().chat.items.map(i => i.id)).toEqual(rows.map(i => i.id));
+    expect(a.snapshot().chat.items.slice(-a.snapshot().visible).some(i => i.id === a.reading.id)).toBe(true);
+    expect(a.snapshot().older.hasMore).toBe(false);
+  });
+
+  it('发送返回时不清掉后来键入的草稿，协议错误只恢复原发送方', async () => {
+    const { cache } = fixture();
+    const a = cache.get('p', 'A'), b = cache.get('p', 'B');
+    const close = cache.open(a);
+    a.setDraft('新内容');
+    a.sent('已提交');
+    a.remember('id', '已提交');
+    close();
+    cache.open(b);
+    cache.frame({ kind: 'protocol_error', clientMessageId: 'id', code: 'OFFLINE' });
+    expect(a.snapshot().draft).toBe('已提交\n\n新内容');
+    expect(b.snapshot().draft).toBe('');
+  });
+});

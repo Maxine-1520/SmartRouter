@@ -33,6 +33,8 @@ export interface KeyPolicy {
 }
 
 export interface ConnState {
+  /** 已选票据的网关，用于分隔不同服务器上同名 Key 的内存状态。 */
+  origin?: string;
   nativeControls?: boolean;
   policy?: KeyPolicy;
   status: ConnStatus;

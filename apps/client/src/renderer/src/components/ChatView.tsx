@@ -1,8 +1,9 @@
 import { ArrowUpOutlined, BulbOutlined, CameraOutlined, ClockCircleOutlined, CloseOutlined, CompressOutlined, ControlOutlined, CopyOutlined, CommentOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
 import { Alert, App as AntApp, Button, Input, Modal, Select, Spin } from 'antd';
-import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState, type ComponentRef, type ReactNode } from 'react';
-import { formatTime, addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, queueText, type ChatItem, type ChatState, type UserAttachment } from '@shared/chat';
-import type { AppSettings, Attachment, ConnState, Frame, Interjection, ModelOption, Project, Provider, SendOptions } from '@shared/types';
+import { memo, useEffect, useLayoutEffect, useSyncExternalStore, useRef, useState, type ComponentRef, type ReactNode } from 'react';
+import { formatTime, queueText, type ChatItem, type UserAttachment } from '@shared/chat';
+import type { AppSettings, Attachment, ConnState, ModelOption, Project, Provider, SendOptions } from '@shared/types';
+import type { ChatSession } from '@shared/chat-sessions';
 import { CopyMenu } from '../rich/CopyMenu';
 import { AttachmentThumb, rememberThumb } from './AttachmentThumb';
 import { MessageContent, StreamingMarkdown } from '../rich/MessageContent';
@@ -20,20 +21,11 @@ import { CodexControls, useModelContext } from './CodexControls';
 import { reasoningLevels } from '@shared/codex-controls';
 import { CodexSession } from './CodexSession';
 import { canUseNativeFull } from '@shared/key-policy';
-import { nativeAccessLabel, codexAccess, codexPanelFor, compatibleAction, goalConfirmation, type CodexPanel } from '@shared/codex';
+import { codexAccess, codexPanelFor, compatibleAction, goalConfirmation, type CodexPanel } from '@shared/codex';
 
 const cf = window.claudefans;
 const mobile = cf.platform === 'mobile';
 
-type Action =
-  | { type: 'frame'; frame: Frame }
-  /** fresh：这次重读新出现的记录 ID（用来认出已经送到的"发送中"消息） */
-  | { type: 'history'; items: ChatItem[]; tokenUsage?: ChatState['tokenUsage']; fresh?: ReadonlySet<string> }
-  | { type: 'user'; text: string; id: string; attachments?: UserAttachment[]; interject?: boolean }
-  | { type: 'reloading' }
-  | { type: 'background'; tasks: ChatState['background'] }
-  /** 服务器说这一轮已经结束（漏掉了"完成"事件时自我校正） */
-  | { type: 'settle'; background: ChatState['background'] };
 type Pending = Attachment & { preview?: string };
 
 /** 发出的附件在气泡里的样子；图片记下本地预览，换成对话记录里的同一张图时直接用，不必再向网关要 */
@@ -43,32 +35,6 @@ function bubbleAttachments(list: Pending[]): UserAttachment[] {
     return { name: a.name, kind: a.kind, preview: a.preview, ...(a.kind === 'image' ? { path: a.path } : {}) };
   });
 }
-
-function reducer(state: ChatState, action: Action): ChatState {
-  switch (action.type) {
-    case 'frame':
-      return applyFrame(state, action.frame);
-    case 'history':
-      // 保留本地仍在发送中的消息（服务器历史里还没有）
-      return { ...state, items: [...action.items, ...keepPending(state.items, action.items, action.fresh ?? new Set())], streaming: '', needsReload: false, tokenUsage: action.tokenUsage ?? state.tokenUsage };
-    case 'user':
-      return addUserMessage(state, action.text, action.id, action.attachments, action.interject);
-    case 'background':
-      return { ...state, background: action.tasks };
-    case 'settle':
-      return { ...state, running: false, streaming: '', queuePosition: null, permissions: [], background: action.background, needsReload: true };
-    case 'reloading':
-      return { ...state, needsReload: false };
-  }
-}
-
-/**
- * 每次从服务器读取的记录条数（CloudCLI 的一条可能是一段回复、一次工具调用或其结果）。
- * 一次只渲染 60 条，多读的部分只是留着往前翻：取 80 条，比原来的 150 条少传一半，往前翻时再按需读取。
- */
-const PAGE = 80;
-/** 一次渲染的消息条数（照 smarttree：只渲染最近的一段，"加载更早的消息"再往前加） */
-const WINDOW = 60;
 
 // v3：默认 Opus · 推理强度 high · 完全放行
 const PREFS_KEY = 'claudefans.composer.v3';
@@ -105,7 +71,7 @@ const MODES: Array<{ value: NonNullable<SendOptions['permissionMode']>; label: s
   { value: 'plan', label: '计划模式' },
 ];
 
-type ChatProps = { localChanges?: ReactNode; followUps: Map<string, FollowUpQueue>; sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
+type ChatProps = { session: ChatSession; localChanges?: ReactNode; followUps: Map<string, FollowUpQueue>; sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
 
 /** 先弄清这段对话是 Claude、Codex 还是 Antigravity（对话列表里有就直接用，没有再问网关），再显示对话 */
 export function ChatView(props: ChatProps) {
@@ -129,25 +95,21 @@ export function ChatView(props: ChatProps) {
   return <ChatBody key={provider} {...props} provider={provider} />;
 }
 
-function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
+function ChatBody({ session, localChanges, followUps, sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
   const { message, modal } = AntApp.useApp();
   const codex = provider === 'codex';
   const native = codex && sessionId.startsWith('cx-');
-  const [access, setAccess] = useState('');
-  const [patch, setPatch] = useState('');
+  const { chat: state, loading, draft, attachments, uploading, rawLength, visible, older, loadingOlder, steps, patch, access } =
+    useSyncExternalStore(session.subscribe, session.snapshot);
+  const { setDraft, setAttachments, setUploading, remember, dispatch } = session;
+  useLayoutEffect(() => session.owner.open(session), [session]);
   const [showPatch, setShowPatch] = useState(false);
-  useEffect(() => {
-    if (!conn.policy?.files) { setPatch(''); setShowPatch(false); }
-  }, [conn.policy?.files]);
-  const [steps, setSteps] = useState<Array<{ step: string; status: string }>>([]);
+  useEffect(() => setShowPatch(false), [patch, conn.policy?.files]);
   const agy = provider === 'agy';
   /** 不是 Claude：模型表来自对应的 CLI（/compact 只有 Codex 不支持） */
   const other = provider !== 'claude';
-  const [state, dispatch] = useReducer(reducer, undefined, emptyChat);
   const [focus, toggleFocus] = useFocusMode();
-  const [loading, setLoading] = useState(true);
   const composerInput = useRef<ComponentRef<typeof Input.TextArea>>(null);
-  const [draft, setDraft] = useState('');
   useEffect(() => {
     const compose = (event: Event) => {
       const text = (event as CustomEvent).detail?.text;
@@ -183,11 +145,9 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
   const [panel, setPanel] = useState<CodexPanel>();
   const control = codex && !native ? compatibleAction(draft) : undefined;
   const localCommand = control ? 'goal' : codexPanelFor(provider, draft);
-  const [attachments, setAttachments] = useState<Pending[]>([]);
-  const [uploading, setUploading] = useState(0);
   const [dragging, setDragging] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
+  const stick = useRef(session.reading.stick);
   /** 用户最近一次主动往上翻（滚轮、触摸、按键）的时间：翻动过程中不能再被"贴底"拉回去 */
   const upAt = useRef(0);
   const touchY = useRef<number | null>(null);
@@ -199,143 +159,13 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
   const streaming = useSmoothText(state.streaming);
   const schedule = useScheduled(sessionId);
 
-  /** 最近一次收到这个对话实时事件的时间（自我校正时用来避免误判） */
-  const lastFrameAt = useRef(Date.now());
-  /** 已加载的原始记录（服务器上整段记录的最新一截，按时间正序） */
-  const raw = useRef<Frame[]>([]);
-  const interjections = useRef<Interjection[]>([]);
-  /** 服务器上是否还有更早的记录、共有多少条 */
-  const [older, setOlder] = useState<{ hasMore: boolean; total: number }>({ hasMore: false, total: 0 });
-  const [visible, setVisible] = useState(WINDOW);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  /** 往前加载后保持视线位置：记下距底部的距离，渲染后恢复 */
   const anchor = useRef<number | null>(null);
-  const rebuild = (tokenUsage?: ChatState['tokenUsage'], fresh?: ReadonlySet<string>) =>
-    // 插话不在 CloudCLI 的对话记录里：由网关记下，按送达时间插回去
-    dispatch({ type: 'history', items: mergeInterjections(fromHistory(raw.current), interjections.current), tokenUsage, fresh });
-
-  /** 发出但还没被网关接受的消息：被拒（停不下来、排队已满、对话正忙）时放回输入框，不让它悄悄消失 */
-  const outgoing = useRef(new Map<string, { text: string; attachments: Pending[] }>());
-  const remember = (id: string, text: string, files: Pending[] = []) => {
-    const map = outgoing.current;
-    map.set(id, { text, attachments: files });
-    if (map.size > 30) map.delete(map.keys().next().value!);
-  };
-  /** 已放回输入框的（取消通知可能来两次：当时一次、重连后又一次） */
-  const restored = useRef(new Set<string>());
-  /** frame：网关带回的排队消息内容，切换过对话、本机已不记得时用它 */
-  const restore = (id: string, note = '这条消息没有发出去，已放回输入框', frame?: Frame) => {
-    if (restored.current.has(id)) return;
-    const sent = outgoing.current.get(id) ?? (typeof frame?.content === 'string' ? { text: frame.content, attachments: (Array.isArray(frame.attachments) ? frame.attachments : []) as Pending[] } : undefined);
-    if (!sent) return;
-    restored.current.add(id);
-    outgoing.current.delete(id);
-    if (!sent.text && !sent.attachments.length) return;
-    setDraft((d) => (d.trim() ? `${sent.text}\n\n${d}` : sent.text));
-    if (sent.attachments.length) setAttachments((list) => [...sent.attachments, ...list]);
-    message.warning(note);
-  };
-
-  /** 后台任务以网关（CloudCLI 的运行列表）为准校准；实时变化由 task_status 事件推送。 */
-  const syncBackground = async () => {
-    try {
-      const entry = (await cf.api.running()).find((r) => r.sessionId === sessionId);
-      dispatch({ type: 'background', tasks: entry?.tasks ?? [] });
-    } catch {
-      /* 读不到就保留现有显示 */
-    }
-  };
-
-  /** 打开对话或一轮结束：只读最新一页，接到已加载的记录后面。 */
-  const loadHistory = async () => {
-    try {
-      const [page, ij] = await Promise.all([cf.api.history(sessionId, { limit: PAGE, offset: 0 }), cf.api.interjections(sessionId).catch(() => interjections.current)]);
-      const before = new Set(raw.current.map((m) => String(m.id)));
-      const merged = mergeTail(raw.current, page.messages ?? []);
-      raw.current = merged.raw;
-      const fresh = new Set(merged.raw.map((m) => String(m.id)).filter((id) => !before.has(id)));
-      interjections.current = ij;
-      setOlder((o) => ({ hasMore: merged.reset ? Boolean(page.hasMore) : o.hasMore, total: page.total ?? raw.current.length }));
-      rebuild(page.tokenUsage, fresh);
-      void syncBackground();
-    } catch (e) {
-      message.error('读取对话记录失败：' + cleanError(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  /** 加载更早的消息：先显示已加载但没渲染的，用完了再向服务器要上一页。 */
-  const loadOlder = async () => {
+  const loadOlder = () => session.older(() => {
     const el = scroller.current;
-    const keep = () => {
-      stick.current = false;
-      if (el) anchor.current = el.scrollHeight - el.scrollTop;
-    };
-    if (state.items.length > visible) {
-      keep();
-      setVisible((v) => v + WINDOW);
-      return;
-    }
-    if (!older.hasMore || loadingOlder) return;
-    setLoadingOlder(true);
-    try {
-      const page = await cf.api.history(sessionId, { limit: PAGE, offset: raw.current.length });
-      keep();
-      raw.current = prependOlder(raw.current, page.messages ?? []);
-      setOlder({ hasMore: Boolean(page.hasMore), total: page.total ?? raw.current.length });
-      setVisible((v) => v + WINDOW);
-      rebuild();
-    } catch (e) {
-      message.error('读取更早的记录失败：' + cleanError(e));
-    } finally {
-      setLoadingOlder(false);
-    }
-  };
-
-  // 打开会话：先订阅实时事件，再读历史；重复的消息按 ID 去重
-  useEffect(() => {
-    const off = cf.chat.onFrame((frame) => {
-      if (frame.sessionId === sessionId) {
-        lastFrameAt.current = Date.now();
-        if (frame.kind === 'cf_codex_diff') {
-          if (frame.tooLarge) message.info('本轮差异超过 256 KiB，请查看项目文件。');
-          setPatch(typeof frame.diff === 'string' ? frame.diff : '');
-          setShowPatch(false);
-        }
-        if (frame.kind === 'cf_dispatched') setAccess('');
-        if (frame.kind === 'cf_codex_access') {
-          setPatch('');
-          setShowPatch(false);
-          setAccess(nativeAccessLabel(frame));
-          setSteps([]);
-        }
-        if (frame.kind === 'cf_codex_plan' && Array.isArray(frame.plan)) setSteps(frame.plan);
-        if (frame.kind === 'complete') setSteps([]);
-      }
-      if (frame.sessionId === sessionId || (frame.sessionId == null && frame.kind === 'protocol_error')) dispatch({ type: 'frame', frame });
-      // 派发后 CloudCLI 仍可能以"已有一轮在运行"拒绝，所以派发了也先记着（只留最近 30 条）
-      if (frame.kind === 'protocol_error' && typeof frame.clientMessageId === 'string') restore(frame.clientMessageId);
-      if (frame.kind === 'cf_canceled' && frame.sessionId === sessionId && frame.restore === true && typeof frame.clientMessageId === 'string') {
-        restore(frame.clientMessageId, frame.reason ? `排队已取消（${String(frame.reason)}），消息已放回输入框` : '已取消排队，消息已放回输入框', frame);
-      }
-    });
-    cf.chat.watch(sessionId);
-    void loadHistory();
-    return () => {
-      off();
-      cf.chat.unwatch(sessionId);
-    };
-  }, [sessionId]);
-
-  // 一轮结束或错过结果时重读历史（重连后的重新订阅由主进程负责）
-  useEffect(() => {
-    if (state.needsReload) {
-      dispatch({ type: 'reloading' });
-      void loadHistory();
-      onChanged();
-    }
-  }, [state.needsReload]);
+    if (!el) return;
+    stick.current = false;
+    anchor.current = el.scrollHeight - el.scrollTop;
+  });
 
   useEffect(() => {
     let active = true;
@@ -351,56 +181,17 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
     }
   }, [models]);
 
-  // 以服务器为准自我校正：客户端认为还在运行（或有后台任务）时，每 8 秒问一次网关这个对话是否真的还在跑。
-  // 有些"完成"不会以事件送到（例如后台任务结束后 Claude Code 自动续上的那一轮），CloudCLI 网页也是靠这个列表判断的。
-  // 连续两次查不到、且 15 秒内没有收到新事件，才判定已结束（刚发出的消息可能还没出现在列表里）。
-  const working = state.running || state.background.length > 0;
-  const live = useRef(state);
-  live.current = state;
-
-  /**
-   * 停止后台任务（不指定 taskId 时停止全部）。停止通常一两秒内生效：
-   * 之后每秒和服务器核对一次，停掉的立刻从任务栏去掉，不用等实时事件或 8 秒一次的校准（最多核对 10 次）。
-   */
   const stopBackground = (taskId?: string) => {
-    const ids = state.background.filter((t) => !taskId || t.taskId === taskId).map((t) => t.taskId);
+    const ids = state.background.filter(t => !taskId || t.taskId === taskId).map(t => t.taskId);
     for (const id of ids) cf.chat.stopTask(sessionId, id);
     let n = 0;
     const check = async () => {
-      await syncBackground();
-      if (++n < 10 && live.current.background.some((t) => ids.includes(t.taskId))) setTimeout(() => void check(), 1_000);
+      if (session.disposed || !session.owner.online) return;
+      await session.owner.running();
+      if (++n < 10 && session.snapshot().chat.background.some(t => ids.includes(t.taskId))) setTimeout(() => void check(), 1_000);
     };
     setTimeout(() => void check(), 800);
   };
-  useEffect(() => {
-    if (!working || !online) return;
-    let misses = 0;
-    const timer = setInterval(async () => {
-      let entry;
-      try {
-        entry = (await cf.api.running()).find((r) => r.sessionId === sessionId);
-      } catch {
-        return;
-      }
-      const now = live.current;
-      if (entry?.background) {
-        misses = 0;
-        // 这一轮已结束、只剩后台任务
-        if (now.running && Date.now() - lastFrameAt.current > 15_000) dispatch({ type: 'settle', background: entry.tasks });
-        else dispatch({ type: 'background', tasks: entry.tasks });
-        return;
-      }
-      if (entry) {
-        misses = 0;
-        return;
-      }
-      misses++;
-      // 只剩后台任务、而服务器上已经没有这个对话在运行：任务都结束了，直接清掉
-      if (!now.running && now.queuePosition == null && now.background.length) return dispatch({ type: 'background', tasks: [] });
-      if (misses >= 2 && Date.now() - lastFrameAt.current > 15_000 && now.queuePosition == null) dispatch({ type: 'settle', background: [] });
-    }, 8_000);
-    return () => clearInterval(timer);
-  }, [working, online, sessionId]);
 
   useEffect(() => {
     try {
@@ -410,9 +201,33 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
     }
   }, [selected, provider, conn.keyId]);
 
+  // 切换前记录第一条可见消息和距窗口上沿的偏移。重新打开时后台可能新增了多条消息。
+  const restoreReading = useRef(!session.reading.stick);
+  const rememberReading = (el: HTMLDivElement) => {
+    const y = el.getBoundingClientRect().top;
+    const row = stick.current ? undefined : Array.from(el.querySelectorAll<HTMLElement>('[data-msg-index]')).find(node => node.getBoundingClientRect().bottom > y);
+    session.reading = {
+      stick: stick.current, top: el.scrollTop,
+      id: session.snapshot().chat.items[Number(row?.dataset.msgIndex)]?.id,
+      offset: row ? row.getBoundingClientRect().top - y : undefined,
+    };
+  };
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    return () => { if (el && !restoreReading.current && !session.disposed) rememberReading(el); };
+  }, [session]);
+
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
+    if (restoreReading.current && !loading) {
+      const { id, offset, top } = session.reading;
+      const index = state.items.findIndex(i => i.id === id);
+      const row = index < 0 ? null : el.querySelector<HTMLElement>('[data-msg-index="' + index + '"]');
+      el.scrollTop = row && offset != null ? el.scrollTop + row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset : top;
+      restoreReading.current = false;
+      return;
+    }
     if (anchor.current != null) {
       // 往前加载了更早的消息：保持原来看到的位置不跳动
       el.scrollTop = el.scrollHeight - anchor.current;
@@ -420,7 +235,7 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
       return;
     }
     if (stick.current) el.scrollTop = el.scrollHeight;
-  }, [state.items, streaming, state.permissions, state.running, visible]);
+  }, [state.items, streaming, state.permissions, state.running, visible, loading]);
 
   // 消息渲染完后高度还会变（代码高亮、图片加载完）：停在底部时跟着留在底部，不出现"先停在半截再跳下去"
   useEffect(() => {
@@ -525,7 +340,7 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
       const id = await cf.chat.interject(sessionId, text);
       remember(id, text);
       dispatch({ type: 'user', text, id, interject: true });
-      setDraft('');
+      session.sent(draft);
       stick.current = true;
     } catch (e) {
       message.error(cleanError(e));
@@ -555,10 +370,10 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
     const content = text || '请查看附件。';
     try {
       const id = await cf.chat.sendNow(sessionId, content, options);
+      if (session.disposed) return;
       remember(id, text, attachments);
       dispatch({ type: 'user', text: content, id, attachments: bubbleAttachments(attachments) });
-      setDraft('');
-      setAttachments([]);
+      session.sent(draft, attachments);
       stick.current = true;
       message.info('正在停止当前任务，停下后发送这条消息');
     } catch (e) {
@@ -596,10 +411,10 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
     try {
       if (persistCommand) options.effort = 'persistent';
       const id = await cf.chat.send(sessionId, content, options);
+      if (session.disposed) return;
       remember(id, text, attachments);
       dispatch({ type: 'user', text: content, id, attachments: bubbleAttachments(attachments) });
-      setDraft('');
-      setAttachments([]);
+      session.sent(draft, attachments);
       stick.current = true;
     } catch (e) {
       message.error(cleanError(e));
@@ -668,6 +483,7 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
           // 内容一变高（输出中、或上方消息刚渲染出真实高度）就会被拉回底部，来回抖动翻不上去
           if (!near) stick.current = false;
           else if (Date.now() - upAt.current > 400) stick.current = true;
+          if (!restoreReading.current) session.reading.stick = stick.current;
         }}
         onWheel={(e) => {
           if (e.deltaY < 0) goingUp();
@@ -694,7 +510,7 @@ function ChatBody({ localChanges, followUps, sessionId, project, conn, shortcuts
           )}
           {(() => {
             const from = Math.max(0, state.items.length - visible);
-            const remaining = Math.max(0, older.total - raw.current.length);
+            const remaining = Math.max(0, older.total - rawLength);
             return (
               <>
                 {(from > 0 || older.hasMore) && (

@@ -165,7 +165,9 @@ export function fromHistory(messages: Frame[]): ChatItem[] {
     } else if (m.kind === 'text' && m.role === 'user') {
       if (m.isLocalCommandStdout) continue;
       const attachments = [...historyAttachments(m.images, 'image'), ...historyAttachments(m.files, 'file')];
-      items.push({ type: 'user', id, text: textOf(m.displayText ?? m.content), at, ...(attachments.length ? { attachments } : {}) });
+      items.push({ type: 'user', id, text: textOf(m.displayText ?? m.content), at,
+        ...(m.interject === true || id.startsWith('ij-') ? { interject: true } : {}),
+        ...(typeof m.clientMessageId === 'string' ? { clientMessageId: m.clientMessageId } : {}), ...(attachments.length ? { attachments } : {}) });
     } else if (m.kind === 'text') items.push({ type: 'assistant', id, text: textOf(m.content), model: m.model as string | undefined, at });
     else if (m.kind === 'thinking') items.push({ type: 'thinking', id, text: textOf(m.content) });
     else if (m.kind === 'tool_use') {
@@ -255,7 +257,7 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
       if (!f.isProcessing && s.items.some((i) => i.type === 'user' && i.pending && !i.interject)) return { ...s, permissions };
       // 重连时这一轮已经结束：完整结果只能从历史记录读取
       const finishedWhileAway = state.running && !f.isProcessing;
-      return { ...s, running: Boolean(f.isProcessing), permissions, needsReload: s.needsReload || finishedWhileAway };
+      return { ...s, running: Boolean(f.isProcessing), streaming: finishedWhileAway ? '' : s.streaming, permissions, needsReload: s.needsReload || finishedWhileAway };
     }
     case 'stream_delta':
       return { ...s, running: true, streaming: s.streaming + textOf(f.content) };
@@ -264,8 +266,9 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
     case 'text':
       if (f.role === 'user') {
         // 实时回显的用户消息：已有本地乐观条目则只去掉"发送中"标记（还在等待送达的插话不算）
+        if (s.items.some(i => i.id === id)) return s;
         const pending = s.items.findIndex((i) => i.type === 'user' && i.pending && !i.interject);
-        if (pending >= 0) return { ...s, items: s.items.map((i, n) => (n === pending && i.type === 'user' ? { ...i, pending: false, at: messageTime(f.timestamp) ?? i.at } : i)) };
+        if (pending >= 0) return { ...s, items: s.items.map((i, n) => (n === pending && i.type === 'user' ? { ...i, id: f.id == null ? i.id : id, pending: false, at: messageTime(f.timestamp) ?? i.at } : i)) };
         push({ type: 'user', id, at: messageTime(f.timestamp) ?? Date.now(), text: textOf(f.displayText ?? f.content) });
         return s;
       }
@@ -318,7 +321,9 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
       // 用户停止（aborted）时进程已被结束，后台任务也随之停止
       return { ...s, running: false, streaming: '', queuePosition: null, permissions: [], needsReload: true, background: f.aborted ? [] : s.background };
     case 'history_truncated':
-      return { ...s, needsReload: true };
+      return f.resetStream === true
+        ? { ...s, needsReload: true, streaming: '', permissions: [] }
+        : { ...s, needsReload: true };
     case 'session_upserted':
       // 对话记录在服务器上有了变化（别的设备或 CloudCLI 网页发的消息、定时消息）：
       // 本机没在跟这一轮的实时输出时重读历史，保证各端看到的内容一致（很快结束、没来得及推过来的一轮也能补上）

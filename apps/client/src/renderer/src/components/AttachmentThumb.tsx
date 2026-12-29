@@ -13,6 +13,12 @@ const MAX = 60;
 const cache = new Map<string, Promise<string | null>>();
 const settled = new Map<string, string | null>();
 
+export function clearThumbs() {
+  for (const src of settled.values()) if (src?.startsWith('blob:')) URL.revokeObjectURL(src);
+  cache.clear();
+  settled.clear();
+}
+
 function keep(path: string, value: Promise<string | null>) {
   cache.delete(path);
   cache.set(path, value);
@@ -35,12 +41,13 @@ function loadThumb(path: string): Promise<string | null> {
   if (hit) return hit;
   const p = cf.api.assetImage(path).then(
     (src) => {
+      if (cache.get(path) !== p) return null;
       settled.set(path, src);
       return src;
     },
     () => {
       // 网络问题：这次先显示图标，下次显示这条消息时再试
-      cache.delete(path);
+      if (cache.get(path) === p) cache.delete(path);
       return null;
     },
   );

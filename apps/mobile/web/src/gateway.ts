@@ -1,11 +1,12 @@
 // 手机上与网关的全部通信，语义与电脑客户端 apps/client/src/main/gateway.ts 相同（去掉本机远程控制）：
 // - 只信任 Key 里的网关证书（由原生层校验指纹）；
-// - WebSocket 断线自动重连（指数退避），重连后按每个会话的序号重新订阅，CloudCLI 补发错过的事件；
+// - WebSocket 断线自动重连（指数退避），重连后按会话和轮次续传，旧网关或无法确认轮次的上游从头补发；
 // - 发出的消息在网关确认前留在发件箱，重连后原样重发，网关按消息 ID 去重；
 // - 应用层心跳：20 秒无数据发探测，45 秒无响应断开重连；
 // - 从后台回到前台立即重连（手机锁屏、切后台时连接经常被系统断掉）。
 // 手机掉线不会让网关停止任务（连接带 client=mobile），回来后接着看结果。
 import type { ConnState, Frame, SendOptions } from '@shared/types';
+import { SessionSubscriptions } from '../../../client/src/shared/session-subscriptions';
 import { ConnectionPolicy, executionChanged, interruptedOnReconnect, interruptedSend, POLICY_MISMATCH } from '../../../client/src/shared/key-policy';
 import { openSocket, request, type Endpoint } from './native';
 import type { Ticket } from './ticket';
@@ -41,7 +42,7 @@ export class MobileGateway {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private watchdog: ReturnType<typeof setInterval> | undefined;
   private lastTraffic = 0;
-  private readonly watched = new Map<string, number>();
+  private readonly watched = new SessionSubscriptions(frame => this.raw(frame), frame => this.emitFrame(frame));
   private readonly outbox = new Map<string, Frame>();
   private readonly stateListeners = new Set<Listener<ConnState>>();
   private readonly frameListeners = new Set<Listener<Frame>>();
@@ -61,7 +62,7 @@ export class MobileGateway {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, nativeControls: this.nativeControls, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
@@ -236,6 +237,9 @@ export class MobileGateway {
   }
 
   private onFrameIn(frame: Frame) {
+    // 握手前只接受身份应答和连接级错误，不能用未验证来源的帧更新缓存或确认发件箱。
+    if (this.status !== 'connected' && frame.kind !== 'cf_hello' &&
+        !(frame.kind === 'protocol_error' && frame.sessionId == null && frame.clientMessageId == null)) return;
     if (frame.kind === 'cf_hello' || frame.kind === 'cf_policy') {
       const previous = this.permissions.current;
       if (!this.permissions.accept(frame, this.ticket.id)) return this.stop(POLICY_MISMATCH);
@@ -254,8 +258,9 @@ export class MobileGateway {
       }
       if (frame.policy) this.emitFrame({ kind: 'cf_policy', policy: frame.policy });
       this.attempts = 0;
+      this.watched.open(frame.streamResume === true);
       this.setStatus('connected');
-      this.resubscribe();
+      this.watched.resubscribe();
       for (const item of this.outbox.values()) this.raw(item);
       return;
     }
@@ -264,12 +269,7 @@ export class MobileGateway {
       if (this.outbox.delete(ack)) this.setStatus(this.status, this.lastError);
     }
     const sessionId = typeof frame.sessionId === 'string' ? frame.sessionId : undefined;
-    // 记下这个会话收到的最新序号，重连后从它之后补发。每一轮的序号从 1 重新开始（别的设备发起的新一轮也会推过来），
-    // 所以直接取最新一条的序号，不取历史最大值；这一轮已结束时清零，下一轮从头补发。
-    if (sessionId && this.watched.has(sessionId)) {
-      if (frame.kind === 'complete' || (frame.kind === 'chat_subscribed' && !frame.isProcessing)) this.watched.set(sessionId, 0);
-      else if (typeof frame.seq === 'number') this.watched.set(sessionId, frame.seq);
-    }
+    if (!this.watched.accept(frame)) return;
     if (frame.kind === 'cf_pong') return;
     // 插话没赶上这一轮：作为下一条普通消息发出（沿用该会话上次的选项）
     if (frame.kind === 'cf_interject_fallback' && sessionId && typeof frame.content === 'string' && frame.content.trim()) {
@@ -284,18 +284,12 @@ export class MobileGateway {
     return true;
   }
 
-  private resubscribe() {
-    if (!this.watched.size) return;
-    this.raw({ type: 'chat.subscribe', sessions: [...this.watched].map(([sessionId, lastSeq]) => ({ sessionId, lastSeq })) });
-  }
-
   watch(sessionId: string) {
-    if (!this.watched.has(sessionId)) this.watched.set(sessionId, 0);
-    this.raw({ type: 'chat.subscribe', sessions: [{ sessionId, lastSeq: this.watched.get(sessionId) }] });
+    this.watched.watch(sessionId);
   }
 
   unwatch(sessionId: string) {
-    this.watched.delete(sessionId);
+    this.watched.unwatch(sessionId);
   }
 
   send(sessionId: string, content: string, options: SendOptions, followUpKey?: string): string {
@@ -304,7 +298,7 @@ export class MobileGateway {
     const clientMessageId = uuid();
     const frame: Frame = { type: 'chat.send', sessionId, content, options, clientMessageId };
     const stored = followUpKey === undefined ? frame : { ...frame, followUp: true };
-    this.watch(sessionId);
+    this.watched.watch(sessionId);
     if (!this.raw(frame) && followUpKey !== undefined) throw new Error('连接已断开，后续消息已暂停');
     this.outbox.set(clientMessageId, stored);
     this.setStatus(this.status, this.lastError);
@@ -315,7 +309,7 @@ export class MobileGateway {
     const clientMessageId = uuid();
     const frame: Frame = { type: 'cf.sendNow', sessionId, content, options, clientMessageId };
     this.outbox.set(clientMessageId, frame);
-    this.watch(sessionId);
+    this.watched.watch(sessionId);
     this.raw(frame);
     this.setStatus(this.status, this.lastError);
     return clientMessageId;

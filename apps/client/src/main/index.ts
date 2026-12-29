@@ -414,7 +414,11 @@ async function start() {
   handle('api:history', (sessionId: string, page?: { limit?: number; offset?: number }) => {
     const limit = Math.min(500, Math.max(1, Math.floor(Number(page?.limit) || 150)));
     const offset = Math.max(0, Math.floor(Number(page?.offset) || 0));
-    return requireClient().http<HistoryPage>('GET', `/v1/sessions/${enc(sessionId)}/messages?limit=${limit}&offset=${offset}`, undefined, 60_000);
+    return requireClient().http<HistoryPage>('GET', `/v1/sessions/${enc(sessionId)}/messages?limit=${limit}&offset=${offset}`, undefined, 60_000).catch(error => {
+      // Electron 的 invoke 不保留 Error 自定义字段。只为不可访问的会话传递稳定标记。
+      if (error instanceof GatewayHttpError && [401, 403, 404].includes(error.status)) throw new Error('SESSION_ACCESS_REVOKED');
+      throw error;
+    });
   });
   handle('api:renameSession', (sessionId: string, summary: string) => requireClient().http('PUT', `/v1/sessions/${enc(sessionId)}`, { summary }));
   handle('api:archiveSession', (sessionId: string) => requireClient().http('DELETE', `/v1/sessions/${enc(sessionId)}`));

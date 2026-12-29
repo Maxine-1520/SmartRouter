@@ -63,6 +63,7 @@ export const sessionTitle = (s: SessionSummary) => (s.title || s.summary || '新
 
 interface Props {
   conn: ConnState;
+  running: RunningSession[];
   projects: Project[];
   /** 列表每重新读取一次加一 */
   listVersion: number;
@@ -93,7 +94,7 @@ function useRename() {
   };
 }
 
-export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
+export function Sidebar({ conn, running: all, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
   const { message, modal } = AntApp.useApp();
   const { resolved, setMode } = useTheme();
   const rename = useRename();
@@ -149,7 +150,6 @@ export function Sidebar({ conn, projects, listVersion, active, onOpen, onRefresh
   const quota = useQuota(online);
   // 正在工作的项目（有对话在运行，或这一轮结束后还有后台任务）：项目名后面转圈。
   // 旧网关不报项目 ID 时，按已加载的对话列表找所在项目
-  const all = useRunning(online);
   const running = all.filter((r) => !r.queued);
   /** 消息还在排队的对话：对话名旁边显示小时钟 */
   const queuedIds = new Set(all.filter((r) => r.queued).map((r) => r.sessionId));
@@ -632,37 +632,6 @@ function useFinished(running: RunningSession[], online: boolean, keyId: string |
     }
   }, [done, storeKey]);
   return new Set(done);
-}
-
-/** 这把 Key 正在运行的对话：每 6 秒问一次网关（窗口在后台时不问）；开始、结束这类事件到来时稍后立即补问一次。 */
-function useRunning(online: boolean): RunningSession[] {
-  const [list, setList] = useState<RunningSession[]>([]);
-  useEffect(() => {
-    if (!online) {
-      setList([]);
-      return;
-    }
-    let alive = true;
-    let soon: ReturnType<typeof setTimeout> | undefined;
-    const load = () => void cf.api.running().then((r) => alive && setList(r), () => undefined);
-    load();
-    const timer = setInterval(() => document.visibilityState === 'visible' && load(), 6_000);
-    const off = cf.chat.onFrame((f) => {
-      if (f.kind !== 'cf_dispatched' && f.kind !== 'cf_queued' && f.kind !== 'complete' && f.kind !== 'cf_canceled' && f.kind !== 'session_upserted') return;
-      clearTimeout(soon);
-      soon = setTimeout(load, 800);
-    });
-    const onVisible = () => document.visibilityState === 'visible' && load();
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-      clearTimeout(soon);
-      off();
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [online]);
-  return list;
 }
 
 /**

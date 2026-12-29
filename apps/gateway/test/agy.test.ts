@@ -174,7 +174,11 @@ describe('AgyRuntime', () => {
     send(agy, s.id, 'hold');
     await next((f) => f.kind === 'stream_delta');
     const replay = agy.subscribe(s.id, 0);
-    expect(replay[0]).toEqual({ kind: 'chat_subscribed', sessionId: s.id, isProcessing: true, pendingPermissions: [] });
+    expect(replay[0]).toEqual({ kind: 'chat_subscribed', sessionId: s.id, runId: expect.any(String), isProcessing: true, pendingPermissions: [] });
+    const runId = String(replay[0]!.runId);
+    expect(replay.every(f => f.runId === runId)).toBe(true);
+    expect(agy.subscribe(s.id, 1, runId).slice(1)).toEqual(replay.slice(2));
+    expect(agy.subscribe(s.id, 1, 'previous')).toEqual(replay);
     expect(replay.slice(1).map((f) => f.kind)).toEqual(['text', 'stream_delta']);
     expect(agy.subscribe(s.id, 1).slice(1).map((f) => f.kind)).toEqual(['stream_delta']);
     expect(agy.running()).toEqual([{ sessionId: s.id, keyId: 'key1' }]);

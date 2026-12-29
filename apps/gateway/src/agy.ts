@@ -5,6 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, extname, join } from 'node:path';
 import { atomicWrite } from './state.js';
+import { JsonlHistory } from './jsonl-history.js';
+import { RunReplay } from './run-replay.js';
 import type { UsageRecord } from './usage.js';
 
 /**
@@ -252,11 +254,7 @@ interface Run {
   keyId: string;
   /** 这一轮的标识：记录里各条消息的 ID 以它开头 */
   turn: string;
-  seq: number;
-  /** 这一轮已推送的事件（客户端重连订阅时补发） */
-  frames: Frame[];
-  /** 补发缓冲里丢掉的最大序号（太长时丢掉最早的，客户端要从更早补发时改为重读历史） */
-  dropped: number;
+  replay: RunReplay;
   /** 正在等结果的 session/prompt 数：插话会再发一个，最后一个结束这一轮才结束 */
   outstanding: number;
   /** 还在准备（启动 agy、加载对话、设定模型），尚未发出 session/prompt */
@@ -492,6 +490,8 @@ export class AgyRuntime {
     return { sessionId: s.id, provider: 'agy', summary: s.title ?? '', project: { path: s.projectPath }, createdAt: new Date(s.createdAt).toISOString(), lastActivity: new Date(s.updatedAt).toISOString() };
   }
 
+  private readonly pages = new JsonlHistory();
+
   private historyPath(sessionId: string) {
     return join(this.dir, 'history', sessionId.replace(/[^\w-]/g, '') + '.jsonl');
   }
@@ -525,13 +525,18 @@ export class AgyRuntime {
 
   /** 一页历史（与 CloudCLI 一样从最新往前数：offset=0 是最新的 limit 条）。 */
   async history(sessionId: string, limit: number | undefined, offset: number): Promise<{ messages: Frame[]; total: number; hasMore: boolean; tokenUsage?: { used: number; total: number } }> {
-    const all = await this.readHistory(sessionId);
-    const total = all.length;
-    const end = Math.max(0, total - offset);
-    const start = limit ? Math.max(0, end - limit) : 0;
+    let page = limit ? await this.pages.page(this.historyPath(sessionId), limit, offset) : undefined;
+    if (!page) {
+      // 兼容未指定 limit 的全量请求，以及关闭索引或索引失效时的旧分页。
+      const all = await this.readHistory(sessionId);
+      const total = all.length;
+      const end = Math.max(0, total - offset);
+      const start = limit ? Math.max(0, end - limit) : 0;
+      page = { messages: all.slice(start, end), total, hasMore: start > 0 };
+    }
     const ctx = this.get(sessionId)?.context;
     // 上下文总量按压缩阈值显示（agy 报的是 1M 的整个窗口），和 Claude 对话一样到 100% 就压缩
-    return { messages: all.slice(start, end), total, hasMore: start > 0, ...(ctx ? { tokenUsage: { used: ctx.used, total: Math.min(ctx.total || AGY_AUTO_COMPACT_TOKENS, AGY_AUTO_COMPACT_TOKENS) } } : {}) };
+    return { ...page, ...(ctx ? { tokenUsage: { used: ctx.used, total: Math.min(ctx.total || AGY_AUTO_COMPACT_TOKENS, AGY_AUTO_COMPACT_TOKENS) } } : {}) };
   }
 
   /** 按内容搜索：返回命中的会话与第一处片段。 */
@@ -662,20 +667,12 @@ export class AgyRuntime {
   }
 
   /** 客户端订阅（打开对话、重连）：是否在运行，以及 lastSeq 之后的事件。 */
-  subscribe(sessionId: string, lastSeq: number): Frame[] {
-    const run = this.runs.get(sessionId);
-    const out: Frame[] = [{ kind: 'chat_subscribed', sessionId, isProcessing: Boolean(run), pendingPermissions: [] }];
-    if (!run) return out;
-    if (lastSeq < run.dropped) out.push({ kind: 'history_truncated', sessionId });
-    for (const f of run.frames) if ((f.seq as number) > lastSeq) out.push(f);
-    return out;
+  subscribe(sessionId: string, lastSeq: number, runId?: string): Frame[] {
+    return this.runs.get(sessionId)?.replay.subscribe(lastSeq, runId) ?? RunReplay.idle(sessionId);
   }
 
   private push(run: Run, frame: Frame) {
-    const f: Frame = { ...frame, sessionId: run.sessionId, seq: ++run.seq };
-    run.frames.push(f);
-    if (run.frames.length > MAX_FRAMES) run.dropped = (run.frames.shift()!.seq as number) ?? run.dropped;
-    this.opts.emit(run.sessionId, run.keyId, f);
+    this.opts.emit(run.sessionId, run.keyId, run.replay.push(frame));
   }
 
   /** 不进补发缓冲、不占序号的通知（列表刷新等）。 */
@@ -853,7 +850,7 @@ export class AgyRuntime {
     if (!s || this.runs.has(sessionId)) return false;
     clearTimeout(this.idleTimer);
     const turn = Date.now().toString(36) + randomUUID().slice(0, 6);
-    const run: Run = { sessionId, keyId, turn, seq: 0, frames: [], dropped: 0, outstanding: 0, preparing: true, steers: [], aborted: false, model: input.model || 'agy', tools: new Map(), counter: 0, usageIndex: 0 };
+    const run: Run = { sessionId, keyId, turn, replay: new RunReplay(sessionId, MAX_FRAMES), outstanding: 0, preparing: true, steers: [], aborted: false, model: input.model || 'agy', tools: new Map(), counter: 0, usageIndex: 0 };
     this.runs.set(sessionId, run);
     const images = (input.images ?? []).map((i) => ({ name: i.name ?? i.path.split('/').pop() ?? '图片', path: i.path }));
     const files = (input.files ?? []).map((f) => ({ name: f.name ?? f.path.split('/').pop() ?? '附件', path: f.path }));
@@ -993,7 +990,7 @@ export class AgyRuntime {
     const run = this.runs.get(sessionId);
     if (!run || run.aborted) return false;
     this.flush(run);
-    this.record(sessionId, { id: `ij-${clientMessageId}`, kind: 'text', role: 'user', content: text });
+    this.record(sessionId, { id: `ij-${clientMessageId}`, clientMessageId, interject: true, kind: 'text', role: 'user', content: text });
     if (run.preparing) run.steers.push(text);
     else this.prompt(run, [{ type: 'text', text }]);
     return true;

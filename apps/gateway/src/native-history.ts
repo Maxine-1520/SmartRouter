@@ -3,6 +3,7 @@ import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, 
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { atomicWrite } from './state.js';
+import { JsonlHistory } from './jsonl-history.js';
 import type { NativeFrame } from './codex-channel.js';
 
 export interface NativeSession {
@@ -22,6 +23,7 @@ export interface NativeSession {
 /** 原生会话的应用 ID 在本地生成。外部只能凭应用 ID 操作，不能指定 Codex 线程 ID。 */
 export class NativeHistory {
   private readonly index: string;
+  private readonly pages = new JsonlHistory();
   private readonly dir: string;
   private readonly sessions: Record<string, NativeSession>;
 
@@ -93,7 +95,14 @@ export class NativeHistory {
   }
 
   async history(s: NativeSession, limit: number, offset: number) {
-    // 两次顺序读取，大实验会话加载一页时内存不随历史长度增长。
+    const page = await this.pages.page(this.path(s.id), limit, offset);
+    if (page) {
+      // 分支的文件复制自源会话，响应必须使用分支 ID。
+      const messages = page.messages.map((frame) => ({ ...frame, sessionId: s.id }) as NativeFrame);
+      return { ...page, messages, tokenUsage: s.context };
+    }
+
+    // 关闭索引或文件读取中发生变化时，保留旧的两次顺序读取。
     let total = 0;
     for await (const _ of this.read(s)) total++;
     const end = Math.max(0, total - offset);

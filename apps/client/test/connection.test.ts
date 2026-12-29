@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:https';
 import { connect as connectTcp, createServer as createTcpServer, type Server as TcpServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
-import { WebSocketServer } from 'ws';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { GatewayClient } from '../src/main/gateway';
 import { OLD_KEY, parseTicket } from '../src/main/ticket';
 import type { Frame } from '../src/shared/types';
@@ -34,6 +34,135 @@ const me = (port: number, roots?: string[]) =>
     () => 'ok',
     (e: Error) => e.message,
   );
+
+/** 真实本地 WSS，按收到的订阅内容决定补发范围。 */
+async function connectedStreams() {
+  const requests: Frame[] = [];
+  const received: Frame[] = [];
+  const peers: WebSocket[] = [];
+  const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {
+    wss.on('connection', (ws) => {
+      peers.push(ws);
+      ws.on('message', (raw) => requests.push(JSON.parse(String(raw))));
+      ws.send(JSON.stringify({ kind: 'cf_hello', keyId, policy, streamResume: true }));
+    });
+  });
+  const origin = 'https://127.0.0.1:' + port;
+  const client = new GatewayClient(parseTicket(ticket(origin)), [ROOT]);
+  client.on('frame', (frame: Frame) => { if (frame.sessionId) received.push(frame); });
+  const push = (frame: Frame) => peers.at(-1)!.send(JSON.stringify(frame));
+  const deltas = (sessionId: string, first: number, last: number, runId?: string) => {
+    for (let seq = first; seq <= last; seq++) push({ kind: 'stream_delta', sessionId, runId, seq, content: String(seq) });
+  };
+  const waitForCount = (frames: Frame[], count: number) => vi.waitFor(() => expect(frames).toHaveLength(count), { timeout: 5_000 });
+  return { client, origin, requests, received, peers, push, deltas, waitForCount };
+}
+
+describe('watching running sessions', () => {
+  it('keeps A/B/C subscribed once through switches, sends and background events', async () => {
+    const { client, origin, requests, received, push, deltas, waitForCount } = await connectedStreams();
+    try {
+      client.watch('A');
+      client.on('state', (state) => { if (state.status === 'connected') client.watch('B'); });
+      client.start();
+      await waitForCount(requests, 2);
+      client.watch('C');
+      await waitForCount(requests, 3);
+      for (const id of ['A', 'B', 'C']) deltas(id, 1, 100, 'run-' + id);
+      await waitForCount(received, 300);
+      for (const id of ['B', 'C', 'B', 'A']) client.watch(id);
+      for (const id of ['A', 'B', 'C']) deltas(id, 101, 120, 'run-' + id);
+      push({ kind: 'complete', sessionId: 'C', runId: 'run-C', seq: 121 });
+      await waitForCount(received, 361);
+      client.send('C', '下一轮', {});
+      await vi.waitFor(() => expect(requests.some(f => f.type === 'chat.send')).toBe(true));
+      expect(requests).toHaveLength(4);
+      expect(client.state().origin).toBe(origin);
+      expect(requests.slice(0, 3).flatMap(f => f.sessions as Frame[]).map(s => s.sessionId).sort()).toEqual(['A', 'B', 'C']);
+      for (const id of ['A', 'B', 'C']) {
+        expect(received.filter(f => f.sessionId === id && f.kind === 'stream_delta').map(f => f.seq)).toEqual(Array.from({ length: 120 }, (_, i) => i + 1));
+      }
+      client.unwatch('A');
+      client.watch('A');
+      await waitForCount(requests, 6);
+      expect(requests.slice(-2)).toEqual([
+        { type: 'chat.unsubscribe', sessionId: 'A' },
+        { type: 'chat.subscribe', sessions: [{ sessionId: 'A', lastSeq: 0 }] },
+      ]);
+    } finally { client.stop(); }
+  });
+
+  it('resumes 100 + 20 by run, resets old upstreams and rejects delayed frames from another run', async () => {
+    const { client, requests, received, peers, push, deltas, waitForCount } = await connectedStreams();
+    try {
+      client.watch('A');
+      client.watch('B');
+      client.start();
+      await waitForCount(requests, 1);
+      deltas('A', 1, 100, 'one');
+      deltas('B', 1, 3);
+      await waitForCount(received, 103);
+      peers[0]!.close();
+      await waitForCount(requests, 2);
+      expect(requests[1]).toEqual({ type: 'chat.subscribe', sessions: [
+        { sessionId: 'A', runId: 'one', lastSeq: 100 }, { sessionId: 'B', lastSeq: 0 },
+      ] });
+      push({ kind: 'chat_subscribed', sessionId: 'A', runId: 'one', isProcessing: true });
+      deltas('A', 100, 120, 'one'); // 即便上游重复了边界帧，也只补 20 条
+      push({ kind: 'chat_subscribed', sessionId: 'B', isProcessing: true, pendingPermissions: [{ requestId: 'ask' }] });
+      deltas('B', 1, 1);
+      await waitForCount(received, 127);
+      expect(received.filter(f => f.sessionId === 'A' && f.kind === 'stream_delta')).toHaveLength(120);
+      expect(received.slice(-3)).toMatchObject([
+        { kind: 'history_truncated', sessionId: 'B', resetStream: true },
+        { kind: 'chat_subscribed', pendingPermissions: [{ requestId: 'ask' }] },
+        { kind: 'stream_delta', seq: 1 },
+      ]);
+      push({ kind: 'chat_subscribed', sessionId: 'A', runId: 'two', isProcessing: true });
+      deltas('A', 1, 1, 'two');
+      push({ kind: 'complete', sessionId: 'A', runId: 'one', seq: 121 });
+      deltas('A', 2, 2, 'two');
+      await waitForCount(received, 131);
+      expect(received.slice(-4)).toMatchObject([
+        { kind: 'history_truncated', sessionId: 'A', resetStream: true },
+        { kind: 'chat_subscribed', runId: 'two' },
+        { kind: 'stream_delta', seq: 1 }, { kind: 'stream_delta', seq: 2 },
+      ]);
+    } finally { client.stop(); }
+  }, 10_000);
+
+  it('repairs a gap once, accepts truncated replay and starts fresh after complete', async () => {
+    const { client, requests, received, push, deltas, waitForCount } = await connectedStreams();
+    try {
+      client.watch('A');
+      client.start();
+      await waitForCount(requests, 1);
+      deltas('A', 1, 1, 'one');
+      deltas('A', 3, 6, 'one');
+      await waitForCount(requests, 2);
+      expect(requests[1]!.sessions).toEqual([{ sessionId: 'A', runId: 'one', lastSeq: 1 }]);
+      expect(received.map(f => f.seq)).toEqual([1]);
+      push({ kind: 'chat_subscribed', sessionId: 'A', runId: 'one', isProcessing: true });
+      deltas('A', 2, 6, 'one');
+      deltas('A', 8, 9, 'one');
+      await waitForCount(requests, 3);
+      expect(requests[2]!.sessions).toEqual([{ sessionId: 'A', runId: 'one', lastSeq: 6 }]);
+      push({ kind: 'history_truncated', sessionId: 'A', runId: 'one', dropped: 8 });
+      push({ kind: 'chat_subscribed', sessionId: 'A', runId: 'one', isProcessing: true, pendingPermissions: [{ requestId: 'ask' }] });
+      deltas('A', 9, 9, 'one');
+      push({ kind: 'complete', sessionId: 'A', runId: 'one', seq: 10 });
+      push({ kind: 'complete', sessionId: 'A', runId: 'one', seq: 10 });
+      deltas('A', 1, 1, 'two');
+      await waitForCount(received, 12);
+      expect(received.slice(-5)).toMatchObject([
+        { kind: 'history_truncated', resetStream: true },
+        { kind: 'chat_subscribed', pendingPermissions: [{ requestId: 'ask' }] },
+        { kind: 'stream_delta', seq: 9 }, { kind: 'complete' }, { kind: 'stream_delta', seq: 1, runId: 'two' },
+      ]);
+      expect(requests).toHaveLength(3);
+    } finally { client.stop(); }
+  }, 10_000);
+});
 
 describe('trusting the gateway', () => {
   it('connects the editor as a companion and never registers a local SSH host', async () => {
@@ -68,15 +197,18 @@ describe('trusting the gateway', () => {
     for (const surface of ['desktop', 'vscode'] as const) {
       let handshakes = 0;
       const sent: string[] = [];
+      const early: Frame[] = [];
       const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), (wss) => {
         wss.on('connection', (ws) => {
           ws.on('message', (raw) => sent.push(String(raw)));
           const first = ++handshakes === 1;
+          if (!first) ws.send(JSON.stringify({ kind: 'stream_delta', sessionId: 'test-session', seq: 1, content: '握手完成前' }));
           ws.send(JSON.stringify({ kind: 'cf_hello', keyId, policy: first ? policy : undefined }));
           if (first) ws.close();
         });
       });
       const c = new GatewayClient(parseTicket(ticket('https://127.0.0.1:' + port)), [ROOT], surface);
+      c.on('frame', (f: Frame) => { if (f.sessionId) early.push(f); });
       let queued = false;
       try {
         const refused = new Promise<void>((resolve, reject) => {
@@ -92,6 +224,7 @@ describe('trusting the gateway', () => {
         await refused;
         expect(queued).toBe(true);
         expect(handshakes).toBe(2);
+        expect(early).toEqual([]);
         expect(c.state().error).toContain('权限策略');
         expect(c.state().outbox).toBe(1);
         expect(sent).toEqual([]);

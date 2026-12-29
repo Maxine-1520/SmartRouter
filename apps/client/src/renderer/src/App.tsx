@@ -1,9 +1,10 @@
 import { FolderOutlined, KeyOutlined, MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { App as AntApp, Button } from 'antd';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppSettings, ConnState, KeyPolicy, Project } from '@shared/types';
 import { Desktop, LocalChanges } from './workspace/Desktop';
-import type { FollowUpQueue } from '@shared/follow-ups';
+import { identity, useSessions } from './sessions';
+import { clearThumbs } from './components/AttachmentThumb';
 import { ChatView } from './components/ChatView';
 import { KeyManager } from './components/KeyManager';
 import { ScheduledOverview } from './components/Schedule';
@@ -26,9 +27,9 @@ export function App() {
   /** 最近连的是哪把 Key：请求回来时 Key 已经换了，就不能再用它的结果 */
   const keyNow = useRef<string | null>(null);
   const [connection, setConn] = useState<ConnState>({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0 });
-  const followUps = useMemo(() => new Map<string, FollowUpQueue>(), [connection.keyId]);
-  const [access, setAccess] = useState<{ keyId: string; policy?: KeyPolicy }>();
-  const conn = { ...connection, policy: connection.policy ?? (access?.keyId === connection.keyId ? access?.policy : undefined) };
+  const scopeId = identity(connection);
+  const [access, setAccess] = useState<{ scopeId: string | null; policy?: KeyPolicy }>();
+  const conn = { ...connection, policy: connection.policy ?? (access?.scopeId === scopeId ? access?.policy : undefined) };
   useEffect(() => {
     if (conn.status !== 'connected' || !conn.keyId) return;
     let current = true;
@@ -37,14 +38,14 @@ export function App() {
     const off = cf.chat.onFrame((frame) => {
       if (frame.kind === 'cf_policy' && frame.policy) {
         received = true;
-        setAccess({ keyId, policy: frame.policy as KeyPolicy });
+        setAccess({ scopeId, policy: frame.policy as KeyPolicy });
       }
     });
     void cf.api.me().then((me) => {
-      if (current && !received && me.keyId === keyId) setAccess({ keyId, policy: me.policy });
+      if (current && !received && me.keyId === keyId) setAccess({ scopeId, policy: me.policy });
     }).catch(() => undefined);
     return () => { current = false; off(); };
-  }, [conn.status, conn.keyId]);
+  }, [conn.status, conn.keyId, scopeId]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [active, setActive] = useState<{ projectId: string; sessionId: string } | null>(null);
   const [keysOpen, setKeysOpen] = useState(false);
@@ -94,17 +95,20 @@ export function App() {
 
   useEffect(() => {
     const update = (s: ConnState) => {
-      if (s.keyId) keyNow.current = s.keyId;
+      keyNow.current = identity(s);
       setConn(s);
     };
-    void cf.conn.state().then(update);
-    return cf.conn.onState(update);
+    let current = true;
+    const off = cf.conn.onState(s => { current = false; update(s); });
+    void cf.conn.state().then(s => { if (current) update(s); });
+    return () => { current = false; off(); };
   }, []);
 
   /** 每次重新读取列表加一：侧栏据此清空另外加载的较早对话 */
   const [listVersion, setListVersion] = useState(0);
   const refreshing = useRef(0);
   const soon = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const sessionState = useRef<ReturnType<typeof useSessions>>(undefined);
   const refresh = useCallback(async () => {
     const key = keyNow.current;
     const turn = ++refreshing.current;
@@ -113,6 +117,14 @@ export function App() {
       const list = await cf.api.projects();
       // 同时读了几次时只用最后一次的
       if (keyNow.current !== key || turn !== refreshing.current) return;
+      // 同一 Key 断线期间项目也可能被移交。只有完整项目列表可用于复核归属，不能用分页会话列表。
+      const allowed = new Set(list.map(p => p.projectId));
+      const state = sessionState.current;
+      if (state?.cache.authorize(allowed)) clearThumbs();
+      for (const entry of state?.followUps.keys() ?? []) {
+        if (!allowed.has(JSON.parse(entry)[0])) state!.followUps.delete(entry);
+      }
+      setActive(old => old && !allowed.has(old.projectId) ? null : old);
       setProjects(list);
       setListVersion((v) => v + 1);
       return list;
@@ -120,6 +132,13 @@ export function App() {
       if (keyNow.current === key && turn === refreshing.current) message.error(cleanError(e));
     }
   }, [message]);
+
+  const closeDenied = useCallback((id: string) => {
+    setActive(old => old?.sessionId === id ? null : old);
+  }, []);
+  const sessions = useSessions(conn, refresh, closeDenied);
+  sessionState.current = sessions;
+  const { scope, cache, followUps, running } = sessions;
 
   // 同一把 Key 的另一台设备（手机或电脑）新建、改名、删除了项目或对话，或在某个对话里发了消息：这边的列表跟着变
   const now = useRef({ projects, active });
@@ -144,14 +163,8 @@ export function App() {
           const a = now.current.active;
           return Boolean(a) && (a!.sessionId === f.removedSession || a!.projectId === f.removedProject);
         };
-        // 自己删的随后就会关掉；稍等还开着，就是在另一台设备上删的
-        if (gone()) {
-          setTimeout(() => {
-            if (!gone()) return;
-            setActive(null);
-            message.info(f.removedProject ? '这个项目已在另一台设备上删除' : '这个对话已在另一台设备上删除');
-          }, 1_500);
-        }
+        if (gone() || f.removed) setActive(null);
+        if (f.removed) setProjects([]);
         return;
       }
       if (f.kind !== 'session_upserted' || typeof f.sessionId !== 'string') return;
@@ -174,7 +187,7 @@ export function App() {
   // 换了一把 Key：清掉上一把 Key 的项目列表和打开的对话
   const [shownKey, setShownKey] = useState<string | null>(null);
   useEffect(() => {
-    if (conn.keyId === shownKey) return;
+    if (scopeId === shownKey) return;
     refreshing.current++;
     if (shownKey) {
       setProjects([]);
@@ -182,8 +195,8 @@ export function App() {
       setScheduledOpen(false);
       setUsageOpen(false);
     }
-    setShownKey(conn.keyId);
-  }, [conn.keyId, shownKey]);
+    setShownKey(scopeId);
+  }, [scopeId, shownKey]);
   // 侧栏和用量等窗口按 Key 重建（key=…），上一把 Key 的额度、用量、AI 列表不会留到下一把；
   // 上一把 Key 还没建完的对话，切换后也不再打开
   const keyed = shownKey ?? '';
@@ -216,9 +229,9 @@ export function App() {
       setProjects([]);
       setActive(null);
     }
-  }, [conn.status, conn.keyId, refresh]);
+  }, [conn.status, scopeId, refresh]);
 
-  const visibleProjects = conn.keyId === shownKey ? projects : [];
+  const visibleProjects = scopeId === shownKey ? projects : [];
   const project = active ? visibleProjects.find(p => p.projectId === active.projectId) : undefined;
   const session = project?.sessions?.find(s => s.id === active?.sessionId);
   const toggleLabel = hidden ? '展开侧栏' : '收起侧栏';
@@ -246,7 +259,8 @@ export function App() {
     )}
     <div className={compact ? 'layout compact-split' : 'layout'}>
       {(mobile || compact) && !hidden && <div className="sidebar-backdrop" onClick={() => showSidebar(false)} />}
-      {(!mobile || !hidden) && <Sidebar key={(conn.keyId ?? '') + (conn.policy?.nativeOnly ? '-native' : '')}
+      {(!mobile || !hidden) && <Sidebar key={scope}
+        running={running}
         conn={conn}
         projects={visibleProjects}
         listVersion={listVersion}
@@ -265,8 +279,8 @@ export function App() {
         <Desktop key={keyed} conn={conn} sessionId={active?.sessionId}
           project={project} title={session ? sessionTitle(session) : '对话'} onSplitMode={setSplitMode}
           refresh={() => void refresh()}>
-        {active && conn.keyId && conn.keyId === shownKey ? (
-          <ChatView localChanges={<LocalChanges />} followUps={followUps} key={active.sessionId} sessionId={active.sessionId} project={project} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
+        {active && conn.keyId && scopeId === shownKey ? (
+          <ChatView session={cache.get(active.projectId, active.sessionId)} localChanges={<LocalChanges />} followUps={followUps} key={JSON.stringify([scope, active.projectId, active.sessionId])} sessionId={active.sessionId} project={project} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
             onFork={(sessionId) => { open({ projectId: active.projectId, sessionId }); void refresh(); }} />
         ) : (
           <div className="empty-hint">

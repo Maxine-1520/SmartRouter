@@ -18,7 +18,7 @@ type Frame = Record<string, unknown>;
 /** 说明文字有改动时加一：已有会话的下一条消息会重新附上一次新说明。 */
 const GUIDANCE_VERSION = 'g5';
 
-const INBOUND = new Set(['chat.send', 'chat.edit-send', 'chat.abort', 'chat.stop-task', 'chat.subscribe', 'chat.permission-response', 'cf.host.register', 'cf.stopAll', 'cf.interject', 'cf.sendNow']);
+const INBOUND = new Set(['chat.send', 'chat.edit-send', 'chat.abort', 'chat.stop-task', 'chat.subscribe', 'chat.unsubscribe', 'chat.permission-response', 'cf.host.register', 'cf.stopAll', 'cf.interject', 'cf.sendNow']);
 
 export interface ChatContext {
   cloud: CloudCli;
@@ -448,6 +448,8 @@ class Bridge implements TunnelPeer {
   hostRegistered = false;
   /** 这台设备订阅过（打开过、发过消息）的会话 */
   private readonly subscribed = new Set<string>();
+  /** 老版 CloudCLI 无撤订指令，显式撤订后的上游帧在本连接丢弃。 */
+  private readonly detached = new Set<string>();
 
   constructor(
     private readonly hub: ChatHub,
@@ -548,7 +550,7 @@ class Bridge implements TunnelPeer {
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {
-      this.send({ kind: 'cf_hello', nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key) });
+      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key) });
       this.upstreamReady();
       return;
     }
@@ -562,7 +564,7 @@ class Bridge implements TunnelPeer {
     this.upstream.on('message', (raw) => {
       this.outbound = this.outbound.then(() => this.handleOutbound(String(raw))).catch(() => undefined);
     });
-    // 上游断开就让客户端重连：重连后客户端按 lastSeq 订阅，CloudCLI 补发错过的事件。
+    // 上游断开就让客户端重连。没有稳定轮次标识时从当前轮的首帧补发。
     this.upstream.on('close', () => this.close(1012, 'upstream closed'));
     this.upstream.on('error', () => undefined);
     for (const frame of this.pending) this.upstream.send(frame);
@@ -573,7 +575,7 @@ class Bridge implements TunnelPeer {
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), host });
+    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();
@@ -624,19 +626,35 @@ class Bridge implements TunnelPeer {
       return this.send({ kind: 'cf_stopped', count: stopped, requestId: typeof frame.requestId === 'string' ? frame.requestId.slice(0, 80) : undefined });
     }
 
+    if (type === 'chat.unsubscribe') {
+      const id = frame.sessionId;
+      if (typeof id === 'string' && this.subscribed.delete(id)) {
+        if (!ctx.native?.has(id) && !ctx.agy?.has(id)) this.detached.add(id);
+        for (const [requestId, session] of this.permissions) if (session === id) this.permissions.delete(requestId);
+      }
+      return;
+    }
+
     if (type === 'chat.subscribe') {
       const sessions = Array.isArray(frame.sessions) ? (frame.sessions as Frame[]) : [];
-      const permitted: Frame[] = [];
-      for (const target of sessions) if (await this.owns(target?.sessionId)) permitted.push(target);
+      const seen = new Set<string>();
       const upstream: Frame[] = [];
-      for (const target of permitted) {
-        const id = target.sessionId as string;
+      for (const target of sessions) {
+        const id = target?.sessionId;
+        if (typeof id !== 'string' || seen.has(id) || !(await this.owns(id))) continue;
+        seen.add(id);
+        this.detached.delete(id);
         this.subscribed.add(id);
         this.send(this.hub.queueState(this.key.id, id));
         const local = ctx.native?.has(id) ? ctx.native : ctx.agy;
+        const lastSeq = Number(target.lastSeq ?? 0) || 0;
+        const runId = typeof target.runId === 'string' ? target.runId : undefined;
         if (local?.has(id)) {
-          for (const f of local.subscribe(id, Number(target.lastSeq ?? 0) || 0)) this.send(f);
-        } else upstream.push(target);
+          for (const f of local.subscribe(id, lastSeq, runId)) this.send(f);
+        } else {
+          // CloudCLI 的序号也逐轮归零，但它无法核对 runId。不能把其他轮的游标套上去。
+          upstream.push({ sessionId: id, lastSeq: runId === undefined ? lastSeq : 0 });
+        }
       }
       if (!upstream.length) return;
       return this.forward({ type, sessions: upstream });
@@ -656,6 +674,7 @@ class Bridge implements TunnelPeer {
 
     if (!(await this.owns(frame.sessionId))) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
     const sessionId = frame.sessionId as string;
+    this.detached.delete(sessionId);
     this.subscribed.add(sessionId);
     const native = ctx.native?.get(sessionId);
     if (native && type !== 'chat.abort') {
@@ -730,8 +749,8 @@ class Bridge implements TunnelPeer {
       this.send({ kind: 'cf_interject_queued', sessionId, clientMessageId });
       if (native) {
         // 不自动回退成新轮次。轮次刚结束时让用户决定是否重新发送。
-        void ctx.native!.steer(sessionId, this.key.id, content).then((ok) => {
-          if (ok) this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId] });
+        void ctx.native!.steer(sessionId, this.key.id, content, clientMessageId).then((ok) => {
+          if (ok) this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId], items: [{ id: clientMessageId, clientMessageId, text: content }] });
           else this.reject(frame, 'STEER_FAILED', '本轮未接收插话，请确认当前状态再发送。');
         });
         return;
@@ -924,6 +943,9 @@ class Bridge implements TunnelPeer {
       return;
     }
     if (!(await this.owns(sessionId))) return;
+    if (this.detached.has(sessionId as string) && frame.kind !== 'session_upserted' && frame.kind !== 'protocol_error') return;
+    // 上游自带标识不代表它可以按相同标识续传，客户端只能信任网关管理的回放序列。
+    delete frame.runId;
     if (frame.kind === 'protocol_error' && frame.code === 'RUN_IN_PROGRESS' && frame.clientMessageId === undefined) {
       // CloudCLI 的拒绝不带消息 ID：补上刚派发的那条，客户端据此把它放回输入框，而不是悄悄消失
       const last = this.hub.lastDispatch.get(sessionId as string);

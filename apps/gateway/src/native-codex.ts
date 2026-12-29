@@ -3,6 +3,7 @@ import { nativeModels } from './native-models.js';
 import { randomUUID } from 'node:crypto';
 import { CodexChannel, type NativeFrame as Frame, type NativeChannel, type ChannelHandlers } from './codex-channel.js';
 import { accessRequest, verifiedAccess } from './native-access.js';
+import { RunReplay } from './run-replay.js';
 import { NativeApprovals } from './native-approvals.js';
 import { NativeHistory, type NativeSession } from './native-history.js';
 import { goalCommand, modelInput, NativeInputError, parseCommand } from './native-commands.js';
@@ -38,10 +39,7 @@ interface Run {
   cancelTimer?: NodeJS.Timeout;
   continuation?: NodeJS.Timeout;
   goalActive?: boolean;
-  nextSeq: number;
-  dropped: number;
-  replay: { frame: Frame; bytes: number }[];
-  replayBytes: number;
+  replay: RunReplay;
   model?: string;
   plan?: Frame;
   diff?: string | false;
@@ -72,27 +70,14 @@ export class NativeCodex extends NativeHistory {
 
   private emit(run: Run, frame: Frame, replay = true) {
     if (!this.live(run)) return;
-    const value = { ...frame, sessionId: run.session.id, ...(replay ? { seq: ++run.nextSeq } : {}) };
-    if (replay) {
-      const bytes = Buffer.byteLength(JSON.stringify(value));
-      run.replayBytes += bytes;
-      run.replay.push({ frame: value, bytes });
-      while (run.replay.length > 1200 || run.replayBytes > 1024 * 1024) {
-        const removed = run.replay.shift()!;
-        run.replayBytes -= removed.bytes;
-        run.dropped = Number(removed.frame.seq);
-      }
-    }
+    const value = replay ? run.replay.push(frame) : { ...frame, sessionId: run.session.id };
     this.cfg.emit(run.session.id, run.key.id, value);
   }
 
-  subscribe(id: string, lastSeq: number): Frame[] {
+  subscribe(id: string, lastSeq: number, runId?: string): Frame[] {
     const run = this.runs.get(id);
-    const frames: Frame[] = [{ kind: 'chat_subscribed', sessionId: id, isProcessing: !!run, pendingPermissions: run?.approvals?.list() ?? [] }];
-    if (!run) return frames;
-    if (lastSeq < run.dropped || lastSeq > run.nextSeq) frames.push({ kind: 'history_truncated', sessionId: id });
-    if (lastSeq > run.nextSeq) lastSeq = 0;
-    for (const { frame } of run.replay) if (Number(frame.seq) > lastSeq) frames.push(frame);
+    if (!run) return RunReplay.idle(id);
+    const frames = run.replay.subscribe(lastSeq, runId, run.approvals?.list());
     if (run.plan) frames.push({ ...run.plan, sessionId: id });
     return frames;
   }
@@ -109,7 +94,7 @@ export class NativeCodex extends NativeHistory {
     let ready!: () => void;
     const firstTurn = new Promise<void>((resolve) => { ready = resolve; });
     const run: Run = { key, session, ready, firstTurn, fullAccess: false, restrictReads: !!policyOf(key).restrictReads, started: false, canceling: false, compact: false, compacted: false,
-      nextSeq: 0, dropped: 0, replay: [], replayBytes: 0 };
+      replay: new RunReplay(id) };
     this.runs.set(id, run);
     void this.start(run, display, options).catch((err) => {
       this.finish(run, err instanceof NativeInputError ? err.message :
@@ -347,7 +332,7 @@ export class NativeCodex extends NativeHistory {
     }
   }
 
-  async steer(id: string, keyId: string, text: string): Promise<boolean> {
+  async steer(id: string, keyId: string, text: string, clientMessageId: string = randomUUID()): Promise<boolean> {
     const run = this.runs.get(id);
     if (!run || run.key.id !== keyId || run.canceling) return false;
     // cf_dispatched 先于 turn/started 到达，首轮插话绑定原运行对象，绝不投递给重开的轮次。
@@ -357,7 +342,7 @@ export class NativeCodex extends NativeHistory {
     try {
       const { turnId } = await run.rpc.request('turn/steer', { threadId: run.session.threadId, expectedTurnId, input: modelInput(text, {}) });
       if (turnId !== expectedTurnId || !this.authorized(run)) return false;
-      this.record(run.session, { kind: 'text', role: 'user', id: randomUUID(), content: text });
+      this.record(run.session, { kind: 'text', role: 'user', id: 'ij-' + clientMessageId, clientMessageId, interject: true, content: text });
       return true;
     } catch { return false; }
   }
@@ -414,7 +399,7 @@ export class NativeCodex extends NativeHistory {
     this.runs.delete(run.session.id);
     run.ready();
     run.rpc?.close();
-    this.cfg.emit(run.session.id, run.key.id, { kind: 'complete', sessionId: run.session.id, aborted: run.canceling, seq: ++run.nextSeq });
+    this.cfg.emit(run.session.id, run.key.id, run.replay.push({ kind: 'complete', aborted: run.canceling }));
     this.cfg.emit(run.session.id, run.key.id, { kind: 'session_upserted', sessionId: run.session.id });
   }
 

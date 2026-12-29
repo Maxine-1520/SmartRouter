@@ -1,20 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Project } from '../src/shared/types';
+import type { ConnState, Frame, Project } from '../src/shared/types';
 import { upsertSession } from '../src/renderer/src/projects';
 
 type Handlers = { open(): void; message(text: string): void; closed(code: number, reason: string): void; failure(message: string): void };
-const sockets = vi.hoisted(() => [] as Array<{ h: Handlers; closed: boolean }>);
+const sockets = vi.hoisted(() => [] as Array<{ h: Handlers; closed: boolean; sent: Frame[] }>);
 vi.mock('../../mobile/web/src/native', () => ({
   request: vi.fn(),
   openSocket: (_t: unknown, _p: string, h: Handlers) => {
-    const s = { h, closed: false };
+    const s = { h, closed: false, sent: [] as Frame[] };
     sockets.push(s);
-    return { send: () => undefined, close: () => void (s.closed = true) };
+    return { send: (text: string) => s.sent.push(JSON.parse(text)), close: () => void (s.closed = true) };
   },
 }));
 // 手机端代码用到浏览器类型，不在这里的类型检查范围内：运行时再载入
 const phone = new URL('../../mobile/web/src/gateway.ts', import.meta.url).href;
-interface PhoneGateway { start(): void; stop(): void; nudge(resume?: boolean): void }
+interface PhoneGateway {
+  start(): void; stop(): void; nudge(resume?: boolean): void;
+  watch(id: string): void; unwatch(id: string): void;
+  state(): ConnState; onFrame(fn: (frame: Frame) => void): () => void;
+}
 const { MobileGateway } = (await import(phone)) as { MobileGateway: new (ticket: unknown) => PhoneGateway };
 
 describe('phone connection', () => {
@@ -26,6 +30,57 @@ describe('phone connection', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('resumes watched runs after sleep, ignores the old socket and safely falls back on old gateways', () => {
+    const c = new MobileGateway({ id: 'k', origin: 'https://x', secret: 's' });
+    const received: Frame[] = [];
+    c.onFrame(f => received.push(f));
+    const open = (streamResume = true, keyId = 'k') => {
+      const socket = sockets.at(-1)!;
+      socket.h.open();
+      if (keyId !== 'k') socket.h.message(JSON.stringify({ kind: 'stream_delta', sessionId: 'A', seq: 2 }));
+      socket.h.message(JSON.stringify({ kind: 'cf_hello', keyId, streamResume }));
+      return socket;
+    };
+    const wake = (streamResume = true, keyId = 'k') => {
+      sockets.at(-1)!.h.closed(1006, '休眠');
+      c.nudge(true);
+      return open(streamResume, keyId);
+    };
+    const delta = (seq: number) => sockets.at(-1)!.h.message(JSON.stringify({
+      kind: 'stream_delta', sessionId: 'A', runId: 'one', seq, content: String(seq),
+    }));
+    try {
+      c.watch('A');
+      c.start();
+      const first = open();
+      expect(c.state().origin).toBe('https://x');
+      c.watch('B');
+      c.watch('A');
+      expect(first.sent).toHaveLength(2);
+      for (let seq = 1; seq <= 100; seq++) delta(seq);
+      const next = wake();
+      first.h.message(JSON.stringify({ kind: 'complete', sessionId: 'A', runId: 'one', seq: 101 }));
+      expect(next.sent).toEqual([{ type: 'chat.subscribe', sessions: [
+        { sessionId: 'A', runId: 'one', lastSeq: 100 }, { sessionId: 'B', lastSeq: 0 },
+      ] }]);
+      for (let seq = 101; seq <= 120; seq++) delta(seq);
+      expect(received).toHaveLength(120);
+      const old = wake(false);
+      expect(old.sent[0]?.sessions).toEqual([{ sessionId: 'A', lastSeq: 0 }, { sessionId: 'B', lastSeq: 0 }]);
+      c.unwatch('B');
+      expect(old.sent).toHaveLength(1);
+      old.h.message(JSON.stringify({ kind: 'chat_subscribed', sessionId: 'A', isProcessing: true }));
+      expect(received.slice(-2)).toMatchObject([{ kind: 'history_truncated', resetStream: true }, { kind: 'chat_subscribed' }]);
+      const restored = wake();
+      expect(restored.sent[0]?.sessions).toEqual([{ sessionId: 'A', lastSeq: 0 }]);
+      delta(1);
+      expect(received.at(-1)).toMatchObject({ kind: 'stream_delta', seq: 1 });
+      expect(wake(true, 'other').sent).toEqual([]);
+      expect(received.at(-1)).toMatchObject({ kind: 'stream_delta', seq: 1 });
+      expect(c.state().status).toBe('disconnected');
+    } finally { c.stop(); }
   });
 
   it('never keeps two connections when the network comes back and the app returns to the foreground', () => {
