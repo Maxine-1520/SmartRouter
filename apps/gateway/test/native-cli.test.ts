@@ -22,6 +22,7 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
     const requests: number[] = [];
     let hold = false;
     let ask = true;
+    let observedPrompts = false;
     let commandSent = false;
     let sawAnswer = false;
     let responseText = '本地固定响应';
@@ -32,6 +33,7 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
         if (req.url !== '/v1/responses' || requests.length > 14) { res.writeHead(404); return res.end(); }
         requests.push(Date.now());
         const payload = Buffer.concat(buffers).toString('utf8');
+        if (payload.includes('SR_GUIDE_01') && payload.includes('SR_BEFORE_01\\n\\n原生完全放行测试\\n\\nSR_AFTER_01')) observedPrompts = true;
         if (payload.includes('function_call_output') && payload.includes('基线')) sawAnswer = true;
         const id = randomUUID();
         const output = { id: 'msg' + id, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: responseText }] };
@@ -136,7 +138,18 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       requests.length = 0;
       const full = native.create(id, project);
       state.update(id, {policy:{native:true,host:false,files:false,codexWorkspaceOnly:false,nativeFullAccess:true}});
+      state.update(id,{guidanceSession:full.id,guidanceTemplate:'{{default}} SR_GUIDE_01'});
+      state.setPrompt(id,project,'SR_BEFORE_01','SR_AFTER_01');
       await turn(full.id, '原生完全放行测试', {nativeFullAccess:true});
+      expect(observedPrompts).toBe(true);
+      const history = (await native.history(full,100,0)).messages;
+      expect(history.some(x=>x.role==='user' && x.content==='原生完全放行测试')).toBe(true);
+      for (const frame of frames.filter(x=>x.kind==='text')) {
+        expect(frame.timestamp).toBeTruthy();
+        expect(history.find(row=>row.id===frame.id)?.timestamp).toBe(frame.timestamp);
+      }
+      state.setPrompt(id,project,'','');
+      state.update(id,{guidanceSession:full.id,guidanceTemplate:''});
       expect(full.access).toBe('dangerFullAccess');
       const fullThread = full.threadId;
       await turn(full.id, '普通消息');

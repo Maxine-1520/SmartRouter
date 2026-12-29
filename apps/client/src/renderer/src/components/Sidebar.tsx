@@ -93,6 +93,9 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
   const { message, modal } = AntApp.useApp();
   const { resolved, setMode } = useTheme();
   const rename = useRename();
+  const [draft,setDraft] = useState<{key:string|null;id:string;name:string;before:string;after:string}>();
+  const [savingPrompt,setSavingPrompt] = useState(false);
+  useEffect(()=>setDraft(undefined),[conn.keyId]);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   /** 每个项目额外加载的较早对话 */
   const [older, setOlder] = useState<Record<string, { sessions: SessionSummary[]; hasMore: boolean }>>({});
@@ -245,6 +248,7 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
     choose
       ? { key: 'new', icon: <PlusOutlined />, label: '新对话', children: providerItems(p.projectId) }
       : { key: 'new', icon: <PlusOutlined />, label: '新对话', onClick: () => void newChat(p.projectId) },
+    { key: 'prompt', label: '项目提示词', disabled: !online, onClick: () => setDraft({key:conn.keyId,id:p.projectId,name:p.displayName,before:p.projectPrompt?.before??'',after:p.projectPrompt?.after??''}) },
     { key: 'rename', icon: <EditOutlined />, label: '重命名', onClick: () => rename('重命名项目', p.displayName, (v) => act(() => cf.api.renameProject(p.projectId, v), '已重命名')) },
     serverOnly ? null : {
       key: 'folder',
@@ -276,6 +280,10 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
   ];
 
   const sessionMenu = (p: Project, s: SessionSummary): MenuProps['items'] => [
+    { key: 'copy-id', label: '复制会话 ID', onClick: async () => {
+      try { await navigator.clipboard.writeText(s.id); message.success('已复制会话 ID'); }
+      catch { modal.info({title:'会话 ID',content:<Input readOnly value={s.id} onFocus={ev=>ev.currentTarget.select()}/>}); }
+    } },
     { key: 'rename', icon: <EditOutlined />, label: '重命名', onClick: () => rename('重命名对话', sessionTitle(s), (v) => act(() => cf.api.renameSession(s.id, v), '已重命名')) },
     {
       key: 'delete',
@@ -449,6 +457,21 @@ export function Sidebar({ conn, projects, active, onOpen, onRefresh, onManageKey
         </div>
       </div>
     </div>
+      <Modal open={!!draft} title={'项目提示词 · '+draft?.name} okText="保存" cancelText="取消" confirmLoading={savingPrompt}
+        onCancel={()=>setDraft(undefined)} onOk={async()=>{
+          if (!draft || conn.keyId!==draft.key || savingPrompt) return;
+          setSavingPrompt(true);
+          try {
+            await cf.api.setPrompt(draft.id,draft.before,draft.after);
+            setDraft(undefined);message.success('已保存项目提示词');onRefresh();
+          } catch(err){message.error(cleanError(err));}finally{setSavingPrompt(false)}
+        }}>
+        <p>应用于本项目所有对话的后续普通消息，同一 Key 的设备共享。内容会发送给模型，请勿填写密码。留空并保存即可清除。</p>
+        {draft && (['before','after'] as const).map(pos=><div key={pos} style={{marginBottom:24}}>
+          <label>{pos==='before'?'前置 · 用户消息前':'后置 · 消息和附加说明后'}
+          <Input.TextArea rows={4} showCount maxLength={4000} value={draft[pos]} onChange={ev=>setDraft({...draft,[pos]:ev.target.value})}/></label>
+        </div>)}
+      </Modal>
       <Modal open={creating} title="新建项目" okText="创建" onOk={() => void createProject()} onCancel={() => setCreating(false)} okButtonProps={{ disabled: !projectName.trim() || (!serverOnly && !projectFolder) }} destroyOnHidden>
         <Space direction="vertical" style={{ width: '100%' }}>
           {!serverOnly && <Button icon={<FolderOpenOutlined />} onClick={() => void pick()}>{projectFolder ? '重新选择本机文件夹' : '选择本机文件夹'}</Button>}

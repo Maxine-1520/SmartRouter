@@ -2,7 +2,7 @@ import WebSocket from 'ws';
 import type { UploadStore } from './uploads.js';
 import { poolOf, type Admission } from './admission.js';
 import type { CloudCli } from './cloudcli.js';
-import { hostGuidance, serverGuidance, validHostUser, type HostSsh } from './hostssh.js';
+import { guidanceFor, projectInput, hostGuidance, serverGuidance, validHostUser, type HostSsh } from './hostssh.js';
 import type { Interjections } from './interject.js';
 import type { StopGuard } from './stopguard.js';
 import type { TunnelPeer, Tunnels } from './tunnel.js';
@@ -10,7 +10,7 @@ import type { Ownership } from './ownership.js';
 import type { NativeCodex } from './native-codex.js';
 import type { AgyRuntime } from './agy.js';
 import { sessionOptions } from './session-policy.js';
-import { nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
+import { sessionTemplate, nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 type Frame = Record<string, unknown>;
 
@@ -722,10 +722,13 @@ class Bridge implements TunnelPeer {
     const slashCommand = content.trimStart().startsWith('/');
     if (!native && !slashCommand) {
       let guidance: string;
+      let local;
+
       // 手机在绑定了文件夹的项目里发消息，且这把 Key 的电脑在线：同样让 Claude 去操作电脑（隔空指挥）
       if (host && folder && (!this.mobile || this.hub.hostOnline(this.key.id))) {
         const alias = ctx.hostSsh.alias(this.key.id);
         signature = [GUIDANCE_VERSION, folder, alias, host.hostname, host.port].join('|');
+        local = { host: host.hostname, folder, ssh: 'ssh -F ' + ctx.hostSsh.configPath(this.key.id) + ' ' + alias };
         guidance = hostGuidance(host, folder, ctx.hostSsh.configPath(this.key.id), alias);
       } else {
         // 手机，或电脑还没装好本机远程控制：只提醒不要把文件留在服务器上；项目绑定了电脑文件夹但电脑不在线时说明一句
@@ -733,8 +736,12 @@ class Bridge implements TunnelPeer {
         signature = `${GUIDANCE_VERSION}|${pcOffline ? 'server-pc-offline' : 'server'}`;
         guidance = serverGuidance(pcOffline);
       }
-      if (type === 'chat.edit-send' || ctx.state.contextOf(sessionId) !== signature) content = `${content}\n\n${guidance}`;
+      const template = sessionTemplate(this.key, sessionId);
+      guidance = guidanceFor(template, guidance, projectPath ?? '', local);
+      if (template) signature = 'custom';
+      if (template || type === 'chat.edit-send' || ctx.state.contextOf(sessionId) !== signature) content = `${content}\n\n${guidance}`;
       else signature = undefined;
+      if (projectPath) content = projectInput(content, this.key.projectPrompts?.[projectPath]);
     }
 
     if (policy.restrictReads && ['files', 'attachments', 'images'].some((k) => {

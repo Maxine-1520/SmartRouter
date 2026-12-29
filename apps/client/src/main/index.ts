@@ -290,6 +290,7 @@ async function start() {
   handle('api:me', () => requireClient().http<Me>('GET', '/v1/me'));
   handle('api:projects', async () => (await requireClient().http<{ projects: Project[] }>('GET', '/v1/projects')).projects);
   handle('api:createProject', async (name: string, folder: string) => (await requireClient().http<{ project: Project }>('POST', '/v1/projects', { name, folder })).project);
+  handle('api:setPrompt', (projectId: string, before: string, after: string) => requireClient().http('PUT', '/v1/projects/' + enc(projectId) + '/prompt', { before, after }));
   handle('api:setFolder', async (projectId: string, folder: string) => (await requireClient().http<{ project: Project }>('PUT', `/v1/projects/${enc(projectId)}/folder`, { folder })).project);
   handle('api:renameProject', (projectId: string, displayName: string) => requireClient().http('PUT', `/v1/projects/${enc(projectId)}`, { displayName }));
   handle('api:deleteProject', (projectId: string) => requireClient().http('DELETE', `/v1/projects/${enc(projectId)}`));

@@ -99,6 +99,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
   const [busy, setBusy] = useState(false);
   /** Key ID 太长，不放进表格（挤不下会错位），点"Key ID"按钮在弹窗里列出 */
   const [keyIdsOpen, setKeyIdsOpen] = useState(false);
+  const [guide, setGuide] = useState<{ id: string; text: string; scope: string; key: GatewayKeyView }>();
   const [editing, setEditing] = useState<{ id: string; policy: KeyPolicy }>();
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
@@ -215,6 +216,7 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
                 title: '操作',
                 render: (_, k) => (
                   <Space>
+                    <Button size="small" disabled={busy || !status.version || olderVersion(status.version, '0.43.0')} onClick={() => setGuide({id:k.id,key:k,scope:'',text:k.guidanceTemplate ?? ''})}>提示词</Button>
                     {k.policy && <Button size="small" disabled={busy} onClick={() => setEditing({ id: k.id, policy: k.policy! })}>策略</Button>}
                     {k.saved ? (
                       <Button size="small" disabled={Boolean(k.revokedAt)} onClick={() => void run(() => api.gateway.copyKey(server.id, k.id), '已复制，可以粘贴到客户端')}>复制 Key</Button>
@@ -240,6 +242,23 @@ function ServerGateway({ server, status, onRefresh }: { server: ServerView; stat
               },
             ]}
           />
+          <Modal open={!!guide} title={'会话提示词 · '+guide?.id} okText="保存" cancelText="取消" confirmLoading={busy}
+            onCancel={()=>setGuide(undefined)} onOk={()=>guide && void run(async()=>{
+              await api.gateway.updateKey(server.id,guide.id,{guidanceTemplate:guide.text,guidanceSession:guide.scope || undefined});
+              setGuide(undefined);
+            },'会话提示词已保存')}>
+            <Input allowClear placeholder="留空应用于整把 Key，或粘贴指定会话 ID" value={guide?.scope}
+              onChange={ev=>{
+                if(!guide)return;
+                const scope=ev.target.value.trim();
+                setGuide({...guide,scope,text:scope?(Object.hasOwn(guide.key.sessionTemplates ?? {},scope)?guide.key.sessionTemplates![scope]!:''):guide.key.guidanceTemplate??''});
+              }}/>
+            {guide && Object.keys(guide.key.sessionTemplates??{}).map(scope=><Button size="small" key={scope} onClick={()=>setGuide({...guide,scope,text:guide.key.sessionTemplates![scope]!})}>{scope}</Button>)}
+            <p>先选择范围再编辑，切换会重载内容。指定会话优先，清空后继承 Key 模板。Key 模板留空恢复内置说明。自定义内容会替换说明，建议保留默认占位符以免丢失本机连接步骤。不要填写密钥。</p>
+            <p>{'{{default}} 内置说明 · {{project}} VPS 目录 · {{host}} 本机名 · {{folder}} 本机目录 · {{ssh}} 连接命令。无本机连接时后三项为空。'}</p>
+            <Input.TextArea rows={8} maxLength={4000} showCount placeholder={'{{default}}\n请使用中文回复。'} value={guide?.text} onChange={ev=>guide && setGuide({...guide,text:ev.target.value})}/>
+            <Button type="link" onClick={()=>guide && setGuide({...guide,text:''})}>恢复默认</Button>
+          </Modal>
           <Modal title={`Key 策略 · ${editing?.id ?? ''}`} open={!!editing} onCancel={() => setEditing(undefined)}
             okText="保存策略" cancelText="取消" confirmLoading={busy}
             onOk={() => editing && void run(async () => {

@@ -267,6 +267,7 @@ export const api: ClientApi = {
     me: () => http<Me>('GET', '/v1/me'),
     projects: async () => (await http<{ projects: Project[] }>('GET', '/v1/projects')).projects,
     createProject: async (name, folder) => (await http<{ project: Project }>('POST', '/v1/projects', folder ? { name, folder } : { name })).project,
+    setPrompt: (id, before, after) => http('PUT', '/v1/projects/' + enc(id) + '/prompt', { before, after }),
     setFolder: () => Promise.reject(new Error('手机上不能绑定本机文件夹，请在电脑客户端上操作')),
     renameProject: async (projectId, displayName) => void (await http('PUT', `/v1/projects/${enc(projectId)}`, { displayName })),
     deleteProject: async (projectId) => void (await http('DELETE', `/v1/projects/${enc(projectId)}`)),

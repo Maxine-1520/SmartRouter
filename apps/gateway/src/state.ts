@@ -2,7 +2,21 @@ import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+export interface ProjectPrompt { before: string; after: string }
+export function promptText(value: unknown): string {
+  if (typeof value !== 'string' || value.length > 4000 || value.includes('\0')) throw new Error('提示词须为 4000 字以内的文本');
+  return value.trim();
+}
+
+export function sessionTemplate(key: KeyRecord, session: string) {
+  const overrides = key.sessionTemplates;
+  return overrides && Object.hasOwn(overrides, session) ? overrides[session] : key.guidanceTemplate;
+}
+
 export interface KeyRecord {
+  sessionTemplates?: Record<string,string>;
+  guidanceTemplate?: string;
+  projectPrompts?: Record<string, ProjectPrompt>;
   /** sha256(secret) 的前 16 位十六进制，用于展示与管理 */
   id: string;
   /** sha256(secret) 十六进制；网关只保存摘要，不保存秘密本身 */
@@ -235,12 +249,15 @@ export class GatewayState {
     return { ...record };
   }
 
-  update(id: string, patch: { note?: string; revoked?: boolean; providers?: unknown; policy?: unknown }): KeyRecord {
+  update(id: string, patch: { guidanceSession?: unknown; guidanceTemplate?: unknown; note?: string; revoked?: boolean; providers?: unknown; policy?: unknown }): KeyRecord {
     const key = this.byId(id);
     const policy = patch.policy === undefined ? undefined : parsePolicy(patch.policy);
     if (patch.providers !== undefined && (!Array.isArray(patch.providers) || patch.providers.some((p) => !PROVIDERS.includes(p as Provider)))) {
       throw new Error('对话类型无效');
     }
+    const template = patch.guidanceTemplate === undefined ? undefined : promptText(patch.guidanceTemplate);
+    const scope = patch.guidanceSession;
+    if (scope !== undefined && (typeof scope !== 'string' || !/^[\w-]{1,160}$/.test(scope) || template === undefined)) throw new Error('无效的会话 ID');
     if (patch.note !== undefined) {
       if (patch.note.length > 120) throw new Error('备注最多 120 字');
       key.note = patch.note;
@@ -248,6 +265,11 @@ export class GatewayState {
     if (patch.providers !== undefined) {
       const list = patch.providers as Provider[];
       key.providers = PROVIDERS.filter((p) => list.includes(p));
+    }
+    if (template !== undefined) {
+      if (typeof scope !== 'string') key.guidanceTemplate = template || undefined;
+      else if (template) key.sessionTemplates = { ...key.sessionTemplates, [scope]:template };
+      else if (key.sessionTemplates) delete key.sessionTemplates[scope];
     }
     if (policy) key.policy = policy;
     if (patch.revoked !== undefined) key.revokedAt = patch.revoked ? (key.revokedAt ?? Date.now()) : null;
@@ -285,8 +307,18 @@ export class GatewayState {
     const key = this.byId(id);
     key.projects = key.projects.filter((p) => p !== path);
     if (key.folders) delete key.folders[path];
+    if (key.projectPrompts) delete key.projectPrompts[path];
     this.save();
     return { ...key };
+  }
+
+  setPrompt(id: string, path: string, before: unknown, after: unknown) {
+    const key = this.byId(id);
+    if (key.revokedAt || !key.projects.includes(path)) throw new Error('项目不属于此 Key');
+    const prompt = { before: promptText(before), after: promptText(after) };
+    if (prompt.before || prompt.after) key.projectPrompts = { ...key.projectPrompts, [path]: prompt };
+    else if (key.projectPrompts) delete key.projectPrompts[path];
+    this.save();
   }
 
   setFolder(id: string, projectPath: string, folder: string): KeyRecord {

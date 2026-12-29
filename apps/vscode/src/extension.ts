@@ -184,6 +184,26 @@ export function activate(context: vscode.ExtensionContext) {
     tree.refresh();
     void vscode.window.showInformationMessage('已创建 VPS 项目 · ' + safeLabel(projectView(data.project).name));
   });
+  command('prompt', async (entry) => {
+    const client = requireClient();
+    const target = entry?.kind === 'project' ? entry : (await vscode.window.showQuickPick((await tree.roots()).map(e=>
+      ({label:String(e.label),entry:e})),{title:'设置项目提示词'}))?.entry;
+    if (!target || current !== client || ownerOf(target)!==client) return;
+    const pid=id(target.project.projectId);
+    const p=(await client.http<{projects:Project[]}>('GET','/v1/projects')).projects.find(x=>x.projectId===pid);
+    if(!p || current!==client) return;
+    if(p.projectPrompt===undefined) throw new Error('请更新网关至 0.43.0');
+    const edit=(title:string,value='')=>vscode.window.showInputBox({title:target.project.name+' · '+title,value,
+      prompt:'同一 Key 共享。留空清除，Esc 取消。多行文本可在桌面或网页编辑。',
+      validateInput:s=>s.length>4000?'最多 4000 字':undefined});
+    if ([p.projectPrompt?.before,p.projectPrompt?.after].some(s=>s?.includes('\n'))) throw new Error('当前为多行提示词，请在桌面或网页编辑以保留换行。');
+    const before=await edit('前置提示词',p.projectPrompt?.before);
+    if(before===undefined || current!==client)return;
+    const after=await edit('后置提示词',p.projectPrompt?.after);
+    if(after===undefined || current!==client)return;
+    await client.http('PUT','/v1/projects/'+encodeURIComponent(pid)+'/prompt',{before,after});
+    void vscode.window.showInformationMessage('已保存项目提示词');
+  });
   command('start', async (entry) => {
     const client = requireClient();
     const target = entry?.kind === 'project' ? entry : (await vscode.window.showQuickPick((await tree.roots()).map((e) =>

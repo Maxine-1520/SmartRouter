@@ -87,6 +87,8 @@ export interface AgyQuotaGroup {
 export type GatewayLoadByProvider = Record<'claude' | 'codex', { active: number; queued: number }> & { agy?: { active: number; queued: number } };
 
 export interface GatewayKeyView {
+  guidanceTemplate?: string;
+  sessionTemplates?: Record<string,string>;
   id: string;
   note: string;
   createdAt: number;
@@ -115,7 +117,7 @@ export interface KeyPolicy {
   /** 仅允许此 Key 显式申请原生 Full Access。缺省关闭，不决定某一轮的执行权限。 */
   nativeFullAccess?: boolean;
 }
-export type KeyPatch = { policy?: KeyPolicy; note?: string; revoked?: boolean; providers?: KeyProvider[] };
+export type KeyPatch = { guidanceSession?: string; guidanceTemplate?: string; policy?: KeyPolicy; note?: string; revoked?: boolean; providers?: KeyProvider[] };
 
 /** 一把 Key 当前的运行情况 */
 export interface KeyRuntime {

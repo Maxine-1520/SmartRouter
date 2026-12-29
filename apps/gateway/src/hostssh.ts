@@ -105,6 +105,17 @@ export const RENDER_HINT = '你的回复会在 SmartRouter 图形界面里渲染
 export const NO_ARTIFACT_HINT = '不要把文章、报告、方案、页面等内容发布到 claude.ai（不要用 Artifact 发布工具，也不要用 Claude Docs 等 claude.ai 文档工具新建文档）：用户只在 SmartRouter 里看你的回复。内容直接写在回复里；需要保存成文件时，写到项目目录（或用户指定的位置）。只有用户明确要求发布到 claude.ai 时才这样做。';
 
 /** 没有本机远程控制时（例如在手机上对话）附给 Claude 的说明。 */
+export function guidanceFor(template: string | undefined, fallback: string, project: string,
+  local?: { host: string; folder: string; ssh: string }) {
+  if (!template) return fallback;
+  const fields: Record<string,string> = { default: fallback, project, host: local?.host ?? '', folder: local?.folder ?? '', ssh: local?.ssh ?? '' };
+  return template.replace(/\{\{(default|project|host|folder|ssh)\}\}/g, (_, k: string) => fields[k]!);
+}
+
+export function projectInput(text: string, prompt?: { before: string; after: string }) {
+  return prompt ? [prompt.before, text, prompt.after].filter(Boolean).join('\n\n') : text;
+}
+
 export function serverGuidance(pcOffline = false): string {
   const base = `${DISK_REMINDER}\n\n${RENDER_HINT}\n\n${NO_ARTIFACT_HINT}`;
   return pcOffline ? `用户正在手机上对话，用户的电脑当前不在线：这次无法操作电脑上的项目文件夹，需要时请告诉用户先打开电脑上的客户端。\n\n${base}` : base;

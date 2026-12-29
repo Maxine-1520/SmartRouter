@@ -5,9 +5,9 @@ import { NativeApprovals } from './native-approvals.js';
 import { NativeHistory, type NativeSession } from './native-history.js';
 import { goalCommand, modelInput, NativeInputError, parseCommand } from './native-commands.js';
 import { codexLauncher } from './codex-rpc.js';
-import { serverGuidance } from './hostssh.js';
+import { guidanceFor, projectInput, serverGuidance } from './hostssh.js';
 import { managedRoot } from './project-files.js';
-import { nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
+import { sessionTemplate, nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 interface Config {
   stateDir: string;
@@ -173,7 +173,7 @@ export class NativeCodex extends NativeHistory {
     this.requireLive(run);
     const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads, run.fullAccess);
     const model = typeof options.model === 'string' ? options.model : undefined;
-    const settings = { ...request, model, developerInstructions: serverGuidance() };
+    const settings = { ...request, model, developerInstructions: guidanceFor(sessionTemplate(run.key, s.id), serverGuidance(), root) };
     const result = original
       ? await rpc.request('thread/resume', { ...settings, threadId: original, excludeTurns: true })
       : await rpc.request('thread/start', settings);
@@ -219,7 +219,7 @@ export class NativeCodex extends NativeHistory {
       const effort = typeof options.effort === 'string' && /^(none|minimal|low|medium|high|xhigh)$/.test(options.effort) ? options.effort : undefined;
       const collaborationMode = run.model ? { mode: command.kind === 'plan' ? 'plan' : 'default',
         settings: { model: run.model, reasoning_effort: effort ?? result.reasoningEffort ?? null, developer_instructions: null } } : undefined;
-      response = await rpc.request('turn/start', { threadId, input: modelInput(text, options), model, effort, collaborationMode });
+      response = await rpc.request('turn/start', { threadId, input: modelInput(projectInput(text, run.key.projectPrompts?.[s.projectPath]), options), model, effort, collaborationMode });
     }
     const turnId = (response.turn as Frame | undefined)?.id;
     if (!this.live(run)) return;

@@ -10,7 +10,7 @@ import { WebSocketServer } from 'ws';
 import { Admission, poolOf } from './admission.js';
 import { ChatHub } from './chat.js';
 import { sessionOptions } from './session-policy.js';
-import { hostGuidance, serverGuidance } from './hostssh.js';
+import { guidanceFor, projectInput, hostGuidance, serverGuidance } from './hostssh.js';
 import { Interjections } from './interject.js';
 import { StopGuard } from './stopguard.js';
 import { CloudCli, UpstreamError } from './cloudcli.js';
@@ -24,7 +24,7 @@ import { inspectFile, managedRoot } from './project-files.js';
 import { CodexSessions } from './codex-sessions.js';
 import { Ownership, NotFound, type CloudProject } from './ownership.js';
 import { AgyRuntime, type AgyOptions } from './agy.js';
-import { GatewayState, USD_CNY, digestOf, policyOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
+import { GatewayState, sessionTemplate, USD_CNY, digestOf, policyOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
 
 import { adminSocketPath, Certificates, RETRY_MS, type TlsStatus } from './cert.js';
 import type { AcmeOptions, IssuedCert } from './acme.js';
@@ -542,7 +542,7 @@ export class Gateway {
       const snap = this.admission.snapshot();
       return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), limits: snap.limits, server: { active: snap.active, queued: snap.queued }, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
     }
-    const withFolder = <P extends { path: string }>(p: P) => ({ ...p, localFolder: policyOf(key).host ? this.state.folderOf(key.id, p.path) ?? null : null });
+    const withFolder = <P extends { path: string }>(p: P) => ({ ...p, projectPrompt: key.projectPrompts?.[p.path] ?? null, localFolder: policyOf(key).host ? this.state.folderOf(key.id, p.path) ?? null : null });
     // 项目里的 Antigravity 对话（网关自己记录）与 CloudCLI 的对话合在一起，按最近活动排序
     const localSessions = (path: string) => [...(nativeOnly() ? [] : this.agy.list(path)), ...this.native.list(path, key.id)];
     const withLocal = (p: CloudProject): CloudProject => {
@@ -671,6 +671,16 @@ export class Gateway {
       // 顶层是 Claude（旧客户端只认这部分），Codex 单独放在 codex 里（0.24.0 起），Antigravity 放在 agy 里（0.35.0 起）
       return json(res, 200, { ...summarize(this.keyUsage(record), opts), codex: summarize(this.keyUsage(record, 'codex'), opts), agy: summarize(this.keyUsage(record, 'agy'), opts) });
     }
+    if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/prompt$/))) {
+      const project = await own.project(key, m[1]!);
+      const body = await readBody(req);
+      const current = this.state.byDigest(key.digest);
+      if (!current?.projects.includes(project.path)) throw new NotFound('项目');
+      try { this.state.setPrompt(current.id, project.path, body.before, body.after); }
+      catch (err) { throw new UpstreamError(400, (err as Error).message, 'INVALID_PROMPT'); }
+      this.hub.notifyAll(current.id, { kind: 'cf_projects_changed' });
+      return json(res, 200, { saved: true });
+    }
     if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/folder$/))) {
       const project = await own.project(key, m[1]!);
       if (!policyOf(key).host) throw new UpstreamError(403, '本机回连未启用', 'HOST_DISABLED');
@@ -797,7 +807,11 @@ export class Gateway {
         const host = policy.host && !(provider === 'codex' && policy.codexWorkspaceOnly) ? key.host : undefined;
         // 定时消息到点时电脑是否在线无法预知：电脑上定的、或手机定时电脑正在线，都附本机说明
         const useHost = host && folder && (!mobile || this.hub.hostOnline(key.id));
-        if (!text.startsWith('/')) content = `${text}\n\n${useHost ? hostGuidance(host, folder, this.hostSsh.configPath(key.id), this.hostSsh.alias(key.id)) : serverGuidance(Boolean(folder) && mobile)}`;
+        if (projectPath && !text.trimStart().startsWith('/')) {
+          const local = useHost ? { host: host.hostname, folder, ssh: 'ssh -F ' + this.hostSsh.configPath(key.id) + ' ' + this.hostSsh.alias(key.id) } : undefined;
+          const fallback = useHost ? hostGuidance(host, folder, this.hostSsh.configPath(key.id), this.hostSsh.alias(key.id)) : serverGuidance(Boolean(folder) && mobile);
+          content = projectInput(text + '\n\n' + guidanceFor(sessionTemplate(key, sessionId), fallback, projectPath, local), key.projectPrompts?.[projectPath]);
+        }
         if (nativeOnly() || !projectPath || !this.state.byDigest(key.digest)?.projects.includes(projectPath)) throw new NotFound('会话');
         const options = sessionOptions(key, provider, body.options);
         const created = await this.cloud.data<ScheduledMessage>('POST', '/api/scheduled-messages', { sessionId, content, options, scheduledFor: when.toISOString() });
@@ -965,7 +979,7 @@ export class Gateway {
         return this.state.issue(String(request.digest ?? ''), String(request.note ?? ''));
       case 'keys.update': {
         const before = policyOf(this.state.byId(id));
-        const key = this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers, policy: request.policy });
+        const key = this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers, policy: request.policy, guidanceTemplate: request.guidanceTemplate, guidanceSession: request.guidanceSession });
         this.native.enforce(id);
         if (key.revokedAt || request.policy !== undefined || request.providers !== undefined) {
           this.invalidateReads(id);

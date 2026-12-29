@@ -30,6 +30,7 @@ const api: ClientApi = {
     me: () => invoke('api:me'),
     projects: () => invoke('api:projects'),
     createProject: (name, folder) => invoke('api:createProject', name, folder),
+    setPrompt: (id, before, after) => invoke('api:setPrompt', id, before, after),
     setFolder: (projectId, folder) => invoke('api:setFolder', projectId, folder),
     renameProject: (projectId, displayName) => invoke('api:renameProject', projectId, displayName),
     deleteProject: (projectId) => invoke('api:deleteProject', projectId),

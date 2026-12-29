@@ -81,6 +81,7 @@ export interface ProviderOption {
 }
 
 export interface Project {
+  projectPrompt?: { before: string; after: string } | null;
   projectId: string;
   path: string;
   displayName: string;
@@ -285,6 +286,7 @@ export interface ClientApi {
     projects(): Promise<Project[]>;
     /** folder：电脑上必填（本机文件夹）；手机不传 */
     createProject(name: string, folder?: string): Promise<Project>;
+    setPrompt(projectId: string, before: string, after: string): Promise<unknown>;
     setFolder(projectId: string, folder: string): Promise<Project>;
     renameProject(projectId: string, displayName: string): Promise<void>;
     deleteProject(projectId: string): Promise<void>;

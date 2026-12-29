@@ -1165,6 +1165,29 @@ describe('gateway', () => {
     await a.next((f) => f.kind === 'complete');
     expect(await sendAndSee('g6')).toBe('task');
     await a.next((f) => f.kind === 'complete');
+    const route = '/v1/projects/'+projectA+'/prompt';
+    const id = digestOf(secretA).slice(0,16);
+    const prompt = { before:'开头', after:'结尾' };
+    expect((await api(secretB,'PUT',route,prompt)).status).toBe(404);
+    expect((await api(secretA,'PUT',route,{...prompt,after:'x'.repeat(4001)})).status).toBe(400);
+    expect((await api(secretA,'PUT',route,prompt)).status).toBe(200);
+    try {
+      gateway.manage({op:'keys.update',id,guidanceTemplate:'电脑 {{host}} {{folder}}'});
+      gateway.manage({op:'keys.update',id,guidanceSession:sessionA,guidanceTemplate:'独立模板'});
+      expect(await sendAndSee('override')).toBe('开头\n\ntask\n\n独立模板\n\n结尾');
+      await a.next((f)=>f.kind==='complete');
+      gateway.manage({op:'keys.update',id,guidanceSession:sessionA,guidanceTemplate:''});
+      expect(await sendAndSee('withPrompt')).toBe('开头\n\ntask\n\n电脑 MY-PC E:\\new\n\n结尾');
+      await a.next((f)=>f.kind==='complete');
+    } finally {
+      gateway.manage({op:'keys.update',id,guidanceTemplate:''});
+      await api(secretA,'PUT',route,{before:'',after:''});
+    }
+    // Clearing a template must restore automatic guidance once, including on existing threads.
+    expect(await sendAndSee('restore-default')).toMatch(/^task\n\n本机是 MY-PC/);
+    await a.next((f)=>f.kind==='complete');
+    expect(await sendAndSee('after-restore')).toBe('task');
+    await a.next((f)=>f.kind==='complete');
     a.ws.close();
   });
 
