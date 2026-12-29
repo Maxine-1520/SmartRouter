@@ -1,5 +1,17 @@
 # 发布流程
 
+## 研究工作台分支
+
+每次构建在根目录 [CHANGELOG.md](../CHANGELOG.md) 的版本表中加一行，按新到旧补充功能变化、兼容条件和升级或回退注意事项。插件单独修复也要记录。表中的 Android 括号内为 `versionCode`。沿用上游的 `## 2.6` 形式标识主次版本，在正文注明完整版本。仅整理或推送源码时无需新建标签。
+
+1. 核对根目录及 `apps/manager`、`apps/client`、`apps/mobile` 的 `package.json` 版本，检查 Android 的 `versionName` 和递增的 `versionCode`。网关改动需同步 `apps/gateway/package.json` 和 `apps/gateway/src/version.ts`。扩展版本在 `apps/vscode/package.json`。
+2. 先按[工作台手册](CODEX.md)检查依赖、类型和测试。在 Windows 根目录按需运行 `pnpm dist:manager`、`pnpm dist:client`、`pnpm --filter smartrouter-workbench package` 和 `pnpm --filter @claudefans/mobile apk:research`。管理端打包会先构建浏览器资源和网关。研究版 APK 使用独立应用标识，首次生成的签名材料需另行安全保管，后续构建先确认同一签名仍可用。
+3. 核对内置网关版本、VSIX 清单、APK 应用 ID、签名和版本。把本次交付的文件与摘要放在独立的版本目录，保留可回退的软件和配置。提交前排除安装包、个人配置、密钥与测试数据。
+
+**下方是上游发布流程。** `scripts/release.mjs publish` 要求跟踪 `origin/main`，会推送主分支和标签并创建 GitHub Release。脚本使用两段式 Android 版本名和原版 APK，未收集研究版 APK 或 VSIX。研究工作台分支不要直接套用这套发布命令。
+
+## 上游发布命令
+
 发布用 `scripts/release.mjs` 一步步完成，都在 Windows 本机的仓库根目录执行（`pnpm release <步骤>` 同样可以）。
 
 ```sh
