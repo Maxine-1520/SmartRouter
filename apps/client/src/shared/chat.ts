@@ -69,7 +69,7 @@ export interface ChatState {
   permissions: PendingPermission[];
   /** 需要重新读取历史（例如重连时这一轮已经结束） */
   needsReload: boolean;
-  tokenUsage?: { used?: number; total?: number };
+  tokenUsage?: { used?: number; total?: number; reportedWindow?: number };
   /** 仍在运行的后台任务：Claude Code 会在它们结束后自己再开一轮 */
   background: BackgroundTask[];
 }
@@ -309,13 +309,18 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
     case 'error':
       push({ type: 'notice', id, text: textOf(f.content ?? f.error) || '运行出错', level: 'error' });
       return s;
-    case 'protocol_error':
+    case 'protocol_error': {
       // 要停的后台任务已经不在了（刚好自己结束，或已被停掉）：去掉它的显示即可，不算出错，也不影响正在进行的这一轮
       if (f.code === 'NO_SUCH_TASK') return typeof f.taskId === 'string' ? { ...s, background: s.background.filter((t) => t.taskId !== f.taskId) } : s;
+      // 拒绝的是追加请求时保留原运行轮次和停止按钮。旧网关没有 isProcessing 时按插话 ID 判断。
+      const interjected = typeof f.clientMessageId === 'string' && s.items.some(i =>
+        i.type === 'user' && i.interject && i.clientMessageId === f.clientMessageId);
+      const keepRunning = f.code === 'RUN_IN_PROGRESS' || f.isProcessing === true || interjected;
       // 没发出去的那条消息从对话里拿掉（界面会把它放回输入框），不留一个看似发出去了的气泡
       if (typeof f.clientMessageId === 'string') s.items = s.items.filter((i) => !(i.type === 'user' && i.clientMessageId === f.clientMessageId));
       push({ type: 'notice', id, text: protocolErrorText(f), level: 'error' });
-      return { ...s, queuePosition: null, running: f.code === 'RUN_IN_PROGRESS' ? s.running : false, items: settlePending(s.items) };
+      return { ...s, queuePosition: null, running: keepRunning && s.running, items: keepRunning ? s.items : settlePending(s.items) };
+    }
     case 'complete':
       // 一轮结束：以服务器历史记录为准重新读取，保证显示与实际记录一致
       // 用户停止（aborted）时进程已被结束，后台任务也随之停止

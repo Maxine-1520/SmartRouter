@@ -13,6 +13,8 @@ import { systemMemory } from './memory.js';
 import { CpuTamer } from './cputame.js';
 import { ChatHub } from './chat.js';
 import { ScheduledQueue, type ScheduledMessage } from './scheduled.js';
+import { ContextViolation, effectiveFor, modelName } from './run-context.js';
+import { validateContextPolicy } from '../../../packages/core/src/context-policy.js';
 import { ProjectFolders, folderBusy, folderConflict } from './project-folders.js';
 import { stripGuidance } from './hostssh.js';
 import { Interjections } from './interject.js';
@@ -281,6 +283,18 @@ export class Gateway {
   readonly agy: AgyRuntime;
   readonly native: NativeCodex;
   private readonly nativeModels = new NativeModelList();
+  private readonly modelLimits = new Map<string, number>();
+
+  private async loadNativeModels() {
+    const list = await this.nativeModels.list(this.config.codexBin, this.config.codexHome);
+    // 仅信任网关直接读取的模型元数据。短时读取失败不抹掉已经知道的上限。
+    for (const model of list) {
+      if (typeof model.modelLimit === 'number' && Number.isSafeInteger(model.modelLimit) && model.modelLimit > 0) {
+        this.modelLimits.set(model.value.toLowerCase(), model.modelLimit);
+      }
+    }
+    return list;
+  }
   readonly skills: CodexSkills;
   /** 额度：只在管理端手动刷新时查询，查到新数值就推送给所有在线客户端 */
   readonly quota: QuotaProbe;
@@ -381,7 +395,7 @@ export class Gateway {
       },
       agy: () => this.agy.quota(),
     });
-    this.agy = new AgyRuntime({ stateDir: config.stateDir, ...config.agy, emit: (sessionId, keyId, frame) => this.hub?.localFrame(sessionId, keyId, frame), log });
+    this.agy = new AgyRuntime({ stateDir: config.stateDir, ...config.agy, contextRevision: () => this.state.contextRevision, emit: (sessionId, keyId, frame) => this.hub?.localFrame(sessionId, keyId, frame), log });
     if ((config.tls ?? 'acme') === 'acme') {
       if (!config.publicOrigin) throw new Error('配置缺少 publicOrigin，无法申请证书');
       this.certs = new Certificates(config.stateDir, new URL(config.publicOrigin).hostname, { directory: config.acmeDirectory, log, obtain: config.acmeObtain });
@@ -427,7 +441,8 @@ export class Gateway {
       sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path) });
+    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
+      loadNativeModels: () => this.loadNativeModels(), knownModelLimit: (model) => this.modelLimits.get(model.toLowerCase()) });
     this.schedules = new ScheduledQueue(config.stateDir, this, log);
     this.folders = new ProjectFolders(this);
   }
@@ -547,6 +562,7 @@ export class Gateway {
         if (owner) this.admission.markRunning(s.sessionId, owner.id, poolOf(s.provider));
       }
       this.admission.reconcile(ids);
+      this.hub.pruneContexts();
       // 有未送达插话、但已彻底空闲的会话（例如后台任务被停掉、Claude 没有再开一轮）：改作下一条消息发出
       for (const sessionId of this.interjections.pendingSessions()) {
         if (!this.busy(sessionId) && !ids.has(sessionId)) this.interjections.sessionFinished(sessionId);
@@ -622,7 +638,24 @@ export class Gateway {
 
     if (method === 'GET' && path === '/v1/me') {
       const snap = this.admission.snapshot();
-      return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
+      return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), contextRevision: this.state.contextRevision, limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
+    }
+    if (method === 'GET' && path === '/v1/context') {
+      const engine = url.searchParams.get('engine');
+      if (engine !== 'native' && engine !== 'codex' && engine !== 'claude' && engine !== 'agy') {
+        throw new UpstreamError(400, '未知对话引擎', 'INVALID_ENGINE');
+      }
+      const check = () => {
+        const current = this.state.byDigest(key.digest);
+        if (current !== key || (engine === 'native' ? !policyOf(current).native : !!policyOf(current).nativeOnly) ||
+            providerDenied(current, engine === 'native' ? 'codex' : engine)) throw new NotFound('模型上下文');
+      };
+      check();
+      const model = modelName(engine, url.searchParams.get('model') ?? undefined);
+      if (model && engine === 'native') await this.loadNativeModels();
+      check();
+      const known = engine === 'native' && model ? this.modelLimits.get(model.toLowerCase()) : undefined;
+      return json(res, 200, effectiveFor(this.state, key.id, engine, model, known));
     }
     const mobile = ['mobile', 'vscode'].includes(String(req.headers['x-smartrouter-client'] ?? ''));
     const checkDesktop = () => {
@@ -1048,7 +1081,7 @@ export class Gateway {
       const provider = url.searchParams.get('provider') === 'codex' ? 'codex' : 'claude';
       if (provider === 'codex' && url.searchParams.get('native') === '1') {
         if (!policyOf(key).native || providerDenied(key, provider)) throw new NotFound('模型');
-        const list = await this.nativeModels.list(this.config.codexBin, this.config.codexHome);
+        const list = await this.loadNativeModels();
         if (list.length) return json(res, 200, { provider, models: { OPTIONS: list } });
       }
       return json(res, 200, await this.cloud.data('GET', `/api/providers/${provider}/models`));
@@ -1119,9 +1152,33 @@ export class Gateway {
       }
       case 'keys.resetUsage':
         return this.state.resetUsage(id);
-      case 'keys.delete':
+      case 'keys.delete': {
+        const previous = this.state.contextRevision;
         this.state.remove(id);
+        if (this.state.contextRevision !== previous) this.hub.contextChanged();
         return { id };
+      }
+      case 'context.get':
+        return this.state.contextPolicy;
+      case 'context.update': {
+        const policy = validateContextPolicy(request.policy);
+        if (policy.enabled && this.modelLimits.size) {
+          // 用目录公布的上限校验所有继承组合（含通配规则和 90% 压缩约束），不把目录快照写进配置。
+          const check = structuredClone(policy);
+          const native = check.server.filter((r) => r.engine === 'native');
+          for (const [model, limit] of this.modelLimits) {
+            const exact = native.find((r) => r.model.toLowerCase() === model);
+            if (exact) exact.modelLimit = Math.min(exact.modelLimit ?? limit, limit);
+            else if (!native.length || native.some((r) => r.model === '*')) {
+              check.server.push({ engine: 'native', model, modelLimit: limit });
+            }
+          }
+          validateContextPolicy(check);
+        }
+        const saved = this.state.setContextPolicy(policy);
+        this.hub.contextChanged();
+        return saved;
+      }
       case 'keys.assignProject': {
         this.ownership.invalidate();
         const key = this.state.assignProject(id, String(request.path ?? ''));
@@ -1184,6 +1241,12 @@ export class Gateway {
   }
 
   async manageAsync(request: Record<string, unknown>): Promise<unknown> {
+    if (request.op === 'context.update') {
+      const policy = validateContextPolicy(request.policy);
+      if (policy.enabled && [...policy.server, ...Object.values(policy.keys).flat()].some((r) => r.engine === 'native')) {
+        await this.loadNativeModels();
+      }
+    }
     // 额度：refresh=true 时查询一次（管理端"刷新 Claude 额度"），否则只返回缓存
     if (request.op === 'quota') return request.refresh === true ? await this.quota.refresh() : (this.quota.peek() ?? null);
     // 清理 1.6 以前定时查询额度留下的空项目（/tmp/safe-code-usage-*）
@@ -1207,6 +1270,7 @@ export class Gateway {
     const server = createHttpsServer({ requestTimeout: 60_000, headersTimeout: 15_000, keepAliveTimeout: 30_000 }, (req, res) => {
       this.route(req, res).catch((error) => {
         if (res.headersSent) return res.destroy();
+        if (error instanceof ContextViolation) return json(res, error.status, { error: { code: error.code, message: error.message, effective: error.effective } });
         if (error instanceof NotFound || error instanceof UpstreamError) return fail(res, error.status, error.code, error.message);
         log('请求处理异常：' + (error as Error).stack);
         fail(res, 500, 'INTERNAL', '网关内部错误');

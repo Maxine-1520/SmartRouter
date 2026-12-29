@@ -16,6 +16,8 @@ import { GATEWAY_VERSION } from '../../../gateway/src/version';
 import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch } from '@shared/types';
 import type { Fleet } from './fleet';
 import type { TicketStore } from './store';
+import type { ContextPolicy } from '../shared/context';
+import { contextRequest, type ContextRequest } from './context';
 
 export const BUNDLED_GATEWAY_VERSION = GATEWAY_VERSION;
 
@@ -200,6 +202,23 @@ export class GatewayService {
 
   usage(id: string, days: number) {
     return this.admin<GatewayUsageView>(id, { op: 'usage.summary', days, tz: new Date().getTimezoneOffset() }, true);
+  }
+
+  private context(id: string, request: ContextRequest) {
+    return this.serial(id, async () => {
+      const manifest = await this.manifest(id);
+      const prefix = await this.prefix(id);
+      return contextRequest(manifest.version, request, (body, idempotent) =>
+        gatewayAdmin(this.fleet.connection(id).ssh, prefix, manifest, body, { idempotent }));
+    });
+  }
+
+  getContext(id: string) {
+    return this.context(id, { op: 'context.get' });
+  }
+
+  updateContext(id: string, policy: ContextPolicy) {
+    return this.context(id, { op: 'context.update', policy });
   }
 
   setLimits(id: string, limits: GatewayLimits) {

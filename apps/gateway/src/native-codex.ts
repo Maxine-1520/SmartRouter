@@ -38,6 +38,7 @@ interface Run {
   canceling: boolean;
   cancelTimer?: NodeJS.Timeout;
   continuation?: NodeJS.Timeout;
+  contextRevision: number;
   goalActive?: boolean;
   replay: RunReplay;
   model?: string;
@@ -47,6 +48,7 @@ interface Run {
 
 const trim = (x: unknown, n = 4000) => typeof x === 'string' ? x.slice(0, n) : '';
 const items = (x: unknown) => Array.isArray(x) ? x as Frame[] : [];
+class ContextRejected extends NativeInputError {}
 const sandboxError = 'Codex 返回的工作目录、沙箱或审批策略与请求不符，已停止。';
 
 /** 网关独占新建的 cx-* 线程。每个运行中会话独立持有一个 stdio 连接，结束后释放 VPS 内存。 */
@@ -93,10 +95,12 @@ export class NativeCodex extends NativeHistory {
     if (!session || session.keyId !== key.id || this.runs.has(id)) return false;
     let ready!: () => void;
     const firstTurn = new Promise<void>((resolve) => { ready = resolve; });
-    const run: Run = { key, session, ready, firstTurn, fullAccess: false, restrictReads: !!policyOf(key).restrictReads, started: false, canceling: false, compact: false, compacted: false,
+    const contextRevision = typeof options.contextRevision === 'number' ? options.contextRevision : this.cfg.state.contextRevision;
+    const run: Run = { key, session, ready, firstTurn, contextRevision, fullAccess: false, restrictReads: !!policyOf(key).restrictReads, started: false, canceling: false, compact: false, compacted: false,
       replay: new RunReplay(id) };
     this.runs.set(id, run);
     void this.start(run, display, options).catch((err) => {
+      if (err instanceof ContextRejected) this.emit(run, { kind: 'cf_context_rejected', reason: err.message }, false);
       this.finish(run, err instanceof NativeInputError ? err.message :
         run.restrictReads && !run.started ? '受限线程未能启动，请检查 Codex 版本、登录和系统沙箱对命名权限配置的支持。'
           : 'Codex 原生操作失败，请检查服务器版本、登录状态与项目目录。');
@@ -106,10 +110,12 @@ export class NativeCodex extends NativeHistory {
 
   private requireLive(run: Run) {
     if (!this.live(run) || run.canceling || !this.authorized(run)) throw new NativeInputError('本轮已停止或权限已变更。');
+    if (run.contextRevision !== this.cfg.state.contextRevision) throw new ContextRejected('上下文策略已更新，请确认设置后重试。');
   }
 
   private async start(run: Run, display: string, options: Frame) {
     const { session: s } = run;
+    this.requireLive(run);
     const command = parseCommand(display);
     const contextError = codexContextError(options);
     if (contextError) throw new NativeInputError(contextError);
@@ -181,6 +187,9 @@ export class NativeCodex extends NativeHistory {
       ? await rpc.request('thread/resume', { ...settings, threadId: original, excludeTurns: true })
       : await rpc.request('thread/start', settings);
     this.requireLive(run);
+    if (options.contextManaged && model && trim(result.model).toLowerCase() !== model.toLowerCase()) {
+      throw new ContextRejected('Codex 未确认受管模型，已停止。请重新选择模型。');
+    }
     const thread = result.thread as Frame;
     const checked = verifiedAccess(request, result);
     if (!checked || typeof thread?.id !== 'string' || !thread.id || (original && thread.id !== original) ||
@@ -232,6 +241,9 @@ export class NativeCodex extends NativeHistory {
   /** RPC 的回复与 turn/started 可能以任意顺序到达，每轮只通知一次。 */
   private beginTurn(run: Run, turnId: string) {
     if (run.turnId || !turnId || !this.live(run)) return;
+    if (run.continuation && run.contextRevision !== this.cfg.state.contextRevision) {
+      return this.finish(run, '上下文策略已更新，已停止目标续跑。请确认设置后再继续。');
+    }
     clearTimeout(run.continuation);
     run.continuation = undefined;
     run.turnId = turnId;
@@ -283,6 +295,9 @@ export class NativeCodex extends NativeHistory {
       const failure = turn.status === 'failed' ? 'Codex 本轮执行失败。请检查模型可用性和登录状态。'
         : run.compact && !run.compacted ? '没有收到压缩完成事件。' : undefined;
       if (!failure && !run.canceling && run.goalActive) {
+        if (run.contextRevision !== this.cfg.state.contextRevision) {
+          return this.finish(run, '上下文策略已更新，已停止目标续跑。请确认设置后再继续。');
+        }
         // App Server 自己启动下一轮，不能在这里补发 turn/start。短暂等待以兼容只保存目标的版本。
         run.approvals?.clear();
         run.turnId = undefined;

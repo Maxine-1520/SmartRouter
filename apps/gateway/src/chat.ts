@@ -1,4 +1,5 @@
-import { codexContextError, hasCodexContext } from '../../../packages/core/src/codexContext.js';
+import { hasCodexContext } from '../../../packages/core/src/codexContext.js';
+import { ContextViolation, resolveRunContext, type RunContext } from './run-context.js';
 import WebSocket from 'ws';
 import type { UploadStore } from './uploads.js';
 import { poolOf, type Admission, type Job, type QueueInfo } from './admission.js';
@@ -9,11 +10,13 @@ import type { StopGuard } from './stopguard.js';
 import type { TunnelPeer, Tunnels } from './tunnel.js';
 import type { Ownership } from './ownership.js';
 import type { NativeCodex } from './native-codex.js';
-import type { AgyRuntime } from './agy.js';
+import { parseCommand } from './native-commands.js';
+import { AGY_AUTO_COMPACT_TOKENS, type AgyRuntime } from './agy.js';
 import { sessionOptions } from './session-policy.js';
 import { sessionTemplate, nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 type Frame = Record<string, unknown>;
+type Restorable = Pick<Job, 'keyId' | 'sessionId' | 'message'>;
 
 /** 说明文字有改动时加一：已有会话的下一条消息会重新附上一次新说明。 */
 const GUIDANCE_VERSION = 'g5';
@@ -39,6 +42,8 @@ export interface ChatContext {
   isForking?(sessionId: string): boolean;
   isChanging?(sessionId: string): boolean;
   isBinding?(projectPath: string): boolean;
+  loadNativeModels?(): Promise<unknown>;
+  knownModelLimit?(model: string): number | undefined;
   /** 当前缓存的额度：客户端连上时先推一次 */
   quota?(): unknown;
   /** 停止单个后台任务后的复查时间（毫秒），测试时缩短 */
@@ -88,7 +93,40 @@ export class ChatHub {
   /** 因客户端离线等原因被取消的排队消息：等客户端回来打开这个对话时，还给它放回输入框 */
   private readonly returned = new Map<string, Frame>();
 
+  private readonly runContexts = new Map<string, { keyId: string; value: RunContext; draft?: Restorable }>();
+
   constructor(readonly ctx: ChatContext) {}
+
+  contextChanged() {
+    this.broadcast({ kind: 'cf_context_changed', contextRevision: this.ctx.state.contextRevision });
+  }
+
+  /** 保留当轮参数。管理端后来收紧上限时，只通知重查策略，不改写进行中的轮次。 */
+  runContext(keyId: string, sessionId: string) {
+    const entry = this.runContexts.get(sessionId);
+    if (entry?.keyId !== keyId) return;
+    if (!(this.ctx.busy?.(sessionId) ?? this.ctx.admission.isActive(sessionId))) {
+      this.runContexts.delete(sessionId);
+      return;
+    }
+    return entry.value;
+  }
+
+  contextFrame(sessionId: string, value: RunContext) {
+    const { contextManaged: _internal, ...publicValues } = value;
+    if (value.engine === 'agy') publicValues.modelAutoCompactTokenLimit ??= AGY_AUTO_COMPACT_TOKENS;
+    return { kind: 'cf_run_context', sessionId, ...publicValues };
+  }
+
+  announceContext(keyId: string, sessionId: string, value: RunContext, job?: Job) {
+    const draft = job && { keyId, sessionId, message: job.message };
+    this.runContexts.set(sessionId, { keyId, value, draft });
+    this.notifyWatchers(keyId, sessionId, this.contextFrame(sessionId, value));
+  }
+
+  pruneContexts() {
+    for (const [id, entry] of this.runContexts) this.runContext(entry.keyId, id);
+  }
 
   /** 发给这把 Key 打开着这个对话的设备 */
   notifyWatchers(keyId: string, sessionId: string, frame: Frame, except?: Bridge): void {
@@ -116,7 +154,7 @@ export class ChatHub {
   }
 
   /** 排队的消息被取消（不是用户自己点的）：在线的设备立即放回输入框；离线的留到下次打开这个对话时 */
-  private giveBack(job: Job, reason: string): void {
+  giveBack(job: Restorable, reason: string): void {
     const frame: Frame = { kind: 'cf_canceled', sessionId: job.sessionId, ...job.message, restore: true, reason };
     this.notifyWatchers(job.keyId, job.sessionId, frame);
     this.returned.set(job.keyId + ":" + job.sessionId, frame);
@@ -382,6 +420,7 @@ export class ChatHub {
       this.attachOthers(sessionId, starter, source);
     }
     if (frame.kind === 'complete') {
+      this.runContexts.delete(sessionId);
       this.ctx.admission.release(sessionId);
       this.ctx.interjections.sessionFinished(sessionId, frame.aborted === true);
     }
@@ -389,6 +428,7 @@ export class ChatHub {
     const compact = frame.compact as { phase?: string } | undefined;
     if (compact && typeof compact === 'object' && compact.phase === 'done') this.ctx.state.clearContext(sessionId);
     if (frame.kind === 'protocol_error' && (frame.code === 'SESSION_NOT_FOUND' || frame.code === 'UNSUPPORTED_PROVIDER')) {
+      this.runContexts.delete(sessionId);
       this.ctx.admission.release(sessionId);
     }
   }
@@ -403,6 +443,25 @@ export class ChatHub {
     if (!s) return;
     const owner = this.ctx.state.ownerOfProject(s.projectPath);
     if (!owner || owner.id !== keyId || owner.revokedAt || (policyOf(owner).nativeOnly && !this.ctx.native?.has(sessionId))) return;
+    if (frame.kind === 'cf_context_rejected') {
+      // 原生/AGY 已确认尚未发出请求。恢复草稿，不把内部帧交给客户端或运行重放。
+      const run = this.runContexts.get(sessionId);
+      if (run?.keyId !== keyId) return;
+      this.runContexts.delete(sessionId);
+      const error = typeof frame.reason === 'string' ? frame.reason : '模型或上下文策略已变化，请核对后重发';
+      if (run.draft) this.giveBack(run.draft, error);
+      this.notifyWatchers(keyId, sessionId, {
+        kind: 'protocol_error', code: 'INVALID_OPTIONS', error, sessionId, clientMessageId: run.draft?.message?.clientMessageId,
+      });
+      return;
+    }
+    if (frame.kind === 'cf_codex_access' && typeof frame.model === 'string' && frame.model) {
+      const run = this.runContexts.get(sessionId);
+      if (run?.keyId === keyId && run.value.model !== frame.model) {
+        run.value = { ...run.value, model: frame.model };
+        this.notifyWatchers(keyId, sessionId, this.contextFrame(sessionId, run.value));
+      }
+    }
     const all = frame.kind === 'session_upserted';
     for (const b of this.bridges) if (b.key.id === keyId && b.clientOpen() && (all || b.watches(sessionId))) b.notify(frame);
   }
@@ -588,7 +647,7 @@ class Bridge implements TunnelPeer {
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {
-      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key) });
+      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), contextRevision: ctx.state.contextRevision });
       this.upstreamReady();
       return;
     }
@@ -613,7 +672,7 @@ class Bridge implements TunnelPeer {
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), host });
+    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), contextRevision: ctx.state.contextRevision, host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();
@@ -632,8 +691,16 @@ class Bridge implements TunnelPeer {
     return this.hub.ctx.ownership.ownsSession(this.key, sessionId);
   }
 
-  private reject(frame: Frame, code: string, error: string) {
-    this.send({ kind: 'protocol_error', code, error, sessionId: typeof frame.sessionId === 'string' ? frame.sessionId : null, clientMessageId: frame.clientMessageId });
+  private reject(frame: Frame, code: string, error: string, effective?: ContextViolation['effective']) {
+    const sessionId = typeof frame.sessionId === 'string' ? frame.sessionId : null;
+    const active = sessionId && this.hub.runContext(this.key.id, sessionId);
+    this.send({ kind: 'protocol_error', code, error, effective, sessionId, clientMessageId: frame.clientMessageId,
+      ...(active && { isProcessing: true }) });
+  }
+
+  private rejectContext(frame: Frame, error: unknown) {
+    const violation = error instanceof ContextViolation ? error : new ContextViolation('无法校验上下文，请重新选择模型及设置');
+    this.reject(frame, violation.code, violation.message, violation.effective);
   }
 
   private async handleInbound(raw: string) {
@@ -684,6 +751,8 @@ class Bridge implements TunnelPeer {
         this.detached.delete(id);
         this.subscribed.add(id);
         this.send(this.hub.queueState(this.key.id, id));
+        const context = this.hub.runContext(this.key.id, id);
+        if (context) this.send(this.hub.contextFrame(id, context));
         const local = ctx.native?.has(id) ? ctx.native : ctx.agy;
         const lastSeq = Number(target.lastSeq ?? 0) || 0;
         const runId = typeof target.runId === 'string' ? target.runId : undefined;
@@ -739,27 +808,58 @@ class Bridge implements TunnelPeer {
       return;
     }
 
-    const projectPath = await ctx.ownership.sessionPath(sessionId);
-    const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
-    const currentKey = ctx.state.byDigest(this.key.digest);
-    if (!projectPath || !currentKey?.projects.includes(projectPath)) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
-    const rawOptions = (frame.options ?? {}) as Frame;
-    // 旧客户端省略版本时在入队前取快照。原生线程只操作 VPS，不依赖电脑目录。
-    const folderRevision = native ? undefined : ctx.state.folderRevision(this.key.id, projectPath);
-    if (type !== 'chat.stop-task') {
-      const denied = providerDenied(currentKey, provider);
-      if (denied) return this.reject(frame, 'PROVIDER_DENIED', denied);
-      if (!native && ctx.isBinding?.(projectPath)) return this.reject(frame, 'FOLDER_BUSY', '正在修改项目绑定，请核对后重新发送');
-      if (!native && rawOptions.folderRevision !== undefined && rawOptions.folderRevision !== folderRevision) {
-        return this.reject(frame, 'FOLDER_REVISION_CONFLICT', '本机目录绑定已变化，请刷新项目并确认后重新发送');
-      }
+    if (type === 'chat.stop-task') {
+      // Antigravity 没有"这一轮结束后仍在运行的后台任务"
+      if (ctx.agy?.has(sessionId)) return this.send({ kind: 'protocol_error', code: 'NO_SUCH_TASK', sessionId, taskId: frame.taskId });
+      this.forward(frame);
+      if (typeof frame.taskId === 'string' && frame.taskId) this.hub.guardTaskStop(sessionId, frame.taskId, this.key.id);
+      return;
     }
 
-    // 原生完全放行单独授权，不继承旧客户端、兼容会话或上次发送的 permissionMode。
-    if (hasCodexContext(rawOptions)) {
-      const error = native ? codexContextError(rawOptions) : '仅原生 Codex 支持自定义上下文';
-      if (error) return this.reject(frame, 'INVALID_OPTIONS', error);
+    const projectPath = await ctx.ownership.sessionPath(sessionId);
+    const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
+    const rawOptions = (frame.options ?? {}) as Frame;
+    if (typeof rawOptions !== 'object' || Array.isArray(rawOptions)) return this.reject(frame, 'INVALID_OPTIONS', '发送选项须为对象');
+    // 原生 Goal 的查询、暂停和清除只读写已保存目标，不恢复线程或开始模型请求。
+    let controlOnly = false;
+    if (native && type !== 'cf.interject' && typeof frame.content === 'string') {
+      try { controlOnly = ['status', 'pause', 'clear'].includes(parseCommand(frame.content).kind); }
+      catch { /* 无效指令不能借用纯控制的豁免，仍按普通请求校验 */ }
     }
+    if (!controlOnly && native && typeof rawOptions.model === 'string' && !providerDenied(this.key, provider)) await ctx.loadNativeModels?.();
+    const currentKey = ctx.state.byDigest(this.key.digest);
+    if (!projectPath || !currentKey?.projects.includes(projectPath)) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
+    // 旧客户端省略版本时在入队前取快照。原生线程只操作 VPS，不依赖电脑目录。
+    const folderRevision = native ? undefined : ctx.state.folderRevision(this.key.id, projectPath);
+    const denied = providerDenied(currentKey, provider);
+    if (denied) return this.reject(frame, 'PROVIDER_DENIED', denied);
+    if (!native && ctx.isBinding?.(projectPath)) return this.reject(frame, 'FOLDER_BUSY', '正在修改项目绑定，请核对后重新发送');
+    if (!native && rawOptions.folderRevision !== undefined && rawOptions.folderRevision !== folderRevision) {
+      return this.reject(frame, 'FOLDER_REVISION_CONFLICT', '本机目录绑定已变化，请刷新项目并确认后重新发送');
+    }
+
+    const engine = native ? 'native' : provider;
+    const previous = this.hub.lastOptions.get(sessionId);
+    const sameBinding = previous?.keyId === currentKey.id && previous.options.folderRevision === folderRevision;
+    let requested = rawOptions;
+    if (type === 'cf.interject') {
+      if (hasCodexContext(rawOptions)) return this.reject(frame, 'INVALID_OPTIONS', '插话不能修改当前轮次的上下文');
+      const active = this.hub.runContext(currentKey.id, sessionId);
+      if (rawOptions.contextRevision !== undefined && rawOptions.contextRevision !== ctx.state.contextRevision) {
+        return this.reject(frame, 'INVALID_OPTIONS', '上下文策略已更新，请核对设置后重发插话');
+      }
+      requested = active ? { model: active.model, contextRevision: active.contextRevision }
+        : sameBinding ? previous.options : {};
+    }
+    const resolve = (revision = requested.contextRevision): RunContext => controlOnly
+      ? { engine: 'native', model: '', contextRevision: ctx.state.contextRevision, contextManaged: false }
+      : resolveRunContext(ctx.state, currentKey.id, engine, { ...requested, contextRevision: revision },
+          native && typeof requested.model === 'string' ? ctx.knownModelLimit?.(requested.model) : undefined);
+    let initial: RunContext;
+    try { initial = resolve(); }
+    catch (error) { return this.rejectContext(frame, error); }
+
+    // 原生完全放行单独授权，不继承旧客户端、兼容会话或上次发送的 permissionMode。
     const full = rawOptions.nativeFullAccess;
     if (full !== undefined && typeof full !== 'boolean') return this.reject(frame, 'INVALID_OPTIONS', '原生执行权限无效');
     if (full && (!native || !nativeFullAllowed(policyOf(this.key)))) {
@@ -781,7 +881,7 @@ class Bridge implements TunnelPeer {
         if (!stopped) return this.reject({ ...frame, clientMessageId }, 'STOP_FAILED', '没能停下正在运行的任务，这条消息没有发送');
         // 停下了：作为普通消息排进这条连接的处理队列（照常排队、附本机说明、按消息 ID 去重）
         this.inbound = this.inbound
-          .then(() => this.handleInbound(JSON.stringify({ ...frame, type: 'chat.send', clientMessageId, options: { ...rawOptions, folderRevision } })))
+          .then(() => this.handleInbound(JSON.stringify({ ...frame, type: 'chat.send', clientMessageId, options: { ...rawOptions, folderRevision, contextRevision: initial.contextRevision } })))
           .catch((error) => this.send({ kind: 'protocol_error', code: 'GATEWAY_ERROR', error: (error as Error).message, sessionId: null }));
         return this.inbound;
       }).catch(() => this.reject(frame, 'STOP_FAILED', '无法确认上轮状态，未发送'))
@@ -806,9 +906,10 @@ class Bridge implements TunnelPeer {
         return;
       }
       // 只复用同 Key、同绑定版本的选项。即使没有历史选项，多设备代发也必须沿用插话时的版本。
-      const last = this.hub.lastOptions.get(sessionId);
-      const options = last?.keyId === currentKey.id && last.options.folderRevision === folderRevision
-        ? last.options : { folderRevision };
+      const options = {
+        ...(sameBinding && previous.options.contextRevision === initial.contextRevision ? previous.options : {}),
+        folderRevision, contextRevision: initial.contextRevision,
+      };
       // 真的空闲了（没有在跑的一轮，也没有后台任务）：直接请客户端作为普通消息发出。
       // 只剩后台任务时仍按插话处理：等后台任务结束、Claude 接着工作时送到，不会打断它们。
       if (!(ctx.busy ? ctx.busy(sessionId) : ctx.admission.isActive(sessionId))) {
@@ -816,27 +917,20 @@ class Bridge implements TunnelPeer {
       }
       // Antigravity：这一轮进行中直接再发一条，agy 在当前步骤之后看到它并接着做
       if (ctx.agy?.has(sessionId)) {
-        if (ctx.agy.steer(sessionId, content, clientMessageId)) return this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId], items: [{ id: clientMessageId, clientMessageId, text: content }] });
-        return this.send({ kind: 'cf_interject_fallback', sessionId, clientMessageIds: [clientMessageId], content, options });
+        if (await ctx.agy.steer(sessionId, content, clientMessageId)) return this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId], items: [{ id: clientMessageId, clientMessageId, text: content }] });
+        return this.reject(frame, 'STEER_FAILED', '本轮未接收插话，请确认当前状态再发送。');
       }
       const waiting = Symbol();
       this.hub.waitingToSend.set(waiting, sessionId);
       const hostAllowed = policyOf(currentKey).host;
       const valid = () => ctx.state.byDigest(currentKey.digest) === currentKey && currentKey.projects.includes(projectPath) &&
         !providerDenied(currentKey, provider) && !policyOf(currentKey).nativeOnly && policyOf(currentKey).host === hostAllowed &&
-        ctx.state.folderRevision(currentKey.id, projectPath) === folderRevision;
+        ctx.state.folderRevision(currentKey.id, projectPath) === folderRevision && ctx.state.contextRevision === initial.contextRevision;
       try {
         if (!await ctx.interjections.submit(currentKey.id, sessionId, content, clientMessageId, { options, valid })) {
-          return this.reject(frame, 'ACCESS_CHANGED', '项目权限或目录已变化，请检查后重新发送插话');
+          return this.reject(frame, 'ACCESS_CHANGED', '项目权限、本机目录或上下文策略已变化，请检查后重新发送插话');
         }
       } finally { this.hub.waitingToSend.delete(waiting); }
-      return;
-    }
-    if (type === 'chat.stop-task') {
-      // Antigravity 没有"这一轮结束后仍在运行的后台任务"
-      if (ctx.agy?.has(sessionId)) return this.send({ kind: 'protocol_error', code: 'NO_SUCH_TASK', sessionId, taskId: frame.taskId });
-      this.forward(frame);
-      if (typeof frame.taskId === 'string' && frame.taskId) this.hub.guardTaskStop(sessionId, frame.taskId, this.key.id);
       return;
     }
 
@@ -884,13 +978,13 @@ class Bridge implements TunnelPeer {
       const items = (frame.options as Frame | null)?.[k];
       return Array.isArray(items) && items.length > 0;
     })) return this.reject(frame, 'ASSETS_DISABLED', '此 Key 已限制项目外读取，请移除附件后重发。');
-    const options = sessionOptions(this.key, provider, frame.options, ctx.uploads, !!native);
-    const outbound: Frame = { ...frame, content, options };
-    {
-      const { images: _i, files: _f, attachments: _a, ...remembered } = options;
-      if (!native) this.hub.lastOptions.set(sessionId, { keyId: currentKey.id, options: { ...remembered, folderRevision } });
+    const options = sessionOptions(currentKey, provider,
+      controlOnly ? { ...rawOptions, model: undefined, effort: undefined } : rawOptions, ctx.uploads);
+    const outbound: Frame = { type, sessionId, content, options };
+    // 编辑定位信息不属于模型参数。其它未识别字段不能透传给上游。
+    if (type === 'chat.edit-send') for (const name of ['messageId', 'targetMessageId', 'messageIndex', 'index']) {
+      if (typeof frame[name] === 'string' || Number.isSafeInteger(frame[name])) outbound[name] = frame[name];
     }
-    delete outbound.clientMessageId;
 
     const keyId = this.key.id;
 
@@ -917,25 +1011,40 @@ class Bridge implements TunnelPeer {
       enqueuedAt: Date.now(),
       message: { clientMessageId, content: original, attachments },
       dispatch: () => {
-        // 排过队的：同一把 Key 打开着这个对话的其他设备（或重连后的新连接）也要去掉排队提示
-        if (waited) this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_dispatched', sessionId, clientMessageId });
         // 消息可能已经排队很久。实际派发前重新校验，不能携带已经失效的本机说明或权限。
         const current = access();
         if (!current) {
           queueMicrotask(() => ctx.admission.release(sessionId));
           return this.reject(frame, 'ACCESS_CHANGED', '项目归属或权限已变更，请检查后重新发送');
         }
-        outbound.options = sessionOptions(current, provider, options, ctx.uploads, !!native);
+        let context: RunContext;
+        try { context = resolve(initial.contextRevision); }
+        catch (error) {
+          queueMicrotask(() => ctx.admission.release(sessionId));
+          if (waited) this.hub.giveBack(job, (error as Error).message);
+          return this.rejectContext(frame, error);
+        }
+        if (waited) this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_dispatched', sessionId, clientMessageId });
+        outbound.options = sessionOptions(current, provider, options, ctx.uploads);
+        if (!native) {
+          const { images: _i, files: _f, attachments: _a, ...remembered } = options;
+          this.hub.lastOptions.set(sessionId, { keyId, options: {
+            ...remembered, folderRevision, contextRevision: context.contextRevision,
+            ...(rawOptions.modelAutoCompactTokenLimit !== undefined && { modelAutoCompactTokenLimit: rawOptions.modelAutoCompactTokenLimit }),
+          } });
+        }
         // 真正发出后才记下"已注入"，被拒或排队取消的消息不影响下一条
         if (signature) ctx.state.setContext(sessionId, signature);
         // 新的一轮开始：之前针对这个会话的停止复查作废
         ctx.stopGuard.cancel(sessionId);
         if (native) {
-          const nativeOptions = outbound.options as Frame;
+          const { engine: _engine, model: _model, ...settings } = context;
+          const nativeOptions: Frame = { ...outbound.options as Frame, ...settings };
           if (full === true) nativeOptions.nativeFullAccess = true;
           if (!ctx.native!.send(sessionId, current, original, nativeOptions)) {
             return this.reject(frame, 'RUN_IN_PROGRESS', '原生会话正在运行');
           }
+          this.hub.announceContext(keyId, sessionId, context, job);
           this.send({ kind: 'cf_dispatched', sessionId, clientMessageId });
           return;
         }
@@ -951,8 +1060,11 @@ class Bridge implements TunnelPeer {
             files: [...files(options.files), ...files(options.attachments)],
             model: typeof options.model === 'string' ? options.model : undefined,
             effort: typeof options.effort === 'string' ? options.effort : undefined,
+            contextRevision: context.contextRevision, contextManaged: context.contextManaged,
+            modelAutoCompactTokenLimit: context.modelAutoCompactTokenLimit,
           });
-          if (!started) target.send({ kind: 'protocol_error', code: 'RUN_IN_PROGRESS', error: '这个对话还在运行', sessionId, clientMessageId });
+          if (started) this.hub.announceContext(keyId, sessionId, context, job);
+          else target.send({ kind: 'protocol_error', code: 'RUN_IN_PROGRESS', error: '这个对话还在运行', sessionId, clientMessageId });
           return;
         }
         // 优先用发起者自己的连接，这样流式事件直接送达；发起者已掉线则改用同 Key 的其他连接或网关自有连接。
@@ -961,13 +1073,24 @@ class Bridge implements TunnelPeer {
         // CloudCLI 的实时事件里没有用户消息：别的设备打开着这个对话时，由网关告诉它们发了什么，不必等这一轮结束
         this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_user_message', sessionId, clientMessageId, content: original, attachments }, this);
         if (clientMessageId) this.hub.lastDispatch.set(sessionId, { clientMessageId, at: Date.now() });
-        if (target) target.forward(outbound);
-        else void this.hub.dispatchViaGateway(outbound, () => {
-          if (access()) return true;
+        if (target) {
+          target.forward(outbound);
+          this.hub.announceContext(keyId, sessionId, context);
+        } else void this.hub.dispatchViaGateway(outbound, () => {
+          if (access()) {
+            try {
+              this.hub.announceContext(keyId, sessionId, resolve(initial.contextRevision));
+              return true;
+            } catch (error) {
+              this.hub.giveBack(job, (error as Error).message);
+              this.rejectContext(frame, error);
+            }
+          }
           ctx.admission.release(sessionId);
           return false;
         }).catch((error) => {
           ctx.admission.release(sessionId);
+          if (access()) this.hub.giveBack(job, '无法确认上游是否收到，请检查会话后手动处理');
           ctx.log('派发失败 ' + sessionId + ': ' + (error as Error).message);
         });
         (target ?? this).send({ kind: 'cf_dispatched', sessionId, clientMessageId });

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
 import { checkEditorTransport } from './native-editor.js';
+import { resolveRunContext } from '../src/run-context.js';
 import { NativeModelList } from '../src/native-models.js';
 import { NativeCodex } from '../src/native-codex.js';
 import { CodexRpcError, withCodexAppServer } from '../src/codex-rpc.js';
@@ -146,8 +147,10 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       state.update(id, {policy:{native:true,host:false,files:false,codexWorkspaceOnly:false,nativeFullAccess:true}});
       state.update(id,{guidanceSession:full.id,guidanceTemplate:'{{default}} SR_GUIDE_01'});
       state.setPrompt(id,project,'SR_BEFORE_01','SR_AFTER_01');
-      await turn(full.id, '原生完全放行测试', { nativeFullAccess: true, model: 'gpt-5.4',
-        modelContextWindow: 128000, modelAutoCompactTokenLimit: 90000, effort: 'high' });
+      state.setContextPolicy({ ...state.contextPolicy, server: [{ engine: 'native', model: '*', maxWindow: 160000,
+        defaultWindow: 128000, defaultCompact: 90000 }], keys: { [id]: [{ engine: 'native', model: 'gpt-5.4', allowWindow: true }] } });
+      await turn(full.id, '原生完全放行测试', { nativeFullAccess: true, effort: 'high',
+        ...resolveRunContext(state, id, 'native', { model: 'gpt-5.4' }) });
       expect(full.context?.total).toBe(121600);
       expect(observedPrompts).toBe(true);
       const history = (await native.history(full,100,0)).messages;
@@ -160,7 +163,8 @@ describe.skipIf(!bin)('Codex App Server · 本地固定模型', () => {
       state.update(id,{guidanceSession:full.id,guidanceTemplate:''});
       expect(full.access).toBe('dangerFullAccess');
       const fullThread = full.threadId;
-      await turn(full.id, '普通消息', { model: 'gpt-5.4', modelContextWindow: 100000 });
+      await turn(full.id, '普通消息', resolveRunContext(state, id, 'native', { model: 'gpt-5.4', modelContextWindow: 100000 }));
+      state.setContextPolicy({ ...state.contextPolicy, enabled: false });
       expect(full.context?.total).toBe(95000);
       expect(full.access).not.toBe('dangerFullAccess');
       await turn(full.id, '在同一线程再次确认', {nativeFullAccess:true});

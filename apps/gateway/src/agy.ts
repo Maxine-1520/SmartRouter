@@ -11,7 +11,7 @@ import type { UsageRecord } from './usage.js';
 
 /**
  * Antigravity（agy）对话：网关直接驱动 `agy acp`（Agent Client Protocol，经标准输入输出收发一行一条的 JSON-RPC），
- * 不经过 CloudCLI。一个 agy 进程同时承载多个对话（每多一个对话约多 10 MB），空闲一段时间后退出，下次发消息时再启动。
+ * 不经过 CloudCLI。同一 Key 与压缩阈值下，一个 agy 进程同时承载多个对话（每多一个对话约多 10 MB），空闲一段时间后退出，下次发消息时再启动。
  *
  * 对话记录由网关自己保存（<stateDir>/agy/history/<会话>.jsonl，格式与 CloudCLI 规整后的消息一致），
  * 客户端读历史、显示流式输出的方式与 Claude、Codex 完全相同。agy 自己也保存了对话（~/.gemini），
@@ -33,7 +33,7 @@ export interface AgySession {
   updatedAt: number;
   archived?: boolean;
   /** 最近一次的上下文占用（token） */
-  context?: { used: number; total: number };
+  context?: { used: number; total: number; compact?: number };
 }
 
 export interface AgyModelOption {
@@ -67,7 +67,7 @@ export interface AcpTransport {
   send(line: string): void;
   close(): void;
 }
-export type AcpLauncher = (handlers: { line(text: string): void; exit(reason: string): void }) => AcpTransport;
+export type AcpLauncher = (handlers: { line(text: string): void; exit(reason: string): void }, compact?: number) => AcpTransport;
 
 export class AcpError extends Error {
   constructor(
@@ -99,9 +99,9 @@ export function findAgy(configured?: string | false): string | undefined {
  */
 export const AGY_AUTO_COMPACT_TOKENS = 300_000;
 
-export const childEnv = (): NodeJS.ProcessEnv => ({
+export const childEnv = (compact = AGY_AUTO_COMPACT_TOKENS): NodeJS.ProcessEnv => ({
   ...process.env,
-  AGY_CLI_AUTO_COMPACT_OVERRIDE: String(AGY_AUTO_COMPACT_TOKENS),
+  AGY_CLI_AUTO_COMPACT_OVERRIDE: String(compact),
   PATH: [join(homedir(), '.local', 'bin'), process.env.PATH ?? ''].filter(Boolean).join(delimiter),
 });
 
@@ -120,8 +120,8 @@ function preferOomKill(pid: number | undefined) {
 
 /** 启动真正的 `agy acp`：跳过所有审批（与 Codex、Claude 的"完全放行"一致），不发遥测。 */
 export function spawnAgy(bin: string): AcpLauncher {
-  return (h) => {
-    const child = spawn(bin, ['acp', '--disable-telemetry', '--dangerously-skip-permissions'], { cwd: homedir(), stdio: ['pipe', 'pipe', 'pipe'], env: childEnv() });
+  return (h, compact) => {
+    const child = spawn(bin, ['acp', '--disable-telemetry', '--dangerously-skip-permissions'], { cwd: homedir(), stdio: ['pipe', 'pipe', 'pipe'], env: childEnv(compact) });
     preferOomKill(child.pid);
     let buffer = '';
     let stderr = '';
@@ -157,6 +157,10 @@ export function spawnAgy(bin: string): AcpLauncher {
 
 /** 一条 ACP 连接（JSON-RPC 2.0，每行一条）。 */
 class AcpConnection {
+  readonly loaded = new Map<string, string>();
+  readonly applied = new Map<string, { model?: string; effort?: string }>();
+  idleTimer?: NodeJS.Timeout;
+  ready!: Promise<AcpConnection>;
   private nextId = 0;
   private readonly pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void; timer?: NodeJS.Timeout }>();
   closed = false;
@@ -164,11 +168,13 @@ class AcpConnection {
 
   constructor(
     launch: AcpLauncher,
+    readonly keyId: string,
+    readonly compact: number,
     private readonly onNotify: (method: string, params: Frame) => void,
     private readonly onRequest: (method: string, params: Frame) => unknown,
     private readonly onExit: (reason: string) => void,
   ) {
-    this.transport = launch({ line: (text) => this.handle(text), exit: (reason) => this.exit(reason) });
+    this.transport = launch({ line: (text) => this.handle(text), exit: (reason) => this.exit(reason) }, compact);
   }
 
   private write(message: Frame) {
@@ -260,7 +266,7 @@ interface Run {
   /** 还在准备（启动 agy、加载对话、设定模型），尚未发出 session/prompt */
   preparing: boolean;
   /** 准备期间收到的插话 */
-  steers: string[];
+  steers: Array<(accepted: boolean) => void>;
   aborted: boolean;
   conn?: AcpConnection;
   acpId?: string;
@@ -278,7 +284,15 @@ interface Run {
   failed?: boolean;
 }
 
+class ContextRejected extends Error {}
+interface AgyContext {
+  modelAutoCompactTokenLimit?: number;
+  contextRevision?: number;
+  contextManaged?: boolean;
+}
+
 export interface AgyOptions {
+  contextRevision?(): number;
   stateDir: string;
   /** agy 可执行文件；false 表示服务器上不用 agy。默认自动查找 */
   bin?: string | false;
@@ -392,15 +406,9 @@ export class AgyRuntime {
   private readonly sessionsPath: string;
   private sessions: Record<string, AgySession> = {};
   private readonly usage: Array<UsageRecord & { project: string }> = [];
-  private conn: AcpConnection | undefined;
-  private ready: Promise<AcpConnection> | undefined;
-  /** 当前 agy 进程里已经打开（新建或加载过）的对话 */
-  private readonly loaded = new Set<string>();
-  /** 当前 agy 进程里每个对话已生效的模型与思考强度 */
-  private readonly applied = new Map<string, { model?: string; effort?: string }>();
+  /** 环境变量只在进程启动时读取，禁止不同 Key 或阈值复用同一个进程。 */
+  private readonly pool = new Map<string, AcpConnection>();
   private readonly runs = new Map<string, Run>();
-  private readonly byAcp = new Map<string, Run>();
-  private idleTimer: NodeJS.Timeout | undefined;
   private modelCache: { at: number; list: AgyModelOption[] } | undefined;
   private launcher: AcpLauncher | undefined;
   bin: string | undefined;
@@ -524,7 +532,7 @@ export class AgyRuntime {
   }
 
   /** 一页历史（与 CloudCLI 一样从最新往前数：offset=0 是最新的 limit 条）。 */
-  async history(sessionId: string, limit: number | undefined, offset: number): Promise<{ messages: Frame[]; total: number; hasMore: boolean; tokenUsage?: { used: number; total: number } }> {
+  async history(sessionId: string, limit: number | undefined, offset: number): Promise<{ messages: Frame[]; total: number; hasMore: boolean; tokenUsage?: { used: number; total: number; reportedWindow?: number } }> {
     let page = limit ? await this.pages.page(this.historyPath(sessionId), limit, offset) : undefined;
     if (!page) {
       // 兼容未指定 limit 的全量请求，以及关闭索引或索引失效时的旧分页。
@@ -536,7 +544,10 @@ export class AgyRuntime {
     }
     const ctx = this.get(sessionId)?.context;
     // 上下文总量按压缩阈值显示（agy 报的是 1M 的整个窗口），和 Claude 对话一样到 100% 就压缩
-    return { ...page, ...(ctx ? { tokenUsage: { used: ctx.used, total: Math.min(ctx.total || AGY_AUTO_COMPACT_TOKENS, AGY_AUTO_COMPACT_TOKENS) } } : {}) };
+    const compact = ctx?.compact ?? AGY_AUTO_COMPACT_TOKENS;
+    return { ...page, ...(ctx ? { tokenUsage: {
+      used: ctx.used, total: Math.min(ctx.total || compact, compact), ...(ctx.total > 0 && { reportedWindow: ctx.total }),
+    } } : {}) };
   }
 
   /** 按内容搜索：返回命中的会话与第一处片段。 */
@@ -680,32 +691,33 @@ export class AgyRuntime {
     this.opts.emit(run.sessionId, run.keyId, { ...frame, sessionId: run.sessionId });
   }
 
-  private ensure(): Promise<AcpConnection> {
-    clearTimeout(this.idleTimer);
-    if (this.conn && !this.conn.closed && this.ready) return this.ready;
+  private ensure(run: Run, compact: number): Promise<AcpConnection> {
+    const scope = JSON.stringify([run.keyId, compact]);
+    const current = this.pool.get(scope);
+    if (current && !current.closed) {
+      clearTimeout(current.idleTimer);
+      run.conn = current;
+      return current.ready;
+    }
     this.locate();
     if (!this.launcher) return Promise.reject(new Error('服务器上没有安装 Antigravity（agy）'));
-    this.loaded.clear();
-    this.applied.clear();
+    // 频繁调整阈值时只保留仍有轮次在跑的旧进程。
+    for (const old of this.pool.values()) {
+      if (old.keyId === run.keyId && !this.busy(old)) old.close();
+    }
     const conn = new AcpConnection(
-      this.launcher,
+      this.launcher, run.keyId, compact,
       (method, params) => this.onNotify(conn, method, params),
       (method, params) => this.onRequest(method, params),
       (reason) => this.onExit(conn, reason),
     );
-    this.conn = conn;
-    const ready = conn
-      .request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, 60_000)
-      .then(() => conn);
-    this.ready = ready;
-    ready.catch(() => {
-      if (this.conn === conn) {
-        conn.close();
-        this.conn = undefined;
-        this.ready = undefined;
-      }
-    });
-    return ready;
+    run.conn = conn;
+    this.pool.set(scope, conn);
+    conn.ready = conn.request('initialize', {
+      protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    }, 60_000).then(() => conn);
+    conn.ready.catch(() => conn.close());
+    return conn.ready;
   }
 
   /** agy 发来的请求：权限一律放行（进程本身已跳过审批，这里只是兜底），其余不支持。 */
@@ -719,12 +731,8 @@ export class AgyRuntime {
   }
 
   private onExit(conn: AcpConnection, reason: string) {
-    if (this.conn === conn) {
-      this.conn = undefined;
-      this.ready = undefined;
-      this.loaded.clear();
-      this.applied.clear();
-    }
+    clearTimeout(conn.idleTimer);
+    for (const [scope, current] of this.pool) if (current === conn) this.pool.delete(scope);
     for (const run of [...this.runs.values()]) {
       if (run.conn !== conn) continue;
       if (!run.aborted) {
@@ -763,11 +771,14 @@ export class AgyRuntime {
   private onNotify(conn: AcpConnection, method: string, params: Frame) {
     if (method !== 'session/update') return;
     const acpId = String(params.sessionId ?? '');
-    const run = this.byAcp.get(acpId);
+    const id = conn.loaded.get(acpId);
+    if (!id) return;
+    const run = this.runs.get(id);
+    if (run && (run.conn !== conn || run.preparing)) return;
     const u = (params.update ?? {}) as Frame;
     const kind = String(u.sessionUpdate ?? '');
     // 会话自身的信息（标题、上下文占用）：即使这一轮已经结束也记下
-    const session = run ? this.get(run.sessionId) : Object.values(this.sessions).find((s) => s.acpId === acpId);
+    const session = this.get(id);
     if (kind === 'session_info_update' && session && typeof u.title === 'string' && u.title.trim() && !session.renamed) {
       session.title = u.title.trim().slice(0, 200);
       this.save();
@@ -778,7 +789,7 @@ export class AgyRuntime {
       // 压缩那一轮报的是总结调用本身的用量，不是压缩后的上下文，不记
       if (run?.compact) return;
       const before = session.context?.used ?? 0;
-      session.context = { used: u.used, total: typeof u.size === 'number' && u.size > 0 ? u.size : (session.context?.total ?? 0) };
+      session.context = { used: u.used, compact: conn.compact, total: typeof u.size === 'number' && u.size > 0 ? u.size : (session.context?.total ?? 0) };
       // 占用骤降：agy 在这一轮里自动压缩了（它不另发通知）。补一条"已自动压缩"，网关也据此在下一条消息重新附上说明
       if (run && run.conn === conn && before >= 50_000 && u.used < before / 2) {
         this.flush(run, true);
@@ -845,43 +856,56 @@ export class AgyRuntime {
    * 发一条消息，开始新的一轮。text 是交给 agy 的全文（含网关附加的说明），display 是记录里显示的原话。
    * 返回 false 表示这个对话已经有一轮在运行。
    */
-  send(sessionId: string, keyId: string, input: { text: string; display: string; images?: Array<{ path: string; name?: string }>; files?: Array<{ path: string; name?: string }>; model?: string; effort?: string }): boolean {
+  send(sessionId: string, keyId: string, input: AgyContext & { text: string; display: string; images?: Array<{ path: string; name?: string }>; files?: Array<{ path: string; name?: string }>; model?: string; effort?: string }): boolean {
     const s = this.get(sessionId);
     if (!s || this.runs.has(sessionId)) return false;
-    clearTimeout(this.idleTimer);
+    if (input.modelAutoCompactTokenLimit !== undefined &&
+        (!Number.isSafeInteger(input.modelAutoCompactTokenLimit) || input.modelAutoCompactTokenLimit < 1)) return false;
     const turn = Date.now().toString(36) + randomUUID().slice(0, 6);
     const run: Run = { sessionId, keyId, turn, replay: new RunReplay(sessionId, MAX_FRAMES), outstanding: 0, preparing: true, steers: [], aborted: false, model: input.model || 'agy', tools: new Map(), counter: 0, usageIndex: 0 };
     this.runs.set(sessionId, run);
     const images = (input.images ?? []).map((i) => ({ name: i.name ?? i.path.split('/').pop() ?? '图片', path: i.path }));
     const files = (input.files ?? []).map((f) => ({ name: f.name ?? f.path.split('/').pop() ?? '附件', path: f.path }));
-    const userId = `${turn}-u`;
-    this.record(sessionId, { id: userId, kind: 'text', role: 'user', content: input.display, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) });
-    this.push(run, { kind: 'text', role: 'user', id: userId, content: input.display });
-    // 手动压缩：agy 收到 /compact 只做一次总结、不回任何文字，这里补上"正在压缩 / 已压缩"的提示（与 Claude 的显示一致）
-    if (input.text.trim() === '/compact' && !images.length && !files.length) {
-      run.compact = { preTokens: s.context?.used || undefined, startedAt: Date.now() };
-      this.push(run, { kind: 'text', role: 'assistant', id: `${turn}-c`, content: '', compact: { phase: 'running', trigger: 'manual' } });
-    }
-    if (!s.title) {
-      s.title = input.display.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined;
-    }
-    s.updatedAt = Date.now();
-    this.save();
-    this.signal(run, { kind: 'session_upserted' });
-    void this.start(run, s, input, images, files);
+    const commit = () => {
+      const userId = `${turn}-u`;
+      this.record(sessionId, { id: userId, kind: 'text', role: 'user', content: input.display, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) });
+      this.push(run, { kind: 'text', role: 'user', id: userId, content: input.display });
+      // 手动压缩：agy 收到 /compact 只做一次总结、不回任何文字，这里补上"正在压缩 / 已压缩"的提示（与 Claude 的显示一致）
+      if (input.text.trim() === '/compact' && !images.length && !files.length) {
+        run.compact = { preTokens: s.context?.used || undefined, startedAt: Date.now() };
+        this.push(run, { kind: 'text', role: 'assistant', id: `${turn}-c`, content: '', compact: { phase: 'running', trigger: 'manual' } });
+      }
+      if (!s.title) {
+        s.title = input.display.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined;
+      }
+      s.updatedAt = Date.now();
+      this.save();
+      this.signal(run, { kind: 'session_upserted' });
+    };
+    void this.start(run, s, input, images, files, commit);
     return true;
   }
 
-  private async start(run: Run, s: AgySession, input: { text: string; model?: string; effort?: string }, images: Array<{ path: string; name: string }>, files: Array<{ path: string; name: string }>) {
+  private async start(run: Run, s: AgySession, input: AgyContext & { text: string; model?: string; effort?: string }, images: Array<{ path: string; name: string }>, files: Array<{ path: string; name: string }>, commit: () => void) {
     try {
-      const conn = await this.ensure();
-      run.conn = conn;
+      const check = () => {
+        if (this.opts.contextRevision && input.contextRevision !== undefined && input.contextRevision !== this.opts.contextRevision()) {
+          throw new ContextRejected('上下文策略已更新，请确认设置后重试。');
+        }
+      };
+      check();
+      const conn = await this.ensure(run, input.modelAutoCompactTokenLimit ?? AGY_AUTO_COMPACT_TOKENS);
+      check();
       if (run.aborted) return this.finish(run);
       const acpId = await this.open(conn, s);
       run.acpId = acpId;
+      check();
       await this.configure(conn, acpId, input.model, input.effort);
+      if (input.contextManaged && input.model && conn.applied.get(acpId)?.model !== input.model) {
+        throw new ContextRejected('无法切换到受管模型，已停止。');
+      }
       // 客户端没指定模型：用量按 agy 当前实际用的模型记（否则记成"agy"，算不出费用）
-      if (!input.model) run.model = this.applied.get(acpId)?.model ?? run.model;
+      run.model = conn.applied.get(acpId)?.model ?? run.model;
       if (run.aborted) return this.finish(run);
       let text = input.text;
       if (files.length) text += `\n\n用户上传的附件（服务器上的文件，请自行读取）：\n${files.map((f) => `- ${f.name}：${f.path}`).join('\n')}`;
@@ -892,11 +916,16 @@ export class AgyRuntime {
         if (mimeType && data) blocks.push({ type: 'image', mimeType, data: data.toString('base64') });
         else blocks[0] = { type: 'text', text: `${textOf(blocks[0]!.text)}\n\n（图片 ${img.name} 读取失败，服务器上的路径：${img.path}）` };
       }
-      this.byAcp.set(acpId, run);
+      check();
+      if (run.aborted || this.runs.get(s.id) !== run || conn.closed) return this.finish(run);
+      // 核验完成后才记录用户消息。被退回的草稿不能同时出现在历史里。
+      commit();
       run.preparing = false;
       this.prompt(run, blocks);
-      for (const steer of run.steers.splice(0)) this.prompt(run, [{ type: 'text', text: steer }]);
+      for (const steer of run.steers.splice(0)) steer(true);
     } catch (error) {
+      if (this.runs.get(s.id) !== run) return;
+      if (!run.aborted && error instanceof ContextRejected) this.signal(run, { kind: 'cf_context_rejected', reason: error.message });
       if (!run.aborted) this.fail(run, this.explain(error));
       this.finish(run);
     }
@@ -910,11 +939,17 @@ export class AgyRuntime {
 
   /** 在当前 agy 进程里打开这个对话：第一次用时新建，之后（换了进程）加载原来的对话，上下文接着用。 */
   private async open(conn: AcpConnection, s: AgySession): Promise<string> {
-    if (s.acpId && this.loaded.has(s.acpId)) return s.acpId;
+    if (s.acpId && conn.loaded.get(s.acpId) === s.id) return s.acpId;
+    // 旧进程可能还在处理别的会话。移除本会话的缓存，忽略切换后的迟到事件。
+    if (s.acpId) for (const c of this.pool.values()) {
+      if (c.loaded.get(s.acpId) !== s.id) continue;
+      c.loaded.delete(s.acpId);
+      c.applied.delete(s.acpId);
+    }
     if (s.acpId) {
       try {
-        this.noteModel(s.acpId, await conn.request('session/load', { sessionId: s.acpId, cwd: s.projectPath, mcpServers: [] }, 120_000));
-        this.loaded.add(s.acpId);
+        this.noteModel(conn, s.acpId, await conn.request('session/load', { sessionId: s.acpId, cwd: s.projectPath, mcpServers: [] }, 120_000));
+        conn.loaded.set(s.acpId, s.id);
         return s.acpId;
       } catch (error) {
         if ((error as AcpError).code !== -32002) throw error;
@@ -925,30 +960,32 @@ export class AgyRuntime {
     const created = await conn.request<{ sessionId?: string }>('session/new', { cwd: s.projectPath, mcpServers: [] }, 120_000);
     if (typeof created?.sessionId !== 'string' || !created.sessionId) throw new Error('agy 没有返回会话 ID');
     s.acpId = created.sessionId;
-    this.noteModel(s.acpId, created);
+    this.noteModel(conn, s.acpId, created);
     this.save();
-    this.loaded.add(s.acpId);
+    conn.loaded.set(s.acpId, s.id);
     return s.acpId;
   }
 
   /** 记下 agy 打开对话时报的当前模型（configOptions 里 id 为 model 的 currentValue）。 */
-  private noteModel(acpId: string, result: unknown) {
+  private noteModel(conn: AcpConnection, acpId: string, result: unknown) {
     const opts = (result as { configOptions?: unknown } | undefined)?.configOptions;
     const model = Array.isArray(opts) ? (opts as Array<{ id?: unknown; currentValue?: unknown }>).find((o) => o?.id === 'model')?.currentValue : undefined;
     if (typeof model !== 'string' || !model) return;
-    const now = this.applied.get(acpId) ?? {};
+    const now = conn.applied.get(acpId) ?? {};
     now.model = model;
-    this.applied.set(acpId, now);
+    conn.applied.set(acpId, now);
   }
 
   /** 设定模型与思考强度（和上次一样就不发）。设定失败不影响这一轮，按 agy 当前的设定继续。 */
   private async configure(conn: AcpConnection, acpId: string, model?: string, effort?: string) {
-    const now = this.applied.get(acpId) ?? {};
-    this.applied.set(acpId, now);
+    const now = conn.applied.get(acpId) ?? {};
+    conn.applied.set(acpId, now);
     if (model && now.model !== model) {
       try {
-        await conn.request('session/set_config_option', { sessionId: acpId, configId: 'model', value: model }, 30_000);
+        const result = await conn.request('session/set_config_option', { sessionId: acpId, configId: 'model', value: model }, 30_000);
+        // 部分 ACP 版本只返回空列表。若明确回报当前模型，则必须以实际回报复核。
         now.model = model;
+        this.noteModel(conn, acpId, result);
         now.effort = undefined;
       } catch (error) {
         this.opts.log(`Antigravity 设定模型 ${model} 失败：${(error as Error).message}`);
@@ -957,7 +994,8 @@ export class AgyRuntime {
     const allowed = this.modelCache?.list.find((m) => m.value === (model ?? now.model))?.effort?.values.map((v) => v.value);
     if (effort && now.effort !== effort && EFFORTS.includes(effort) && (!allowed || allowed.includes(effort))) {
       try {
-        await conn.request('session/set_config_option', { sessionId: acpId, configId: 'thought_level', value: effort }, 30_000);
+        const result = await conn.request('session/set_config_option', { sessionId: acpId, configId: 'thought_level', value: effort }, 30_000);
+        this.noteModel(conn, acpId, result);
         now.effort = effort;
       } catch (error) {
         this.opts.log(`Antigravity 设定思考强度 ${effort} 失败：${(error as Error).message}`);
@@ -986,13 +1024,15 @@ export class AgyRuntime {
   }
 
   /** 插话：这一轮进行中再发一条（agy 会在当前步骤后看到它并接着做）。没有在运行时返回 false。 */
-  steer(sessionId: string, text: string, clientMessageId: string): boolean {
+  steer(sessionId: string, text: string, clientMessageId: string): boolean | Promise<boolean> {
     const run = this.runs.get(sessionId);
     if (!run || run.aborted) return false;
+    if (run.preparing) return new Promise(resolve => {
+      run.steers.push(accepted => resolve(accepted && this.steer(sessionId, text, clientMessageId)));
+    });
     this.flush(run);
     this.record(sessionId, { id: `ij-${clientMessageId}`, clientMessageId, interject: true, kind: 'text', role: 'user', content: text });
-    if (run.preparing) run.steers.push(text);
-    else this.prompt(run, [{ type: 'text', text }]);
+    this.prompt(run, [{ type: 'text', text }]);
     return true;
   }
 
@@ -1001,7 +1041,7 @@ export class AgyRuntime {
     const run = this.runs.get(sessionId);
     if (!run) return false;
     run.aborted = true;
-    run.steers = [];
+    for (const steer of run.steers.splice(0)) steer(false);
     if (run.acpId && run.conn && !run.conn.closed && !run.preparing) run.conn.notify('session/cancel', { sessionId: run.acpId });
     if (!run.forceTimer) {
       run.forceTimer = setTimeout(() => {
@@ -1017,6 +1057,7 @@ export class AgyRuntime {
   private finish(run: Run) {
     if (this.runs.get(run.sessionId) !== run) return;
     clearTimeout(run.forceTimer);
+    for (const steer of run.steers.splice(0)) steer(false);
     this.flush(run);
     if (run.compact) {
       const id = `${run.turn}-c`;
@@ -1032,7 +1073,6 @@ export class AgyRuntime {
       }
     }
     this.runs.delete(run.sessionId);
-    if (run.acpId && this.byAcp.get(run.acpId) === run) this.byAcp.delete(run.acpId);
     const s = this.get(run.sessionId);
     if (s) {
       s.updatedAt = Date.now();
@@ -1040,25 +1080,25 @@ export class AgyRuntime {
     }
     this.push(run, { kind: 'complete', aborted: run.aborted });
     this.signal(run, { kind: 'session_upserted' });
-    this.scheduleIdle();
+    this.scheduleIdle(run.conn);
   }
 
-  private scheduleIdle() {
-    clearTimeout(this.idleTimer);
-    if (this.runs.size || !this.conn) return;
-    this.idleTimer = setTimeout(() => {
-      if (this.runs.size || !this.conn) return;
-      this.conn.close();
-      this.conn = undefined;
-      this.ready = undefined;
+  private busy(conn: AcpConnection) {
+    return [...this.runs.values()].some(run => run.conn === conn);
+  }
+
+  private scheduleIdle(conn?: AcpConnection) {
+    if (!conn || conn.closed || this.busy(conn)) return;
+    clearTimeout(conn.idleTimer);
+    conn.idleTimer = setTimeout(() => {
+      if (!this.busy(conn)) conn.close();
     }, this.opts.idleMs ?? 15 * 60_000);
-    this.idleTimer.unref?.();
+    conn.idleTimer.unref?.();
   }
 
   close() {
-    clearTimeout(this.idleTimer);
     for (const run of this.runs.values()) clearTimeout(run.forceTimer);
-    this.conn?.close();
-    this.conn = undefined;
+    for (const conn of this.pool.values()) conn.close();
+    this.pool.clear();
   }
 }

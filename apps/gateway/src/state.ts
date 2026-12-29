@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { emptyContextPolicy, validateContextPolicy, type ContextPolicy } from '../../../packages/core/src/context-policy.js';
 
 export interface ProjectPrompt { before: string; after: string }
 export function promptText(value: unknown): string {
@@ -147,6 +148,8 @@ interface StateFile {
   limits: Limits;
   /** 会话 → 最近一次注入的本机说明签名；签名变化时下一条消息重新注入 */
   contexts?: Record<string, string>;
+  /** 模型上下文策略独立于 Key 的布尔开关；旧版状态缺省保持兼容行为。 */
+  contextPolicy?: ContextPolicy;
 }
 
 /** 用量折算人民币的固定汇率：1 美元 = 7 元（管理端与客户端一致，不提供修改） */
@@ -200,6 +203,7 @@ export class GatewayState {
     this.data = existsSync(this.path)
       ? (JSON.parse(readFileSync(this.path, 'utf8')) as StateFile)
       : { version: 1, keys: [], limits: { ...DEFAULT_LIMITS } };
+    if (this.data.contextPolicy !== undefined) this.data.contextPolicy = this.checkContextPolicy(this.data.contextPolicy);
     // 0.27.0 以前只有一组并发数（Claude、Codex 合算）：升级后 Codex 先沿用同样的数值；0.35.0 新增的 Antigravity 也一样
     const stored: Partial<Limits> = this.data.limits ?? {};
     const { total, perKey } = stored;
@@ -213,6 +217,32 @@ export class GatewayState {
 
   private save() {
     atomicWrite(this.path, JSON.stringify(this.data, null, 2));
+  }
+
+  get contextPolicy(): ContextPolicy {
+    return this.data.contextPolicy ? structuredClone(this.data.contextPolicy) : emptyContextPolicy();
+  }
+
+  get contextRevision(): number {
+    return this.data.contextPolicy?.revision ?? 0;
+  }
+
+  private checkContextPolicy(input: unknown) {
+    const policy = validateContextPolicy(input);
+    for (const id of Object.keys(policy.keys)) {
+      if (!this.data.keys.some((key) => key.id === id)) throw new Error('上下文策略引用了不存在的 Key：' + id);
+    }
+    return policy;
+  }
+
+  setContextPolicy(input: unknown): ContextPolicy {
+    const policy = this.checkContextPolicy(input);
+    if (policy.revision !== this.contextRevision) throw new Error('上下文策略版本已变化，请重新加载后再保存');
+    const next = this.checkContextPolicy({ ...policy, revision: policy.revision + 1 });
+    const data = { ...this.data, contextPolicy: structuredClone(next) };
+    atomicWrite(this.path, JSON.stringify(data, null, 2));
+    this.data = data;
+    return next;
   }
 
   get limits(): Limits {
@@ -308,8 +338,15 @@ export class GatewayState {
   remove(id: string): void {
     const key = this.byId(id);
     if (!key.revokedAt) throw new Error('请先撤销再删除');
-    this.data.keys = this.data.keys.filter((k) => k.id !== id);
-    this.save();
+    const data = { ...this.data, keys: this.data.keys.filter((k) => k.id !== id) };
+    if (data.contextPolicy && Object.hasOwn(data.contextPolicy.keys, id)) {
+      const policy = this.contextPolicy;
+      delete policy.keys[id];
+      policy.revision++;
+      data.contextPolicy = this.checkContextPolicy(policy);
+    }
+    atomicWrite(this.path, JSON.stringify(data, null, 2));
+    this.data = data;
   }
 
   /** 把项目划归某把 Key。一个项目同一时间只属于一把 Key。 */

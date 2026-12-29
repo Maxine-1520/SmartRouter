@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { BrowserWindow, Menu, Notification, Tray, app, clipboard, dialog, ipcMain, nativeImage, powerMonitor, shell } from 'electron';
-import type { Attachment, ConnState, Interjection, RunningReply, ScheduledMessage, SearchResult, HistoryPage, HostControlState, Me, ModelOption, PermissionAnswer, Project, Provider, ProviderOption, QuotaView, SendOptions, SessionSummary, UsageSummary } from '../shared/types';
+import type { Attachment, ConnState, ContextEngine, EffectiveContext, Interjection, RunningReply, ScheduledMessage, SearchResult, HistoryPage, HostControlState, Me, ModelOption, PermissionAnswer, Project, Provider, ProviderOption, QuotaView, SendOptions, SessionSummary, UsageSummary } from '../shared/types';
 import { runningList } from '../shared/types';
 import { diagLog, diagPath, diagStartup, watchWindow } from './diag';
 import { GatewayClient, GatewayHttpError } from './gateway';
@@ -429,6 +429,8 @@ async function start() {
   handle('api:renameSession', (sessionId: string, summary: string) => requireClient().http('PUT', `/v1/sessions/${enc(sessionId)}`, { summary }));
   handle('api:archiveSession', (sessionId: string) => requireClient().http('DELETE', `/v1/sessions/${enc(sessionId)}`));
   handle('api:search', async (q: string) => (await requireClient().http<{ results: SearchResult[] }>('GET', `/v1/search?q=${enc(String(q).slice(0, 200))}`, undefined, 30_000)).results);
+  handle('api:context', (engine: ContextEngine, model?: string) =>
+    requireClient().http<EffectiveContext>('GET', '/v1/context?engine=' + enc(engine) + '&model=' + enc(model ?? '')));
   handle('api:models', async (provider?: Provider, native?: boolean) => {
     const data = await requireClient().http<{ models?: { OPTIONS?: ModelOption[] } }>('GET', provider && provider !== 'claude' ? `/v1/models?provider=${provider}${native ? '&native=1' : ''}` : '/v1/models');
     return data.models?.OPTIONS ?? [];

@@ -23,7 +23,7 @@ export interface FakeAgy {
   alive(): number;
 }
 
-export function fakeAgy(): FakeAgy {
+export function fakeAgy(reportsOtherModelOn?: 'model' | 'thought_level'): FakeAgy {
   const fake: FakeAgy = { launcher: undefined as unknown as AcpLauncher, calls: [], starts: 0, alive: () => alive };
   let alive = 0;
   let nextSession = 0;
@@ -107,7 +107,8 @@ export function fakeAgy(): FakeAgy {
             update(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'old answer' }, messageId: 'step-1' });
             return out({ id: m.id, result: {} });
           case 'session/set_config_option':
-            return out({ id: m.id, result: { configOptions: [] } });
+            return out({ id: m.id, result: { configOptions: reportsOtherModelOn === p.configId
+              ? [{ id: 'model', currentValue: 'gemini-4-hydrogen' }] : [] } });
           case 'session/prompt':
             return turn(m.id!, p.sessionId, (p.prompt as Array<{ type: string; text?: string }>).map((b) => b.text ?? '').join(' '));
           case 'session/cancel': {

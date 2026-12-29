@@ -86,3 +86,34 @@ body { background: #f5f5f7; font-family: -apple-system, "Segoe UI", "Microsoft Y
 /* 网关中心 Token 用量：每把 Key 分几行（Claude / Codex / Antigravity），后面的行不再重复 Key 名 */
 .key-usage-first > td { border-bottom-color: #f7f7f7 !important; }
 .usage-provider { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+
+/* 网关中心 · 模型与上下文。编辑与预览共享滚动区，短窗口保留确认和校验提示。 */
+.ctx-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.ctx-note, .ctx-values small { color: #646975; font-size: 12px; line-height: 1.55; }
+.ctx-dialog, .ctx-form, .ctx-preview { display: flex; flex-direction: column; gap: 8px; }
+.ctx-dialog { max-height: calc(100vh - 207px); }
+.ctx-scroll { min-height: 0; padding-right: 4px; overflow-y: auto; overscroll-behavior: contain; }
+.ctx-dialog > .ant-alert { max-height: 90px; overflow-y: auto; overflow-wrap: anywhere; }
+.ctx-editor { display: grid; grid-template-columns: 178px minmax(0, 1fr); margin: 10px 0; border: 1px solid #e5e5ea; border-radius: 8px; overflow: hidden; }
+.ctx-editor aside { display: flex; flex-direction: column; gap: 8px; background: #fafafc; padding: 10px; border-right: 1px solid #e5e5ea; }
+.ctx-list { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); max-height: 202px; overflow-y: auto; }
+.ctx-list button { border-radius: 6px; padding: 6px 8px; border: 0; text-align: left; cursor: pointer; background: transparent; color: #373942; font: inherit; }
+.ctx-list button:hover { background: #eeeef3; }
+.ctx-list button:focus-visible { outline: 2px solid #c2566f; outline-offset: -2px; }
+.ctx-list button[aria-pressed=true] { background: #f9e7ec; color: #9d304d; }
+.ctx-list small { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ctx-form, .ctx-preview { padding: 10px 14px; }
+.ctx-grid, .ctx-values { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; }
+.ctx-grid label, .ctx-values > div { min-width: 0; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.ctx-grid .ant-select { width: 100%; }
+.ctx-dialog .ctx-key { width: 260px; }
+.ctx-preview { background: #f5f6fa; border-radius: 8px; }
+.ctx-preview .ctx-line { justify-content: flex-start; }
+.ctx-preview .ctx-line strong { margin-right: auto; }
+.ctx-preview .ctx-probe { width: 190px; }
+.ctx-values { padding: 2px 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ctx-values strong { font-size: 17px; }
+@media (max-width: 960px) {
+  .ctx-dialog .ctx-key { width: 220px; }
+  .ctx-editor { grid-template-columns: 152px minmax(0, 1fr); }
+}

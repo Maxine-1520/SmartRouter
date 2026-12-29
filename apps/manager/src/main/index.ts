@@ -3,6 +3,7 @@ import { BrowserWindow, app, clipboard, ipcMain, powerMonitor, shell } from 'ele
 import type { AppInfo, CloudCliCredentials, GatewayLimits, KeyPatch, NewServerInput, RefreshTask } from '@shared/types';
 import { Fleet } from './fleet';
 import { GatewayService } from './gateways';
+import type { ContextPolicy } from '../shared/context';
 import { OpsService, type DeployStep } from './ops';
 import { keepLegacyDataDir, migrateUserData } from './migrate';
 import { FileHostKeyStore, ServerStore, TicketStore } from './store';
@@ -115,6 +116,8 @@ async function start() {
   handle('gateway:assign', (id: string, keyId: string, path: string) => gateways.assign(id, keyId, path));
   handle('gateway:unassign', (id: string, keyId: string, path: string) => gateways.unassign(id, keyId, path));
   handle('gateway:setLimits', (id: string, limits: GatewayLimits) => gateways.setLimits(id, limits));
+  handle('gateway:getContext', (id: string) => gateways.getContext(id));
+  handle('gateway:updateContext', (id: string, policy: ContextPolicy) => gateways.updateContext(id, policy));
   handle('gateway:usage', (id: string, days: number) => gateways.usage(id, days));
 
   powerMonitor.on('resume', () => fleet?.networkOnline());

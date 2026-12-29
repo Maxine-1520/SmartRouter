@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { accessRequest, verifiedAccess } from '../src/native-access.js';
+import { nativeModels } from '../src/native-models.js';
 import { NativeApprovals } from '../src/native-approvals.js';
 import { goalCommand, parseCommand } from '../src/native-commands.js';
 import type { NativeFrame as Frame } from '../src/codex-channel.js';
@@ -17,6 +18,14 @@ function harness() {
 }
 
 describe('Native session policy', () => {
+  it('reads positive model limits only from the catalog, independently of runtime usage', async () => {
+    const models = await nativeModels(async () => ({ data: [
+      { model: 'One', maxContextWindow: 200000, contextWindow: 160000 },
+      { model: 'Two', context_window: '400000', maxContextWindow: -1, tokenUsage: { modelContextWindow: 300000 } },
+    ] }));
+    expect(models.map(m => m.modelLimit)).toEqual([160000, undefined]);
+  });
+
   it('requires effective workspace, reviewer, no extra directories and no network', () => {
     const req = accessRequest(root, false, false);
     const policy = { type: 'workspaceWrite', writableRoots: [root], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true };

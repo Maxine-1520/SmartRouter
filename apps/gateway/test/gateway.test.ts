@@ -8,10 +8,12 @@ import { createServer, type Server } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connect, createServer as createTcpServer } from 'node:net';
 import { Gateway } from '../src/server.js';
+import { adminSocketPath } from '../src/cert.js';
+import { emptyContextPolicy, type ContextPolicy, type ContextRule } from '../../../packages/core/src/context-policy.js';
 import { digestOf, newSecret } from '../src/state.js';
 import { encodeProjectDir } from '../src/usage.js';
 import { imageDigest } from '../src/historyimages.js';
@@ -279,7 +281,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'fake' } });
   if (m.method === 'model/list') return send({ id:m.id, result:{ data:[
-    { model:'mock', displayName:'Test', defaultReasoningEffort:'high', supportedReasoningEfforts:[{reasoningEffort:'high'},{reasoningEffort:'persistent'}] },
+    { model:'mock', displayName:'Test', maxContextWindow:400000, defaultReasoningEffort:'high', supportedReasoningEfforts:[{reasoningEffort:'high'},{reasoningEffort:'persistent'}] },
     { id:'hidden', hidden:true },
   ] } });
   if (m.method === 'skills/list') {
@@ -297,6 +299,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     threadId = m.method === 'thread/resume' ? m.params.threadId : uid();
     fs.writeFileSync(path.join(home,threadId),cwd);
     if (m.params.config?.model_context_window) fs.writeFileSync(path.join(home, 'native-settings.json'), JSON.stringify(m.params));
+    fs.writeFileSync(path.join(home, 'context-'+threadId), JSON.stringify({method:m.method,params:m.params}));
     const named = m.params.permissions;
     const profile = named && m.params.config?.permissions?.[named];
     const activePermissionProfile = profile ? {id:named,extends:profile.extends} : null;
@@ -681,8 +684,8 @@ describe('gateway', () => {
     expect(gateway.manage({ op: 'status' })).toMatchObject({ memoryWaiting: 1, limits: { memoryPercent: 80 } });
     expect((await api(secretB, 'GET', '/v1/me')).body).toMatchObject({ limits: { total: 2 }, byProvider: { claude: { active: 1, queued: 1 }, codex: { active: 0, queued: 0 } } });
     memoryUsed = 10;
-    // 不用谁来触发：网关每 4 秒复查一次
-    await b.next((f) => f.kind === 'complete' && f.sessionId === sessionB);
+    // 等待自动检查的完整周期（4 秒）及本地网络往返，不能使用早于周期结束的 3 秒默认超时。
+    await b.next((f) => f.kind === 'complete' && f.sessionId === sessionB, 8_000);
     a.ws.send(JSON.stringify({ type: 'chat.abort', sessionId: sessionA }));
     await a.next((f) => f.kind === 'complete' && f.sessionId === sessionA);
     a.ws.close();
@@ -2384,7 +2387,7 @@ describe('folder revisions and scheduled delivery', () => {
       }
       expect((await plan(1)).body.error.code).toBe('FOLDER_REVISION_CONFLICT');
       peer.ws.send(JSON.stringify({ type: 'cf.interject', sessionId, content: 'current', clientMessageId: 'fallback', options: { folderRevision: 2 } }));
-      expect((await peer.next((f) => f.kind === 'cf_interject_fallback')).options).toEqual({ folderRevision: 2 });
+      expect((await peer.next((f) => f.kind === 'cf_interject_fallback')).options).toEqual({ folderRevision: 2, contextRevision: gateway.state.contextRevision });
       expect(runEvents.has(sessionId)).toBe(false);
     } finally { peer.ws.close(); }
   });
@@ -2488,5 +2491,196 @@ describe('folder revisions and scheduled delivery', () => {
       busyElsewhere.delete(sessionId);
       peer.ws.close();
     }
+  });
+});
+
+describe('managed contexts', () => {
+  const common: ContextRule = { engine: 'native', model: 'mock', maxWindow: 256_000, defaultWindow: 128_000, defaultCompact: 90_000 };
+
+  const change = (server: ContextRule[], keys: ContextPolicy['keys'] = {}) => gateway.manage({
+    op: 'context.update', policy: { revision: gateway.state.contextRevision, enabled: true, server, keys },
+  }) as ContextPolicy;
+
+  const sockets: WebSocket[] = [];
+  afterEach(() => {
+    for (const ws of sockets.splice(0)) ws.close();
+    change([]);
+  });
+
+  function admin(request: object): Promise<{ value: ContextPolicy; error?: string }> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(adminSocketPath(gateway.config.stateDir));
+      let buffer = '';
+      socket.once('error', reject);
+      socket.once('connect', () => socket.write(JSON.stringify(request) + '\n'));
+      socket.on('data', (data) => { buffer += String(data); });
+      socket.once('end', () => resolve(JSON.parse(buffer)));
+    });
+  }
+
+  async function setup(engine: 'native' | 'claude' | 'agy' | 'codex' = 'native') {
+    const secret = newSecret();
+    const { id } = gateway.state.issue(digestOf(secret));
+    gateway.state.update(id, { policy: { host: false, files: false, native: engine === 'native', codexWorkspaceOnly: false } });
+    const { projectId } = (await api(secret, 'POST', '/v1/projects', { name: 'contexts' })).body.project;
+    const route = engine === 'native' ? '/v1/codex/sessions' : '/v1/sessions';
+    const { sessionId } = (await api(secret, 'POST', route, { projectId, provider: engine === 'native' ? 'codex' : engine })).body;
+    expect(sessionId).toBeTruthy();
+    const peer = await client(secret, true);
+    sockets.push(peer.ws);
+    const hello = await peer.next((f) => f.kind === 'cf_hello');
+    expect(hello.contextRevision).toBe(gateway.state.contextRevision);
+    const send = (mid: string, options: object, content = 'hello', type = 'chat.send') => {
+      peer.frames.length = 0;
+      peer.ws.send(JSON.stringify({ type, sessionId, content, options, clientMessageId: mid }));
+    };
+    const error = (mid: string) => peer.next((f) => f.kind === 'protocol_error' && f.clientMessageId === mid);
+    const finish = () => peer.next((f) => f.kind === 'complete', 6000);
+    return { id, secret, sessionId, peer, send, error, finish };
+  }
+
+  it('uses the existing admin socket, CAS and model catalog, exposes only per-Key settings and broadcasts the revision', async () => {
+    const a = await setup();
+    const b = await setup();
+    const previous = (await admin({ op: 'context.get' })).value;
+    const policy: ContextPolicy = { ...previous, server: [common], keys: {
+      [a.id]: [{ engine: 'native', model: '*', maxWindow: 160_000, allowWindow: true }],
+    } };
+    const saved = (await admin({ op: 'context.update', policy })).value;
+    expect(saved).toMatchObject({ ...policy, revision: previous.revision + 1 });
+    expect((await admin({ op: 'context.update', policy })).error).toContain('版本');
+    const invalid = (props: object) => admin({ op: 'context.update', policy: { ...saved, ...props } });
+    expect((await invalid({ keys: { '1234567890abcdef': [] } })).error).toContain('不存在');
+    expect((await invalid({ server: [{ engine: 'native', model: '*', defaultWindow: 400_001 }] })).error).toContain('上限');
+    expect((await invalid({ server: [{ engine: 'native', model: '*', defaultCompact: 360_001 }] })).error).toContain('90%');
+    expect((await admin({ op: 'context.get' })).value).toEqual(saved);
+    for (const user of [a, b]) {
+      expect((await user.peer.next((f) => f.kind === 'cf_context_changed')).contextRevision).toBe(saved.revision);
+      expect((await api(user.secret, 'GET', '/v1/me')).body.contextRevision).toBe(saved.revision);
+      const result = (await api(user.secret, 'GET', '/v1/context?engine=native&model=MOCK')).body;
+      expect(result).toMatchObject({ revision: saved.revision, managed: true, modelLimit: 400_000,
+        maxWindow: user === a ? 160_000 : 256_000, defaultWindow: 128_000, canWindow: user === a, canCompact: false });
+      expect(result).not.toHaveProperty('keys');
+      expect(JSON.stringify(result)).not.toContain(a.id);
+    }
+    gateway.manage({ op: 'keys.update', id: b.id, providers: [] });
+    expect((await api(b.secret, 'GET', '/v1/context?engine=native&model=mock')).status).toBe(404);
+    expect((await api(a.secret, 'GET', '/v1/context?engine=unknown')).status).toBe(400);
+  }, 15_000);
+
+  it('forces inherited native settings on thread/start and resume, validates overrides and restores default options', async () => {
+    const a = await setup();
+    const b = await setup();
+    const { revision } = change([common], { [a.id]: [{ engine: 'native', model: 'mock', maxWindow: 160_000, allowWindow: true }] });
+    const settings = () => JSON.parse(readFileSync(join(codexHome, 'context-' + gateway.native.get(a.sessionId)!.threadId), 'utf8'));
+    // 旧客户端省略版本和上下文，伪造的底层配置也不能改变审批、沙箱或上限。
+    a.send('legacy', { model: 'mock', contextManaged: false, config: { model_context_window: 999_000 }, model_context_window: 999_000 });
+    await a.finish();
+    expect(a.peer.frames.find((f) => f.kind === 'cf_run_context')).toMatchObject({
+      engine: 'native', model: 'mock', contextRevision: revision, modelContextWindow: 128_000, modelAutoCompactTokenLimit: 90_000,
+    });
+    expect(settings()).toMatchObject({ method: 'thread/start', params: { sandbox: 'workspace-write', config: {
+      model_context_window: 128_000, model_auto_compact_token_limit: 90_000, sandbox_workspace_write: { network_access: false },
+    } } });
+    a.send('override', { model: 'mock', modelContextWindow: 150_000, contextRevision: revision });
+    await a.finish();
+    expect(settings()).toMatchObject({ method: 'thread/resume', params: { config: { model_context_window: 150_000, model_auto_compact_token_limit: 90_000 } } });
+    a.send('restore', { model: 'mock', contextRevision: revision });
+    await a.finish();
+    expect(settings().params.config.model_context_window).toBe(128_000);
+    for (const [name, options] of [
+      ['window', { model: 'mock', modelContextWindow: 160_001 }], ['compact', { model: 'mock', modelAutoCompactTokenLimit: 80_000 }],
+      ['fraction', { model: 'mock', modelContextWindow: 12.5 }], ['ratio', { model: 'mock', modelContextWindow: 90_000 }],
+      ['empty', {}], ['model-switch', { model: 'other' }], ['stale', { model: 'mock', contextRevision: revision - 1 }],
+    ] as const) {
+      a.send(name, options);
+      expect((await a.error(name)).code).toBe('INVALID_OPTIONS');
+      expect(gateway.admission.isActive(a.sessionId)).toBe(false);
+    }
+    a.send('control-status', {}, '/goal status');
+    await a.finish();
+    expect(a.peer.frames.some((f) => f.kind === 'protocol_error')).toBe(false);
+    a.send('control-resume', {}, '/goal resume');
+    expect((await a.error('control-resume')).code).toBe('INVALID_OPTIONS');
+    b.send('readonly', { model: 'mock', modelContextWindow: 140_000, contextRevision: revision });
+    expect((await b.error('readonly')).effective).toMatchObject({ canWindow: false, maxWindow: 256_000 });
+  }, 15_000);
+
+  it('rejects stale queued jobs before dispatch, keeps the running snapshot and rechecks immediate sends and interjections', async () => {
+    const a = await setup();
+    const b = await setup();
+    const { revision } = change([common]);
+    a.send('holding', { model: 'mock' }, 'hold');
+    await a.peer.next((f) => f.kind === 'cf_codex_access');
+    b.send('queued-old', { model: 'mock' }, 'keep my draft');
+    await b.peer.next((f) => f.kind === 'cf_queued');
+    const next = change([{ ...common, defaultWindow: 120_000 }]);
+    const observer = await client(a.secret, true);
+    sockets.push(observer.ws);
+    observer.ws.send(JSON.stringify({ type: 'chat.subscribe', sessions: [{ sessionId: a.sessionId }] }));
+    expect(await observer.next((f) => f.kind === 'cf_run_context')).toMatchObject({ contextRevision: revision, modelContextWindow: 128_000 });
+    a.send('old-now', { model: 'mock', contextRevision: revision }, 'stop', 'cf.sendNow');
+    expect((await a.error('old-now')).code).toBe('INVALID_OPTIONS');
+    a.send('interject', { contextRevision: next.revision }, 'add', 'cf.interject');
+    expect((await a.error('interject')).code).toBe('INVALID_OPTIONS');
+    expect(gateway.native.isRunning(a.sessionId)).toBe(true);
+    a.peer.ws.send(JSON.stringify({ type: 'chat.abort', sessionId: a.sessionId }));
+    await a.finish();
+    expect(await b.peer.next((f) => f.kind === 'cf_canceled')).toMatchObject({ clientMessageId: 'queued-old', restore: true, content: 'keep my draft' });
+    expect((await b.error('queued-old')).code).toBe('INVALID_OPTIONS');
+    expect(gateway.native.get(b.sessionId)?.threadId).toBeUndefined();
+    expect(gateway.admission.isActive(b.sessionId)).toBe(false);
+  }, 15_000);
+
+  it('restores acknowledged drafts when the engine cannot confirm the managed model', async () => {
+    const a = await setup();
+    change([{ ...common, model: '*' }]);
+    a.send('wrong-model', { model: 'other', contextManaged: false }, 'draft to restore');
+    await a.finish();
+    expect(a.peer.frames.some((f) => f.kind === 'cf_context_rejected')).toBe(false);
+    expect(a.peer.frames.find((f) => f.kind === 'cf_canceled')).toMatchObject({ clientMessageId: 'wrong-model', content: 'draft to restore', restore: true });
+    expect((await a.error('wrong-model')).code).toBe('INVALID_OPTIONS');
+  });
+
+  it('restricts Antigravity to explicitly delegated compression, exposing the actual default on old settings', async () => {
+    const a = await setup('agy');
+    const model = 'gemini-4-neon';
+    a.send('old-agy', { model });
+    await a.finish();
+    expect(a.peer.frames.find((f) => f.kind === 'cf_run_context')).toMatchObject({ engine: 'agy', modelAutoCompactTokenLimit: 300_000 });
+    const { revision } = change([{ engine: 'agy', model, defaultCompact: 105_000 }], { [a.id]: [{ engine: 'agy', model, allowCompact: true }] });
+    a.send('agy-window', { model, modelContextWindow: 80_000 });
+    expect((await a.error('agy-window')).code).toBe('INVALID_OPTIONS');
+    a.send('agy-compact', { model, modelAutoCompactTokenLimit: 75_000, contextRevision: revision });
+    await a.finish();
+    expect(a.peer.frames.find((f) => f.kind === 'cf_run_context')).toMatchObject({ engine: 'agy', model, modelAutoCompactTokenLimit: 75_000 });
+    expect(a.peer.frames.find((f) => f.kind === 'protocol_error')).toBeUndefined();
+  });
+
+  it.each(['codex', 'claude'] as const)('blocks unenforceable %s settings across live, replayed and scheduled messages', async (engine) => {
+    const a = await setup(engine);
+    const model = engine === 'codex' ? 'mock' : 'opus';
+    const path = '/v1/sessions/' + a.sessionId + '/scheduled';
+    const schedule = (options: object) => api(a.secret, 'POST', path, { content: 'scheduled', scheduledFor: new Date(Date.now() + 30_000).toISOString(), options });
+    expect((await schedule({ model, modelContextWindow: 400 })).status).toBe(400);
+    a.send('filtered', { model, contextManaged: false, model_context_window: 400, config: { model_context_window: 400 }, env: { MAX_TOKENS: '10' }, cwd: '/bad' });
+    expect((await a.peer.next((f) => f.kind === 'stream_delta')).optionsSeen).toEqual({ model });
+    await a.finish();
+    const task = (await schedule({ model })).body.scheduled;
+    expect(task.id).toBeTruthy();
+    const previous = gateway.state.contextRevision;
+    const { revision } = change([{ engine, model: '*', maxWindow: 75_000 }]);
+    const result = (await api(a.secret, 'GET', '/v1/context?engine=' + engine + '&model=' + model)).body;
+    expect(result.reason).toContain('不支持');
+    for (const type of ['chat.send', 'chat.edit-send', 'cf.sendNow', 'cf.interject']) {
+      a.send(type, { model, contextRevision: revision }, 'rejected', type);
+      expect((await a.error(type)).code).toBe('INVALID_OPTIONS');
+    }
+    a.send('replay', { model, contextRevision: previous });
+    expect((await a.error('replay')).code).toBe('INVALID_OPTIONS');
+    expect((await schedule({ model })).body.error.effective.reason).toContain('不支持');
+    await gateway.schedules.runDue(Date.now() + 60_000);
+    expect(gateway.schedules.list(a.id)).toMatchObject([{ id: task.id, status: 'failed', failureReason: expect.stringContaining('策略') }]);
+    expect((await api(a.secret, 'DELETE', path + '/' + task.id)).status).toBe(200);
   });
 });

@@ -6,6 +6,7 @@ export * from './probes/ipPurity.js';
 export * from './remote.js';
 export * from './monitor.js';
 export * from './gateway.js';
+export * from './context-policy.js';
 export * from './deploy.js';
 export * from './forward.js';
 export * from './ip.js';

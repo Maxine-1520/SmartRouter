@@ -7,7 +7,7 @@
 // 手机掉线不会让网关停止任务（连接带 client=mobile），回来后接着看结果。
 import type { ConnState, Frame, SendOptions } from '@shared/types';
 import { SessionSubscriptions } from '../../../client/src/shared/session-subscriptions';
-import { ConnectionPolicy, executionChanged, interruptedOnReconnect, interruptedSend, POLICY_MISMATCH } from '../../../client/src/shared/key-policy';
+import { ConnectionPolicy, executionChanged, fallbackOptions, interruptedOnReconnect, interruptedSend, POLICY_MISMATCH } from '../../../client/src/shared/key-policy';
 import { openSocket, request, type Endpoint } from './native';
 import type { Ticket } from './ticket';
 
@@ -35,6 +35,7 @@ export class MobileGateway {
   private socketOpen = false;
   private running = false;
   private nativeControls = false;
+  private contextRevision?: number;
   private readonly permissions = new ConnectionPolicy();
   private attempts = 0;
   private status: ConnState['status'] = 'disconnected';
@@ -62,7 +63,7 @@ export class MobileGateway {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, contextRevision: this.contextRevision, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
@@ -250,10 +251,20 @@ export class MobileGateway {
       }
       if (frame.kind === 'cf_policy') this.setStatus(this.status, this.lastError);
     }
+    if (frame.kind === 'cf_context_changed' || frame.kind === 'cf_hello') {
+      const rev = frame.contextRevision;
+      if (rev !== undefined && (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 0)) return this.stop(POLICY_MISMATCH);
+      if (frame.kind === 'cf_context_changed' && rev === undefined) return this.stop(POLICY_MISMATCH);
+      this.contextRevision = rev;
+      if (frame.kind === 'cf_context_changed') {
+        this.setStatus(this.status, this.lastError);
+        return;
+      }
+    }
     if (frame.kind === 'cf_hello') {
       this.nativeControls = frame.nativeControls === true;
       for (const [id, item] of this.outbox) {
-        const stopped = interruptedOnReconnect(item);
+        const stopped = interruptedOnReconnect(item, this.contextRevision);
         if (stopped) { this.outbox.delete(id); this.emitFrame(stopped); }
       }
       if (frame.policy) this.emitFrame({ kind: 'cf_policy', policy: frame.policy });
@@ -273,7 +284,7 @@ export class MobileGateway {
     if (frame.kind === 'cf_pong') return;
     // 插话没赶上这一轮：作为下一条普通消息发出（沿用该会话上次的选项）
     if (frame.kind === 'cf_interject_fallback' && sessionId && typeof frame.content === 'string' && frame.content.trim()) {
-      this.send(sessionId, frame.content, (frame.options && typeof frame.options === 'object' ? frame.options : {}) as SendOptions);
+      this.send(sessionId, frame.content, fallbackOptions(frame.options));
     }
     this.emitFrame(frame);
   }
@@ -296,7 +307,7 @@ export class MobileGateway {
     if (followUpKey !== undefined && (followUpKey !== this.ticket.id || this.status !== 'connected' ||
         !this.watched.has(sessionId) || options.nativeFullAccess)) throw new Error('会话或执行权限已变化，后续消息已暂停');
     const clientMessageId = uuid();
-    const frame: Frame = { type: 'chat.send', sessionId, content, options, clientMessageId };
+    const frame: Frame = { type: 'chat.send', sessionId, content, options: { ...options, contextRevision: options.contextRevision ?? this.contextRevision }, clientMessageId };
     const stored = followUpKey === undefined ? frame : { ...frame, followUp: true };
     this.watched.watch(sessionId);
     if (!this.raw(frame) && followUpKey !== undefined) throw new Error('连接已断开，后续消息已暂停');
@@ -307,7 +318,7 @@ export class MobileGateway {
 
   sendNow(sessionId: string, content: string, options: SendOptions): string {
     const clientMessageId = uuid();
-    const frame: Frame = { type: 'cf.sendNow', sessionId, content, options, clientMessageId };
+    const frame: Frame = { type: 'cf.sendNow', sessionId, content, options: { ...options, contextRevision: options.contextRevision ?? this.contextRevision }, clientMessageId };
     this.outbox.set(clientMessageId, frame);
     this.watched.watch(sessionId);
     this.raw(frame);
@@ -318,8 +329,8 @@ export class MobileGateway {
   interject(sessionId: string, content: string, folderRevision?: number): string {
     const clientMessageId = uuid();
     if (folderRevision !== undefined && (!Number.isSafeInteger(folderRevision) || folderRevision < 0)) throw new Error('项目目录版本无效，请刷新项目');
-    const frame: Frame = { type: 'cf.interject', sessionId, content, clientMessageId,
-      ...(folderRevision === undefined ? {} : { options: { folderRevision } }) };
+    const frame: Frame = { type: 'cf.interject', sessionId, content, clientMessageId };
+    if (folderRevision !== undefined || this.contextRevision !== undefined) frame.options = { folderRevision, contextRevision: this.contextRevision };
     this.outbox.set(clientMessageId, frame);
     this.raw(frame);
     this.setStatus(this.status, this.lastError);

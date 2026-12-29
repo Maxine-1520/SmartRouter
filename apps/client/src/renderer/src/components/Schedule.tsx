@@ -72,8 +72,8 @@ export function SchedulePicker({ sessionId, draft, options, disabled, onSchedule
     if (at.isBefore(dayjs().add(30, 'second'))) return message.warning('请选择一个将来的时间');
     setSaving(true);
     try {
-      const { model, effort, permissionMode, folderRevision } = options;
-      await cf.api.schedule(sessionId, draft.trim(), at.toISOString(), { model, effort, permissionMode, folderRevision });
+      const { model, effort, permissionMode, folderRevision, contextRevision, modelContextWindow, modelAutoCompactTokenLimit } = options;
+      await cf.api.schedule(sessionId, draft.trim(), at.toISOString(), { model, effort, permissionMode, folderRevision, contextRevision, modelContextWindow, modelAutoCompactTokenLimit });
       message.success(`已定时：${when(at.toISOString())} 发送`);
       setOpen(false);
       setTime(null);

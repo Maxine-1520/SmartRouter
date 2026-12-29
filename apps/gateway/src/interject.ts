@@ -222,7 +222,7 @@ export class Interjections {
       if (!p.access.valid()) {
         if (p.file) rmSync(p.file, { force: true });
         this.pending.delete(p.id);
-        this.ctx.notify(p.keyId, { kind: 'protocol_error', code: 'ACCESS_CHANGED', error: '项目权限或本机目录已变化，插话未继续派发', sessionId: p.sessionId, clientMessageId: p.clientMessageId });
+        this.ctx.notify(p.keyId, { kind: 'protocol_error', code: 'ACCESS_CHANGED', error: '项目权限、本机目录或上下文策略已变化，插话未继续派发', sessionId: p.sessionId, clientMessageId: p.clientMessageId });
         continue;
       }
       if (p.file && !existsSync(p.file)) {

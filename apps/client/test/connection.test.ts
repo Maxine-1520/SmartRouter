@@ -36,7 +36,7 @@ const me = (port: number, roots?: string[]) =>
   );
 
 /** 真实本地 WSS，按收到的订阅内容决定补发范围。 */
-async function connectedStreams() {
+async function connectedStreams(revision?: () => number) {
   const requests: Frame[] = [];
   const received: Frame[] = [];
   const peers: WebSocket[] = [];
@@ -44,7 +44,7 @@ async function connectedStreams() {
     wss.on('connection', (ws) => {
       peers.push(ws);
       ws.on('message', (raw) => requests.push(JSON.parse(String(raw))));
-      ws.send(JSON.stringify({ kind: 'cf_hello', keyId, policy, streamResume: true }));
+      ws.send(JSON.stringify({ kind: 'cf_hello', keyId, policy, streamResume: true, contextRevision: revision?.() }));
     });
   });
   const origin = 'https://127.0.0.1:' + port;
@@ -130,6 +130,32 @@ describe('watching running sessions', () => {
       ]);
     } finally { client.stop(); }
   }, 10_000);
+
+  it('pins zero and later context revisions and stops uncertain messages when the server changes them', async () => {
+    let revision = 0;
+    const { client, requests, received, peers, push, waitForCount } = await connectedStreams(() => revision);
+    try {
+      client.start();
+      await vi.waitFor(() => expect(client.state().contextRevision).toBe(0));
+      const interjection = client.interject('A', '补充', 1);
+      await waitForCount(requests, 1);
+      expect(requests[0]!.options).toEqual({ contextRevision: 0, folderRevision: 1 });
+      revision = 1;
+      push({ kind: 'cf_context_changed', contextRevision: revision });
+      await vi.waitFor(() => expect(client.state().contextRevision).toBe(1));
+      const follow = client.send('B', '消息', {});
+      const now = client.sendNow('B', '立即', {});
+      await waitForCount(requests, 4);
+      expect(requests.slice(2).map(frame => frame.options)).toEqual([{ contextRevision: 1 }, { contextRevision: 1 }]);
+      revision = 2;
+      peers[0]!.close();
+      await waitForCount(received, 3);
+      expect(received.map(frame => frame.clientMessageId)).toEqual([interjection, follow, now]);
+      expect(received.every(frame => frame.kind === 'protocol_error' && String(frame.error).includes('上下文'))).toBe(true);
+      expect(client.state().outbox).toBe(0);
+      expect(requests.filter(frame => frame.clientMessageId)).toHaveLength(3);
+    } finally { client.stop(); }
+  }, 10000);
 
   it('binds interjections and their fallback send to the original folder revision, including zero and offline retry', async () => {
     const { client, requests, peers, push, waitForCount } = await connectedStreams();

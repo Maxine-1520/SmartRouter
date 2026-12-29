@@ -1,6 +1,6 @@
 import { addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, type ChatItem, type ChatState, type UserAttachment } from './chat';
 import { nativeAccessLabel } from './codex';
-import type { Attachment, ClientApi, Frame, HistoryPage, Interjection, RunningSession } from './types';
+import type { Attachment, ClientApi, Frame, HistoryPage, Interjection, RunningSession, RunContext } from './types';
 
 const PAGE = 80;
 const WINDOW = 60;
@@ -18,6 +18,7 @@ function initial() {
     chat: emptyChat(), draft: '', attachments: [] as Pending[], uploading: 0,
     visible: WINDOW, loading: true, loadingOlder: false, rawLength: 0,
     older: { hasMore: false, total: 0 },
+    runContext: undefined as RunContext | undefined,
     access: '', patch: '', steps: [] as Array<{ step: string; status: string }>,
   };
 }
@@ -158,6 +159,13 @@ export class ChatSession {
       changes.access = changes.patch = '';
       changes.steps = [];
     }
+    if (f.kind === 'cf_run_context' && typeof f.model === 'string' && typeof f.contextRevision === 'number' &&
+        ['native', 'codex', 'claude', 'agy'].includes(String(f.engine))) {
+      changes.runContext = { engine: f.engine as RunContext['engine'], model: f.model, contextRevision: f.contextRevision,
+        modelContextWindow: typeof f.modelContextWindow === 'number' ? f.modelContextWindow : undefined,
+        modelAutoCompactTokenLimit: typeof f.modelAutoCompactTokenLimit === 'number' ? f.modelAutoCompactTokenLimit : undefined };
+    }
+    if (f.kind === 'complete' || f.kind === 'cf_canceled' || f.kind === 'chat_subscribed' && f.isProcessing === false) changes.runContext = undefined;
     if (f.kind === 'cf_codex_diff') {
       if (f.tooLarge && this.opened) this.owner.notify('info', '本轮差异超过 256 KiB，请查看项目文件。');
       changes.patch = typeof f.diff === 'string' ? f.diff : '';

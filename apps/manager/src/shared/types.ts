@@ -1,5 +1,7 @@
 /** 主进程与界面之间传递的数据结构。只含可序列化的纯数据，不含密码。 */
 
+import type { ContextPolicy } from './context';
+
 export type SshStateView = 'idle' | 'connecting' | 'ready' | 'reconnecting' | 'blocked';
 
 export interface Observed<T> {
@@ -302,6 +304,8 @@ export interface ManagerApi {
     assign(id: string, keyId: string, path: string): Promise<unknown>;
     unassign(id: string, keyId: string, path: string): Promise<unknown>;
     setLimits(id: string, limits: GatewayLimits): Promise<unknown>;
+    getContext(id: string): Promise<ContextPolicy>;
+    updateContext(id: string, policy: ContextPolicy): Promise<ContextPolicy>;
     usage(id: string, days: number): Promise<GatewayUsageView>;
   };
 }

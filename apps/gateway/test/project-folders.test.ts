@@ -85,7 +85,7 @@ describe('durable scheduled dispatch', () => {
         allProjects: vi.fn(async () => [{ projectId, path }]),
       },
       cloud: { data: vi.fn(async () => ({ sessions: [] })) },
-      hub: { notifyAll: events, notifyWatchers: vi.fn(), runDispatched: vi.fn(), gatewaySender: vi.fn(async () => send) },
+      hub: { notifyAll: events, notifyWatchers: vi.fn(), runDispatched: vi.fn(), announceContext: vi.fn(), gatewaySender: vi.fn(async () => send) },
       hostSsh: { alias: () => 'pc', configPath: () => '/config' },
       stopGuard: { cancel: vi.fn() },
     };
@@ -157,6 +157,18 @@ describe('durable scheduled dispatch', () => {
       await firstRun;
     }
     expect(q.list(key.id)).toMatchObject([{ sessionId, status: 'pending' }]);
+  });
+
+  it('does not launch a stale scheduled message after a policy change while the socket was opening', async () => {
+    const { key, q, ctx, send, queue } = setup();
+    ctx.hub.gatewaySender.mockImplementationOnce(async () => {
+      state.setContextPolicy({ ...state.contextPolicy, server: [{ engine: 'claude', model: '*', maxWindow: 120_000 }] });
+      return send;
+    });
+    await q.runDue(5001);
+    expect(send).not.toHaveBeenCalled();
+    expect(queue().list(key.id)).toMatchObject([{ status: 'failed', failureReason: expect.stringContaining('策略') }]);
+    expect(ctx.admission.isActive(sessionId)).toBe(false);
   });
 
   it('lets cancellation win while ownership lookups are pending', async () => {

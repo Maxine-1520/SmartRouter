@@ -454,11 +454,16 @@ body {
 .native-codex-strip details { flex-basis:100%; max-height:115px; overflow:auto; overflow-wrap:anywhere; }
 .native-codex-strip summary { cursor:pointer; }
 
-.codex-controls { display: grid; gap: 14px; margin-top: 16px; }
+.codex-controls { display: grid; gap: 12px; padding: 8px 6px 4px 0; }
+.codex-controls .context-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(204px, 100%), 1fr)); gap: 14px; align-items: start; }
+.codex-controls .context-switch { display: flex; align-items: center; gap: 10px; }
 .codex-controls label { display: grid; gap: 4px; }
 .codex-controls .ant-switch { justify-self: start; }
 .codex-controls .ant-slider { margin-inline: 20px; }
-.codex-controls small { opacity: .75; }
+.codex-controls small { opacity: .78; line-height: 1.55; }
+.codex-controls .context-summary { padding: 9px 12px; border: 1px solid var(--border); border-radius: 9px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.codex-controls .context-summary div { font-size: 13px; margin-top: 3px; }
+.codex-controls input { font-variant-numeric: tabular-nums; }
 .follow-ups { padding: 4px 6px; border-bottom: 1px solid #8883; }
 .follow-actions { display: flex; gap: 4px; align-items: center; min-width: 0; }
 .follow-actions small { opacity: .7; }

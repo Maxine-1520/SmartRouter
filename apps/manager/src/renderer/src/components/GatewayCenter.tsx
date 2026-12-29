@@ -27,6 +27,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch, KeyPolicy, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
 import { ago } from '../format';
 import { LoadText } from './LoadText';
+import { ContextPolicyCard } from './ContextPolicyCard';
 import { addEdit, applyKey, dropEdit, withEdits, type KeyEdits } from '../keyEdits';
 
 const api = window.claudefans;
@@ -201,6 +202,8 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
         {!status.cloudcli && !status.installed && <Alert type="warning" showIcon style={{ marginTop: 8 }} message="这台服务器还没有运行 CloudCLI，请先在部署模块中安装 CloudCLI。" />}
         {status.legacy && <Alert type="info" showIcon style={{ marginTop: 8 }} message="检测到手动运行的网关。接管后改由系统服务运行，开机自启、崩溃自动重启；已有的 Key 和项目归属全部保留。" />}
       </Card>
+
+      {usable && <ContextPolicyCard server={server} keys={keys} version={status.version} />}
 
       {usable && status.runtime && <LimitsCard limits={status.runtime.limits} onSave={(limits) => run(() => api.gateway.setLimits(server.id, limits), '限额已保存')} />}
 

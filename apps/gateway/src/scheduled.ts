@@ -6,6 +6,7 @@ import { guidanceFor, hostGuidance, projectInput, serverGuidance } from './hosts
 import { NotFound } from './ownership.js';
 import type { Gateway } from './server.js';
 import { sessionOptions } from './session-policy.js';
+import { resolveRunContext } from './run-context.js';
 import { atomicWrite, digestOf, policyOf, providerDenied, sessionTemplate, type KeyRecord } from './state.js';
 
 export interface ScheduledMessage {
@@ -27,6 +28,8 @@ interface Plan extends ScheduledMessage {
   projectId: string;
   projectPath: string;
   folderRevision: number;
+  /** 6A 的旧计划未记录上下文版本，仍按派发时的策略重新解析。 */
+  contextRevision?: number;
   hostAllowed: boolean;
   hostIdentity?: string;
   mobile: boolean;
@@ -83,11 +86,12 @@ export class ScheduledQueue {
   }
 
   create(key: KeyRecord, input: ScheduleInput, options: unknown) {
+    const context = resolveRunContext(this.ctx.state, key.id, input.provider, options);
     const policy = policyOf(key);
     const host = policy.host && !(input.provider === 'codex' && policy.codexWorkspaceOnly) && key.host;
     const useHost = host && this.ctx.state.folderOf(key.id, input.projectPath) && (!input.mobile || this.ctx.hub.hostOnline(key.id));
     const plan: Plan = {
-      ...input, id: 'sr-' + randomUUID(), keyId: key.id, keyCreatedAt: key.createdAt,
+      ...input, id: 'sr-' + randomUUID(), keyId: key.id, keyCreatedAt: key.createdAt, contextRevision: context.contextRevision,
       createdAt: new Date().toISOString(), status: 'pending', options: sessionOptions(key, input.provider, options),
       hostAllowed: policy.host, hostIdentity: useHost && host ? hostIdentity(host) : undefined,
     };
@@ -146,7 +150,7 @@ export class ScheduledQueue {
         } catch (err) {
           const current = this.plans.get(plan.id);
           if (!current) continue; // 校验期间已被取消
-          const reason = err instanceof UpstreamError && ['SCHEDULE_INVALID', 'SCHEDULE_REJECTED'].includes(err.code) ? err.message
+          const reason = err instanceof UpstreamError && ['SCHEDULE_INVALID', 'SCHEDULE_REJECTED', 'INVALID_OPTIONS'].includes(err.code) ? err.message
             : current.status === 'sending' ? '无法确认是否已发出，请检查对话后手动处理' : '无法核对上游状态，定时消息未派发';
           try {
             this.save({ ...current, status: 'failed', failureReason: reason });
@@ -178,6 +182,7 @@ export class ScheduledQueue {
     const { sessionId, projectPath, keyId, provider } = plan;
     const { admission, hub, state, hostSsh, ownership, cloud } = this.ctx;
     this.current(plan);
+    const initial = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: plan.contextRevision });
     if (this.ctx.busy(sessionId) || admission.isQueued(sessionId)) return;
     const session = await ownership.refreshSession(sessionId);
     if (session?.path !== projectPath || session.provider !== provider ||
@@ -201,6 +206,7 @@ export class ScheduledQueue {
       const guidance = guidanceFor(sessionTemplate(key, sessionId), fallback, projectPath, local);
       content = projectInput(content + '\n\n' + guidance, key.projectPrompts?.[projectPath]);
     }
+    const context = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: initial.contextRevision });
     const options = sessionOptions(key, provider, plan.options);
     let sent: Promise<void> | undefined;
     try {
@@ -210,6 +216,7 @@ export class ScheduledQueue {
           this.save({ ...plan, status: 'sending' });
           this.ctx.stopGuard.cancel(sessionId);
           hub.runDispatched(sessionId, keyId);
+          hub.announceContext(keyId, sessionId, context);
           sent = send({ type: 'chat.send', sessionId, content, options }, true);
         },
       });

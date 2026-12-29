@@ -112,6 +112,7 @@ async function main() {
             if(globalThis.released) return result;
             return new Promise(resolve=>{globalThis.release=()=>{globalThis.released=true;resolve(result);};});
           });
+          ipcMain.handle('api:context',(_,engine,model)=>({engine,model,...globalThis.effective}));
           globalThis.sent = [];
           ipcMain.handle('chat:send', (_,sessionId,content,options,key) => {
             const id = 'send-' + globalThis.sent.push({sessionId,content,options,key});
@@ -308,6 +309,105 @@ async function main() {
       console.log('PASS new project without local folder, then bind later');
       console.log('PASS project settings, cancel, real directory IPC, stale access, Chinese path, unbind, browse, rebind and project prompt');
     };
+    const contextTest = async () => {
+      const policy = async (revision, keyId='fixture', extra={}) => app.evaluate(({BrowserWindow},{revision,keyId,extra})=>{
+        globalThis.effective={revision,managed:true,canWindow:true,canCompact:true,windowSupported:true,compactSupported:true,
+          modelLimit:400000,maxWindow:160000,defaultWindow:128000,defaultCompact:95000,
+          windowSource:'服务器 · 通用',compactSource:'Key · 模型',...extra};
+        BrowserWindow.getAllWindows()[0].webContents.send('conn:state',{
+          status:'connected',keyId,attempts:0,outbox:0,contextRevision:revision,nativeControls:true,
+          policy:{native:true,host:true,files:true,codexWorkspaceOnly:true,projectSkills:true}});
+      },{revision,keyId,extra});
+      const open = async rev => {
+        await button('推理与上下文').click();
+        await page.getByText('下轮 · 受管理 · 版本 '+rev).waitFor();
+      };
+      const apply = async () => {
+        await page.locator('.ant-modal-footer .ant-btn-primary').click();
+        await page.locator('.ant-modal:visible').waitFor({state:'hidden'});
+      };
+      const prompt = page.locator('.composer textarea').first();
+      const select = () => page.locator('.session-row').filter({hasText:'Offline chat'}).first().click();
+      const size = page.getByLabel('上下文窗口',{exact:true}), limit = page.getByLabel('自动压缩阈值',{exact:true});
+      const emit = data => app.evaluate(({BrowserWindow},extra)=>BrowserWindow.getAllWindows()[0].webContents.send('chat:frame',
+        {sessionId:'cx-12345678',...extra}),data);
+      await policy(20);
+      await select();
+      await prompt.fill('受管设置第一轮');
+      await button('发送').waitFor();
+      await page.waitForFunction(()=>!document.querySelector('[aria-label="发送"]')?.disabled &&
+        document.querySelector('.compose-model')?.textContent.includes('Fixture'));
+      await open(20);
+      await page.getByText(/模型最近上报可用窗口 128,000/).waitFor();
+      await size.fill('160001');
+      await page.getByText(/允许范围为 1 至 160000/).waitFor();
+      await size.fill('160000');
+      await limit.fill('144001');
+      await page.getByText(/不能超过上下文窗口/).waitFor();
+      await limit.fill('144000');
+      await apply();
+      await button('发送').click();
+      await page.waitForFunction(()=>!document.querySelector('.composer textarea').value);
+      const sent = () => app.evaluate(()=>globalThis.sent);
+      assert.equal((await sent()).length,1);
+      const options = (await sent())[0].options;
+      assert.equal(options.contextRevision,20);
+      assert.equal(options.modelContextWindow,160000);
+      assert.equal(options.modelAutoCompactTokenLimit,144000);
+      await emit({kind:'cf_dispatched',clientMessageId:'send-1'});
+      await emit({kind:'cf_run_context',engine:'native',model:'gpt-fixture',...options});
+      await prompt.fill('收紧策略仍然保留的草稿');
+      await policy(21,'fixture',{canCompact:false});
+      await page.getByText(/已清除不符合当前上下文策略的本机偏好/).waitFor();
+      await open(21);
+      await page.getByText('本轮 · gpt-fixture · 版本 20').waitFor();
+      await page.getByText('窗口 160,000 · 压缩 144,000').waitFor();
+      assert.equal(await size.inputValue(),'160000');
+      assert.equal(await limit.inputValue(),'');
+      assert.ok(await limit.isDisabled());
+      await apply();
+      await emit({kind:'complete'});
+      assert.equal(await prompt.inputValue(),'收紧策略仍然保留的草稿');
+      await policy(22,'fixture',{canWindow:false,canCompact:false,maxWindow:130000});
+      await open(22);
+      assert.ok(await size.isDisabled());
+      assert.equal(await size.inputValue(),'');
+      await apply();
+      await button('发送').click();
+      await page.waitForFunction(()=>!document.querySelector('.composer textarea').value);
+      const after=(await sent())[1].options;
+      assert.equal(after.contextRevision,22);
+      assert.equal(after.modelContextWindow,undefined);
+      assert.equal(after.modelAutoCompactTokenLimit,undefined);
+      await emit({kind:'protocol_error',code:'INVALID_OPTIONS',clientMessageId:'send-2',error:'上下文策略已变化'});
+      await page.waitForFunction(()=>document.querySelector('.composer textarea').value.includes('收紧策略'));
+      await policy(23,'fixture',{reason:'当前引擎不支持该限制，无法强制执行'});
+      await page.getByText(/当前引擎不支持该限制/).first().waitFor();
+      assert.ok(await button('发送').isDisabled());
+      await policy(24,'other');
+      await page.waitForFunction(()=>!document.querySelector('.composer'));
+      await select();
+      await open(24);
+      assert.equal(await size.inputValue(),'');
+      assert.equal(await prompt.inputValue(),'');
+      await size.fill('150000');
+      await apply();
+      await open(24);
+      assert.equal(await size.inputValue(),'150000');
+      await button('恢复默认').click();
+      await apply();
+      await open(24);
+      assert.equal(await size.inputValue(),'');
+      await apply();
+      assert.equal((await sent()).length,2);
+      console.log('PASS managed context bounds, active snapshot, partial and read-only grants, invalidation, rejected draft, Key and reset');
+    };
+    if(process.argv.includes('--context-only')) {
+      await page.locator('.session-row').first().waitFor();
+      await contextTest();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if(process.argv.includes('--folder-only')) {
       await folderTest();
       assert.deepEqual(errors,[]);

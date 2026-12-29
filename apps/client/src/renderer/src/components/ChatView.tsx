@@ -17,7 +17,8 @@ import { BackgroundBar, Checklist, PlanRecord, QuestionRecord } from './SpecialT
 import { UsageRing } from './UsageRing';
 import type { FollowUpQueue } from '@shared/follow-ups';
 import { FollowUps } from './FollowUps';
-import { CodexControls, useModelContext } from './CodexControls';
+import { CodexControls } from './CodexControls';
+import { useModelContext } from './useModelContext';
 import { reasoningLevels } from '@shared/codex-controls';
 import { CodexSession } from './CodexSession';
 import { canUseNativeFull } from '@shared/key-policy';
@@ -51,6 +52,7 @@ function loadPrefs(provider: Provider, key: string | null): SendOptions {
     const saved = { ...base, ...(JSON.parse(stored ?? '{}') as SendOptions) };
     delete saved.nativeFullAccess;
     delete saved.folderRevision;
+    delete saved.contextRevision;
     delete saved.modelContextWindow;
     delete saved.modelAutoCompactTokenLimit;
     if (saved.effort === 'persistent') delete saved.effort;
@@ -100,7 +102,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   const { message, modal } = AntApp.useApp();
   const codex = provider === 'codex';
   const native = codex && sessionId.startsWith('cx-');
-  const { chat: state, loading, draft, attachments, uploading, rawLength, visible, older, loadingOlder, steps, patch, access } =
+  const { chat: state, loading, draft, attachments, uploading, rawLength, visible, older, loadingOlder, steps, patch, access, runContext } =
     useSyncExternalStore(session.subscribe, session.snapshot);
   const { setDraft, setAttachments, setUploading, remember, dispatch } = session;
   useLayoutEffect(() => session.owner.open(session), [session]);
@@ -131,7 +133,8 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   useEffect(() => { if (!canFull || nativeGrant !== conn.keyId) setNativeGrant(undefined); }, [canFull, nativeGrant, conn.keyId]);
   const controls = native && conn.nativeControls === true;
   const model = models.find(m => m.value === selected.model);
-  const context = useModelContext(controls ? conn.keyId : null, model?.value);
+  const context = useModelContext(conn, native ? 'native' : provider, selected.model);
+  const contextNotice = context.problem ?? (context.blocked ? '正在核对上下文策略…' : undefined);
   const { canPersist, levels, fallback } = reasoningLevels(model, controls);
   const [persistent, setPersistent] = useState(false);
   useEffect(() => {
@@ -139,12 +142,13 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   }, [canPersist, conn.status]);
   const fixed = codex && model && !levels.includes(selected.effort ?? '') ? fallback : selected.effort;
   const prefs: SendOptions = {
-    ...selected, ...context.value, effort: canPersist && persistent ? 'persistent' : fixed,
+    ...selected, ...context.options, effort: canPersist && persistent ? 'persistent' : fixed,
     ...(restricted || native ? { permissionMode: 'acceptEdits' } : {}),
     ...(nativeFull ? { nativeFullAccess: true } : {}),
     ...(!native && project?.folderRevision != null ? { folderRevision: project.folderRevision } : {}),
   };
   const [panel, setPanel] = useState<CodexPanel>();
+  const pureGoal = native && /^\/goal(?:\s+(?:status|pause|clear))?$/.test(draft.trim());
   const control = codex && !native ? compatibleAction(draft) : undefined;
   const localCommand = control ? 'goal' : codexPanelFor(provider, draft);
   const [dragging, setDragging] = useState(false);
@@ -348,6 +352,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   /** 立即发送：先停下 Claude 正在做的事（这一轮和后台任务），确认停了再发这条消息。 */
   const persistCommand = native && /^\/persistent(?:\s+([\s\S]+))?$/.exec(draft.trim());
   const sendNow = async () => {
+    if (contextNotice && !pureGoal) return void message.warning(contextNotice);
     if (persistCommand) return void message.info('请在空闲时设置持续模式。');
     const text = draft.trim();
     if ((!text && !attachments.length) || !ready || uploading) return;
@@ -374,6 +379,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
 
   const send = async () => {
     if (openCommand()) return;
+    if (contextNotice && !pureGoal) return void message.warning(contextNotice);
     if (persistCommand) {
       if (!canPersist || !online) return void message.info('此模型或网关未提供持续推理，可用 /goal --budget 30000 目标。');
       if (busy) return void message.info('请等当前任务结束后再设置持续模式。');
@@ -416,7 +422,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   const usage = state.tokenUsage;
   const busy = state.running || state.queuePosition != null || state.background.length > 0;
   const compact = () => {
-    if (busy || !ready) return;
+    if (busy || !ready || context.blocked) return;
     void cf.chat.send(sessionId, '/compact', prefs).then((id) => dispatch({ type: 'user', text: '/compact', id }), (e) => message.error(cleanError(e)));
   };
   const last = state.items[state.items.length - 1];
@@ -433,8 +439,10 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
         const next = reasoningLevels(models.find(m => m.value === value), controls);
         setPrefs(p => ({ ...p, model: value, effort: next.levels.includes(p.effort ?? '') ? p.effort : next.fallback }));
       }} />
-      {codex && model && (controls || levels.length > 0) && (
-        <CodexControls key={model.value} model={model} native={controls} effort={prefs.effort} fixed={fixed} context={context}
+      {(!context.legacy || codex && model && (controls || levels.length > 0)) && (
+        <CodexControls key={context.id} model={model ?? { value: selected.model ?? '', label: selected.model || '引擎默认模型' }}
+          native={controls} effort={prefs.effort} fixed={fixed} context={context} run={state.running ? runContext : undefined}
+          reported={usage?.reportedWindow ?? (native ? usage?.total : undefined)}
           onChange={(effort, enabled) => { setPersistent(enabled); setPrefs(p => ({ ...p, effort })); }} />
       )}
       {!codex && efforts.length > 0 && (
@@ -551,7 +559,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
         <div className="composer-box">
           <div className="composer-extras">
             {codex && project && <FollowUps key={scope} store={followUps} scope={scope} conn={conn} sessionId={sessionId}
-              options={prefs} ready={ready && !loading} busy={busy} canInterject={state.running && !queued}
+              options={prefs} ready={ready && !loading && !context.blocked} busy={busy} canInterject={state.running && !queued}
               draft={draft} hasFiles={!!attachments.length || !!uploading} clear={() => setDraft('')}
               onSent={(id, text, interject) => {
                 remember(id, text);
@@ -572,6 +580,11 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
               {steps.length > 0 && <details><summary>计划 {steps.filter((s) => s.status === 'completed').length}/{steps.length}</summary>
                 {steps.map((s, i) => <div key={i}>{s.status === 'completed' ? '✓' : s.status === 'inProgress' ? '→' : '○'} {s.step}</div>)}</details>}
             </div>}
+            {context.problem && <Alert type="warning" showIcon message={context.problem}
+              action={context.retry && <Button size="small" onClick={context.retry}>重新获取</Button>} />}
+            {context.cleared && <Alert type="info" showIcon closable message="已清除不符合当前上下文策略的本机偏好，请核对下轮设置。" />}
+            {state.running && runContext && runContext.contextRevision !== conn.contextRevision &&
+              <div className="codex-text-note">本轮仍使用策略版本 {runContext.contextRevision}，新设置从下轮生效。</div>}
             {!ready && (
               <Alert
                 type="warning"
@@ -672,7 +685,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
                   sessionId={sessionId}
                   draft={draft}
                   options={prefs}
-                  disabled={!ready || !online || !!localCommand}
+                  disabled={!ready || context.blocked || !online || !!localCommand}
                   onScheduled={() => {
                     session.sent(draft);
                     schedule.reload();
@@ -680,7 +693,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
                 />
               )}
               {mobile ? <span style={{ flex: 1 }} /> : <div className="compose-models">{selects}</div>}
-              {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={(codex && !native) || busy || !ready || !online ? undefined : compact} note={codex && !native ? 'Codex 会在上下文快满时自动压缩' : agy ? '到 300k 时会自动压缩' : undefined} /> : null}
+              {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={(codex && !native) || busy || !ready || context.blocked || !online ? undefined : compact} note={codex && !native ? 'Codex 会在上下文快满时自动压缩' : agy ? '按本轮自动压缩阈值显示，模型上报窗口见上下文设置' : undefined} /> : null}
               {queued ? (
                 <IconTip title="取消排队，消息放回输入框">
                   <Button className="send-btn" aria-label="取消排队" danger type="primary" icon={<PauseOutlined />} onClick={() => cf.chat.abort(sessionId)} disabled={!online} />
@@ -693,11 +706,11 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
                     <Button className="send-btn" aria-label="插话" icon={<ArrowUpOutlined />} onClick={() => void interject()} disabled={!draft.trim() || !ready} />
                   </IconTip>
                   <IconTip title="立即发送：先停下当前任务（包括后台任务），再发这条消息">
-                    <Button className="send-btn" aria-label="立即发送" icon={<ThunderboltOutlined />} onClick={() => void sendNow()} disabled={(!draft.trim() && !attachments.length) || !ready || uploading > 0 || !online} />
+                    <Button className="send-btn" aria-label="立即发送" icon={<ThunderboltOutlined />} onClick={() => void sendNow()} disabled={(!draft.trim() && !attachments.length) || !ready || (context.blocked && !pureGoal) || uploading > 0 || !online} />
                   </IconTip>
                 </>
               ) : (
-                <Button className="send-btn" aria-label="发送" title={`${shortcuts.send} 发送 · ${shortcuts.newline} 换行`} type="primary" icon={<ArrowUpOutlined />} onClick={() => void send()} disabled={(!draft.trim() && !attachments.length) || uploading > 0 || !conn.keyId || !ready} />
+                <Button className="send-btn" aria-label="发送" title={`${shortcuts.send} 发送 · ${shortcuts.newline} 换行`} type="primary" icon={<ArrowUpOutlined />} onClick={() => void send()} disabled={(!draft.trim() && !attachments.length) || uploading > 0 || !conn.keyId || !ready || (context.blocked && !localCommand && !pureGoal)} />
               )}
               {busy && !queued && (
                 <IconTip title="停止">

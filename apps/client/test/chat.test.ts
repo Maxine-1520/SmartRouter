@@ -67,6 +67,18 @@ describe('chat reducer', () => {
     expect(s.items.some((i) => i.type === 'notice')).toBe(true);
   });
 
+  it('preserves an active response after rejecting an interjection or immediate send, and releases an unsent turn', () => {
+    const active = applyFrame(emptyChat(), { kind: 'stream_delta', content: 'ongoing' });
+    const error = { kind: 'protocol_error', clientMessageId: 'x', code: 'INVALID_OPTIONS' };
+    for (const interject of [true, false]) {
+      const extra = addUserMessage(active, 'insert', 'x', undefined, interject);
+      const result = applyFrame(extra, { ...error, ...(interject ? {} : { isProcessing: true }) });
+      expect(result).toMatchObject({ running: true, streaming: 'ongoing' });
+      expect(result.items.some(i => i.type === 'user')).toBe(false);
+    }
+    expect(applyFrame(addUserMessage(emptyChat(), 'start', 'x'), error).running).toBe(false);
+  });
+
   it('reloads history when the conversation changed elsewhere while idle, but not mid-run', () => {
     expect(applyFrame(emptyChat(), { kind: 'session_upserted' }).needsReload).toBe(true);
     const running = applyFrame(emptyChat(), { kind: 'cf_dispatched' });

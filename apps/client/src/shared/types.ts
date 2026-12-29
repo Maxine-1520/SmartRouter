@@ -1,5 +1,15 @@
 /** 客户端主进程与界面之间的数据结构。秘密（Key 本身）永不进入界面。 */
 
+import type { ContextEngine, EffectiveContext } from '../../../../packages/core/src/context-policy';
+export type { ContextEngine, EffectiveContext };
+export interface RunContext {
+  engine: ContextEngine;
+  model: string;
+  contextRevision: number;
+  modelContextWindow?: number;
+  modelAutoCompactTokenLimit?: number;
+}
+
 export type Frame = Record<string, unknown> & { kind?: string; sessionId?: string | null; seq?: number };
 
 export interface SavedKey {
@@ -36,6 +46,7 @@ export interface ConnState {
   /** 已选票据的网关，用于分隔不同服务器上同名 Key 的内存状态。 */
   origin?: string;
   nativeControls?: boolean;
+  contextRevision?: number;
   policy?: KeyPolicy;
   status: ConnStatus;
   keyId: string | null;
@@ -123,7 +134,7 @@ export interface HistoryPage {
   messages: Frame[];
   total: number;
   hasMore: boolean;
-  tokenUsage?: { used?: number; total?: number; inputTokens?: number; outputTokens?: number };
+  tokenUsage?: { used?: number; total?: number; reportedWindow?: number; inputTokens?: number; outputTokens?: number };
 }
 
 export interface ModelOption {
@@ -134,6 +145,7 @@ export interface ModelOption {
 }
 
 export interface Me {
+  contextRevision?: number;
   policy?: KeyPolicy;
   keyId: string;
   note: string;
@@ -281,6 +293,7 @@ export interface AppSettings {
 }
 
 export interface SendOptions {
+  contextRevision?: number;
   folderRevision?: number;
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;
@@ -371,6 +384,7 @@ export interface ClientApi {
     history(sessionId: string, page?: { limit?: number; offset?: number }): Promise<HistoryPage>;
     renameSession(sessionId: string, summary: string): Promise<void>;
     archiveSession(sessionId: string): Promise<void>;
+    context(engine: ContextEngine, model?: string): Promise<EffectiveContext>;
     models(provider?: Provider, native?: boolean): Promise<ModelOption[]>;
     /** 按内容搜索本 Key 的对话（CloudCLI 全文搜索） */
     search(q: string): Promise<SearchResult[]>;

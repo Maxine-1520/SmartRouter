@@ -59,6 +59,7 @@ const api: ClientApi = {
     history: (sessionId, page) => invoke('api:history', sessionId, page),
     renameSession: (sessionId, summary) => invoke('api:renameSession', sessionId, summary),
     archiveSession: (sessionId) => invoke('api:archiveSession', sessionId),
+    context: (engine, model) => invoke('api:context', engine, model),
     models: (provider, native) => invoke('api:models', provider, native),
     search: (q) => invoke('api:search', q),
     interjections: (sessionId) => invoke('api:interjections', sessionId),

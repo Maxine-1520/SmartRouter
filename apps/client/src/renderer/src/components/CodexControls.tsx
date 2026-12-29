@@ -1,44 +1,39 @@
 import { BulbOutlined } from '@ant-design/icons';
 import { Alert, App, Button, Input, Modal, Slider, Switch } from 'antd';
-import { useMemo, useState } from 'react';
-import { codexContextError, contextKey, hasCodexContext, parseTokens, readContext, reasoningLevels, type CodexContextOptions } from '@shared/codex-controls';
-import type { ModelOption } from '@shared/types';
+import { useState } from 'react';
+import { hasCodexContext, parseTokens, reasoningLevels } from '@shared/codex-controls';
+import { contextError } from '@shared/context';
+import type { ModelOption, RunContext } from '@shared/types';
+import type { useModelContext } from './useModelContext';
 
-export function useModelContext(key: string | null, model?: string) {
-  const [revision, update] = useState(0);
-  const name = key && model ? contextKey(key, model) : undefined;
-  const value = useMemo(() => {
-    try { return name && model ? readContext(model, localStorage.getItem(name)) : {}; }
-    catch { return {}; }
-  }, [name, model, revision]);
-  const save = (next: CodexContextOptions) => {
-    if (!name) return;
-    if (hasCodexContext(next)) localStorage.setItem(name, JSON.stringify(next));
-    else localStorage.removeItem(name);
-    update(n => n + 1);
-  };
-  return { value, save };
-}
+const tokens = (value?: number) => value?.toLocaleString('en-US') ?? 'CLI 默认';
 
 interface Props {
   model: ModelOption;
   native: boolean;
+  run?: RunContext;
+  reported?: number;
   effort?: string;
   fixed?: string;
   context: ReturnType<typeof useModelContext>;
   onChange(effort: string | undefined, persistent: boolean): void;
 }
 
-export function CodexControls({ model, native, effort, fixed, context, onChange }: Props) {
+export function CodexControls({ model, native, effort, fixed, context, onChange, reported, run }: Props) {
   const { message } = App.useApp();
-  const { levels, fallback, canPersist } = reasoningLevels(model, native);
+  const { effective: e, legacy, engine } = context;
+  const codex = engine === 'native' || engine === 'codex';
+  const { levels, fallback, canPersist } = reasoningLevels(codex ? model : undefined, native);
+  const title = codex ? '推理与上下文' : '上下文设置';
   const [open, setOpen] = useState(false);
   const [level, setLevel] = useState<string>();
   const [persist, setPersist] = useState(false);
   const [size, setSize] = useState('');
   const [limit, setLimit] = useState('');
   const next = { modelContextWindow: parseTokens(size), modelAutoCompactTokenLimit: parseTokens(limit) };
-  const error = codexContextError({ model: model.value, ...next });
+  const error = e ? contextError(e, next) : context.problem ?? '正在核对上下文策略…';
+  const window = next.modelContextWindow || e?.defaultWindow || e?.modelLimit;
+  const cap = native && window && Number.isSafeInteger(window) && window > 0 ? Number(BigInt(window) * 9n / 10n) : undefined;
   const show = () => {
     setLevel(fixed ?? fallback);
     setPersist(effort === 'persistent' && canPersist);
@@ -48,19 +43,19 @@ export function CodexControls({ model, native, effort, fixed, context, onChange 
   };
   const save = () => {
     if (error || (persist && !canPersist)) return;
-    try { if (native) context.save(next); }
+    try { if (e?.canWindow || e?.canCompact) context.save(next); }
     catch { message.error('无法保存本机上下文设置'); return; }
-    onChange(level, persist);
+    if (codex) onChange(level, persist);
     setOpen(false);
   };
-  const custom = native && hasCodexContext(context.value);
+  const custom = hasCodexContext(context.value);
   return <>
-    <Button className="reasoning-trigger" size="small" aria-label="推理与上下文" type={custom || effort === 'persistent' ? 'primary' : 'default'}
+    <Button className="reasoning-trigger" size="small" aria-label={title} type={custom || effort === 'persistent' ? 'primary' : 'default'}
       icon={<BulbOutlined />} onClick={show}>
-      {effort === 'persistent' ? '持续' : effort ?? fallback ?? (native ? '上下文' : '推理')}
+      {codex ? effort === 'persistent' ? '持续' : effort ?? fallback ?? '上下文' : '上下文'}
     </Button>
-    <Modal open={open} title={native ? '推理与上下文' : '推理强度'} onCancel={() => setOpen(false)}
-      okText="应用" cancelText="取消" okButtonProps={{ disabled: !!error }} onOk={save} width={460}>
+    <Modal open={open} centered title={title} styles={{ body: { maxHeight: 'calc(100dvh - 155px)', overflowY: 'auto' } }} onCancel={() => setOpen(false)}
+      okText="应用" cancelText="取消" okButtonProps={{ disabled: !!error }} onOk={save} width={540}>
       <div className="codex-controls">
         <strong>{model.label}</strong>
         {!!levels.length && <div>
@@ -71,20 +66,39 @@ export function CodexControls({ model, native, effort, fixed, context, onChange 
             marks={Object.fromEntries(levels.map((name, i) => [i, name]))} />}
         </div>}
         {canPersist && <>
-          <label>持续模式 <Switch aria-label="持续模式" checked={persist} onChange={setPersist} /></label>
+          <label className="context-switch">持续模式 <Switch aria-label="持续模式" checked={persist} onChange={setPersist} /></label>
           {persist && <Alert type="warning" message="持续推理可能增加耗时和用量。仅对当前对话视图有效，关闭后恢复固定档位。" />}
         </>}
-        {native && <>
-          <label>上下文窗口（token）
-            <Input aria-label="上下文窗口" inputMode="numeric" placeholder="使用模型默认值" value={size} onChange={e => setSize(e.target.value)} />
-          </label>
-          <label>自动压缩阈值（token）
-            <Input aria-label="自动压缩阈值" inputMode="numeric" placeholder="使用 Codex 默认值" value={limit} onChange={e => setLimit(e.target.value)} />
-          </label>
-          {error && <Alert type="error" message={error} />}
-          <small>在本机按 Key 和模型保存，下一轮生效。请核对模型支持的窗口。阈值最多为所填窗口的 90%，实际可用量以 Codex 上报为准。</small>
+        {run && <div className="context-summary">
+          <strong>本轮 · {run.model || '默认模型'} · 版本 {run.contextRevision}</strong>
+          <div>窗口 {tokens(run.modelContextWindow)} · 压缩 {tokens(run.modelAutoCompactTokenLimit)}</div>
+        </div>}
+        {reported ? <small>模型最近上报可用窗口 {tokens(reported)} token</small> : null}
+        {e && <>
+          <div className="context-summary">
+            <strong>{legacy ? '旧网关 · 无管理策略查询' : e.managed ? '下轮 · 受管理 · 版本 ' + e.revision : '下轮 · 未配置管理规则'}</strong>
+            {e.modelLimit && <div>已知模型上限 {tokens(e.modelLimit)} token</div>}
+          </div>
+          <div className="context-fields">
+          {e.windowSupported ? <label>
+            <span>上下文窗口（token）{!e.canWindow && ' · 只读'}</span>
+            <Input aria-label="上下文窗口" inputMode="numeric" disabled={!e.canWindow} placeholder={tokens(e.defaultWindow)} value={size} onChange={ev => setSize(ev.target.value)} />
+            <small>{size ? '本机自定义 · ' : ''}{e.defaultWindow ? '默认 ' + tokens(e.defaultWindow) + ' · ' + e.windowSource : 'CLI 默认'} · {e.maxWindow ? '1 至 ' + tokens(e.maxWindow) : '正整数'}</small>
+          </label> : <small>上下文窗口 · 当前{legacy ? '网关' : '引擎'}不支持该限制</small>}
+          {e.compactSupported ? <label>
+            <span>自动压缩阈值（token）{!e.canCompact && ' · 只读'}</span>
+            <Input aria-label="自动压缩阈值" inputMode="numeric" disabled={!e.canCompact} placeholder={tokens(e.defaultCompact ?? (engine === 'agy' ? 300000 : undefined))}
+              value={limit} onChange={ev => setLimit(ev.target.value)} />
+            <small>{limit ? '本机自定义 · ' : ''}{e.defaultCompact ? '默认 ' + tokens(e.defaultCompact) + ' · ' + e.compactSource : engine === 'agy' ? '网关默认 300,000' : 'CLI 默认'}
+              {cap !== undefined ? ' · 上限 ' + tokens(cap) + '（窗口的 90%）' : ' · 正整数'}</small>
+          </label> : <small>自动压缩阈值 · 当前{legacy ? '网关' : '引擎'}不支持该限制</small>}
+          </div>
+          {(e.canWindow || e.canCompact) && <small>留空继承默认值。在本机按服务器、Key、引擎和模型保存，下一轮生效。{native && '可用量以模型上报为准，Goal 预算单独计算。'}</small>}
         </>}
-        <Button onClick={() => { setSize(''); setLimit(''); setLevel(fallback); setPersist(false); }}>恢复模型默认值</Button>
+        {error && <Alert type="error" message={error} />}
+        {(e?.canWindow || e?.canCompact || !!levels.length) && <Button onClick={() => { setSize(''); setLimit(''); setLevel(fallback); setPersist(false); }}>
+          {legacy ? '恢复模型默认值' : '恢复默认'}
+        </Button>}
       </div>
     </Modal>
   </>;

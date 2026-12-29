@@ -13,7 +13,7 @@ afterAll(() => rmSync(work, { recursive: true, force: true }));
 
 type Frame = Record<string, any>;
 
-function setup(opts: { fake?: FakeAgy; stateDir?: string; cancelGraceMs?: number } = {}) {
+function setup(opts: { revision?: () => number; fake?: FakeAgy; stateDir?: string; cancelGraceMs?: number } = {}) {
   const fake = opts.fake ?? fakeAgy();
   const stateDir = opts.stateDir ?? mkdtempSync(join(tmpdir(), 'cfgw-agy-'));
   const frames: Frame[] = [];
@@ -22,6 +22,7 @@ function setup(opts: { fake?: FakeAgy; stateDir?: string; cancelGraceMs?: number
   const agy = new AgyRuntime({
     stateDir,
     launcher: fake.launcher,
+    contextRevision: opts.revision,
     cli: agyCli,
     cancelGraceMs: opts.cancelGraceMs ?? 300,
     emit: (_sessionId, _keyId, frame) => {
@@ -72,6 +73,72 @@ describe('agy output parsing', () => {
 });
 
 describe('AgyRuntime', () => {
+  it('isolates ACP processes by Key and effective compact threshold, including concurrent work and reload', async () => {
+    const fake = fakeAgy(), limits: number[] = [];
+    const launch = fake.launcher;
+    fake.launcher = (handlers, threshold) => {
+      limits.push(threshold!);
+      return launch(handlers, threshold);
+    };
+    const { agy, next } = setup({ fake });
+    const a = agy.create(project), b = agy.create(project), c = agy.create(project);
+    const complete = (id: string) => next(f => f.kind === 'complete' && f.sessionId === id);
+    const original = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+    expect(childEnv(40123).AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('40123');
+    expect(process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe(original);
+    try {
+      send(agy, a.id, 'hold', { modelAutoCompactTokenLimit: 40123 });
+      await next(f => f.kind === 'stream_delta');
+      send(agy, b.id, 'hello', { modelAutoCompactTokenLimit: 40234 });
+      agy.send(c.id, 'key2', { display: 'hello', text: 'hello', modelAutoCompactTokenLimit: 40234 });
+      await Promise.all([complete(b.id), complete(c.id)]);
+      expect(limits).toEqual([40123, 40234, 40234]);
+      expect((await agy.history(b.id, 50, 0)).tokenUsage).toEqual({ used: 1500, total: 40234, reportedWindow: 1048576 });
+      send(agy, b.id, 'hello', { modelAutoCompactTokenLimit: 40123 });
+      await complete(b.id);
+      expect(fake.starts).toBe(3);
+      expect(fake.calls.some(c => c.method === 'session/load')).toBe(true);
+      expect((await agy.history(b.id, 50, 0)).tokenUsage?.total).toBe(40123);
+      expect(agy.isRunning(a.id)).toBe(true);
+      expect(agy.cancel(a.id)).toBe(true);
+      await complete(a.id);
+      send(agy, b.id, 'hello');
+      await complete(b.id);
+      expect(fake.alive()).toBe(2);
+      expect(limits.at(-1)).toBe(300000);
+    } finally { agy.close(); }
+    expect(fake.alive()).toBe(0);
+  });
+
+  it.each(['model', 'thought_level'] as const)('checks the actual model after setting %s before submission', async option => {
+    const { agy, fake, frames, next } = setup({ fake: fakeAgy(option) });
+    try {
+      const s = agy.create(project);
+      send(agy, s.id, 'hello', { contextManaged: true });
+      await next(f => f.kind === 'complete');
+      expect(frames.find(f => f.kind === 'cf_context_rejected')?.reason).toContain('受管模型');
+      expect(fake.calls.some(c => c.method === 'session/prompt')).toBe(false);
+    } finally { agy.close(); }
+  });
+
+  it('rechecks revision before the first model call even if initialize is pending', async () => {
+    let revision = 1;
+    const { agy, fake, next, frames } = setup({ revision: () => revision });
+    try {
+      const s = agy.create(project);
+      send(agy, s.id, 'plain', { contextRevision: 1, contextManaged: true });
+      const early = agy.steer(s.id, 'early', 'extra');
+      revision++;
+      await next(f => f.kind === 'complete');
+      expect(await early).toBe(false);
+      const page = await agy.history(s.id, 50, 0);
+      expect(page.messages.filter(m => m.role === 'user')).toEqual([]);
+      expect(frames.filter(f => f.kind === 'cf_context_rejected')).toHaveLength(1);
+      expect(frames.find(f => f.kind === 'error')?.content).toContain('策略已更新');
+      expect(fake.calls.some(c => c.method === 'session/prompt')).toBe(false);
+    } finally { agy.close(); }
+  });
+
   it('runs a turn: streams it the way CloudCLI does, records history, title, context and usage', async () => {
     const { agy, fake, frames, next } = setup();
     const s = agy.create(project);
@@ -101,7 +168,7 @@ describe('AgyRuntime', () => {
     ]);
     expect(page.messages[1]!.content).toBe('Thinking hard.');
     expect(page.messages[2]).toMatchObject({ content: 'Hello!', model: 'gemini-4-neon', provider: 'agy' });
-    expect(page.tokenUsage).toEqual({ used: 1500, total: 300_000 }); // 按自动压缩阈值显示，不是 1M 窗口
+    expect(page.tokenUsage).toEqual({ used: 1500, total: 300_000, reportedWindow: 1048576 }); // 按自动压缩阈值显示，不是 1M 窗口
     // 分页与 CloudCLI 一样从最新往前数
     expect((await agy.history(s.id, 2, 0)).messages.map((m) => m.kind)).toEqual(['tool_result', 'text']);
     expect((await agy.history(s.id, 2, 2)).hasMore).toBe(true);
@@ -164,7 +231,7 @@ describe('AgyRuntime', () => {
     await next((f) => f.kind === 'complete');
     const page = await agy.history(s.id, 50, 0);
     expect(page.messages.filter((m) => m.compact)).toHaveLength(1);
-    expect(page.tokenUsage).toEqual({ used: 12_600, total: 300_000 });
+    expect(page.tokenUsage).toEqual({ used: 12_600, total: 300_000, reportedWindow: 1048576 });
     agy.close();
   });
 

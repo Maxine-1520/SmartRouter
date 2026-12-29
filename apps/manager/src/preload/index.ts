@@ -39,6 +39,8 @@ const api: ManagerApi = {
     assign: (id, keyId, path) => ipcRenderer.invoke('gateway:assign', id, keyId, path),
     unassign: (id, keyId, path) => ipcRenderer.invoke('gateway:unassign', id, keyId, path),
     setLimits: (id, limits) => ipcRenderer.invoke('gateway:setLimits', id, limits),
+    getContext: (id) => ipcRenderer.invoke('gateway:getContext', id),
+    updateContext: (id, policy) => ipcRenderer.invoke('gateway:updateContext', id, policy),
     usage: (id, days) => ipcRenderer.invoke('gateway:usage', id, days),
   },
   onServers: (listener) => {
