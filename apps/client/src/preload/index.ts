@@ -1,3 +1,5 @@
+import './browserPreview';
+import type { WorkspaceApi, TerminalEvent } from '../shared/workspace';
 import { contextBridge, ipcRenderer } from 'electron';
 import type { ClientApi, ConnState, Frame } from '../shared/types';
 
@@ -27,6 +29,10 @@ const api: ClientApi = {
     onState: (listener) => on<ConnState>('conn:state', listener),
   },
   api: {
+    skills: (p) => invoke('api:skills', p),
+    skill: (p, id) => invoke('api:skill', p, id),
+    toggleSkill: (p, id, enabled) => invoke('api:toggleSkill', p, id, enabled),
+    createSkill: (p, input) => invoke('api:createSkill', p, input),
     me: () => invoke('api:me'),
     projects: () => invoke('api:projects'),
     createProject: (name, folder) => invoke('api:createProject', name, folder),
@@ -84,6 +90,30 @@ const api: ClientApi = {
   },
 };
 
+const workspace: WorkspaceApi = {
+  inspect: (ref) => invoke('workspace:inspect', ref),
+  trust: (ref) => invoke('workspace:trust', ref),
+  patch: (ref, path, layer) => invoke('workspace:patch', ref, path, layer),
+  history: (ref, head, offset) => invoke('workspace:history', ref, head, offset),
+  compare: (ref, target) => invoke('workspace:compare', ref, target),
+  historicalPatch: (ref, target, version, path) => invoke('workspace:historicalPatch', ref, target, version, path),
+  remotes: (ref) => invoke('workspace:remotes', ref),
+  destination: (ref, remote) => invoke('workspace:destination', ref, remote),
+  publish: (ref, kind, remote, version) => invoke('workspace:publish', ref, kind, remote, version),
+  action: (ref, action) => invoke('workspace:action', ref, action),
+  open: (ref, editor, path) => invoke('workspace:open', ref, editor, path),
+  list: (ref, directory) => invoke('workspace:list', ref, directory),
+  find: (ref) => invoke('workspace:find', ref),
+  preview: (ref, path) => invoke('workspace:preview', ref, path),
+  save: (ref, path, text, version) => invoke('workspace:save', ref, path, text, version),
+  start: (ref, shell, cols, rows) => invoke('workspace:start', ref, shell, cols, rows),
+  input: (id, text) => ipcRenderer.send('workspace:input', id, text),
+  ack: (id, count) => ipcRenderer.send('workspace:ack', id, count),
+  resize: (id, cols, rows) => ipcRenderer.send('workspace:resize', id, cols, rows),
+  close: (id) => ipcRenderer.send('workspace:close', id),
+  onTerminal: (listener) => on<TerminalEvent>('workspace:terminal', listener),
+};
+contextBridge.exposeInMainWorld('smartWorkspace', workspace);
 contextBridge.exposeInMainWorld('claudefans', api);
 contextBridge.exposeInMainWorld('claudefansWindow', {
   setChrome: (color: string, symbol: string, bg: string) => ipcRenderer.send('window:chrome', { color, symbol, bg }),

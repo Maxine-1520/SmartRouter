@@ -301,7 +301,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                 message="仅显示本 Key 创建的托管项目和原生对话。请另外确保已开通 Codex。"
                 description="切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。" />}
               {editing.policy.nativeOnly && <Checkbox disabled={!!editing.policy.nativeFullAccess} checked={!!editing.policy.restrictReads}
-                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined } })}>
+                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined, projectSkills: e.target.checked ? undefined : editing.policy.projectSkills } })}>
                 限制命令读取项目外文件（实验性）
               </Checkbox>}
               {editing.policy.restrictReads && <Alert type="info" showIcon message="仅请求项目和必要系统文件，禁用上传附件。"
@@ -314,6 +314,10 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
               ] as const).map(([field, label]) => <Checkbox key={field} disabled={(editing.policy.nativeOnly && field !== 'files') || (field === 'codexWorkspaceOnly' && !!editing.policy.nativeFullAccess)} checked={editing.policy[field]}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked,
                   ...(field === 'native' && !e.target.checked ? { nativeFullAccess: undefined } : {}) } })}>{label}</Checkbox>)}
+              <Checkbox checked={!!editing.policy.projectSkills} disabled={!!editing.policy.restrictReads || !status.version || olderVersion(status.version, '0.49.0')}
+                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, projectSkills: e.target.checked || undefined } })}>
+                允许管理 Codex 项目技能（可读取、新建和启停 VPS 项目内的技能）
+              </Checkbox>
               <Checkbox checked={!!editing.policy.nativeFullAccess}
                 disabled={!fullSupported || !editing.policy.native || !!editing.policy.restrictReads || (!editing.policy.nativeOnly && editing.policy.codexWorkspaceOnly)}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy,

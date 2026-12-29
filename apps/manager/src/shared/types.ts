@@ -111,6 +111,7 @@ export interface KeyPolicy {
   codexWorkspaceOnly: boolean;
   host: boolean;
   files: boolean;
+  projectSkills?: boolean;
   native: boolean;
   /** 受限模式仅开放本 Key 的原生线程。 */
   nativeOnly?: boolean;

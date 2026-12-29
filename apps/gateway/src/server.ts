@@ -22,6 +22,7 @@ import { Tunnels } from './tunnel.js';
 import { CodexUsageIndex, encodeProjectDir, UsageIndex, summarize, type UsageRecord } from './usage.js';
 import { QuotaProbe, readCodexQuota, type QuotaView } from './quota.js';
 import { codexLauncher } from './codex-rpc.js';
+import { CodexSkills } from './skills.js';
 import { NativeCodex } from './native-codex.js';
 import { inspectFile, managedRoot } from './project-files.js';
 import { CodexSessions } from './codex-sessions.js';
@@ -285,6 +286,7 @@ export class Gateway {
   /** Antigravity 对话：网关直接驱动 agy acp */
   readonly agy: AgyRuntime;
   readonly native: NativeCodex;
+  readonly skills: CodexSkills;
   /** 额度：只在管理端手动刷新时查询，查到新数值就推送给所有在线客户端 */
   readonly quota: QuotaProbe;
   private compactWindowCache: { at: number; value: number | undefined } | undefined;
@@ -373,6 +375,7 @@ export class Gateway {
 
   constructor(readonly config: GatewayConfig) {
     this.state = new GatewayState(config.stateDir);
+    this.skills = new CodexSkills(this.state, config.codexHome, config.codexBin);
     this.quota = new QuotaProbe({
       onUpdate: (view) => this.hub?.broadcast({ kind: 'cf_quota', quota: view }),
       workdir: join(config.stateDir, 'usage-probe'),
@@ -622,6 +625,16 @@ export class Gateway {
       const size = Math.max(20, shown.length);
       return { ...p, sessions: [...shown, ...extra].sort(byActivity).slice(0, size), sessionMeta: { total, hasMore: total > size } };
     };
+    if (['GET', 'PUT', 'POST'].includes(method) && (m = path.match(/^\/v1\/skills(?:\/([a-f0-9]{64}))?$/))) {
+      if (!policyOf(key).projectSkills || policyOf(key).restrictReads || providerDenied(key, 'codex')) {
+        throw new UpstreamError(403, '请联系管理员开启 Codex 项目技能', 'SKILLS_DISABLED');
+      }
+      const body = method === 'GET' ? {} : await readBody(req, 512 * 1024);
+      const project = await own.project(key, url.searchParams.get('projectId') ?? '');
+      await managedRoot(this.config.workRoot, key.id, project.path);
+      const result = await this.skills.request(key, project, m[1], method as 'GET' | 'PUT' | 'POST', body);
+      return json(res, 200, result);
+    }
     if (method === 'GET' && path === '/v1/projects') return json(res, 200, { projects: (await own.ownedProjects(key)).map(withLocal).map(withFolder) });
     if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/files$/))) {
       if (!policyOf(key).files) throw new UpstreamError(403, '管理员尚未开启 VPS 文件浏览', 'FILES_DISABLED');

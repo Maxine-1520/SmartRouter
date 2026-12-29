@@ -22,6 +22,7 @@ export interface KeyPolicy {
   codexWorkspaceOnly: boolean;
   host: boolean;
   files: boolean;
+  projectSkills?: boolean;
   native: boolean;
   /** 受限模式仅开放本 Key 的原生线程。 */
   nativeOnly?: boolean;
@@ -80,7 +81,21 @@ export interface ProviderOption {
   reason?: string;
 }
 
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  scope: string;
+  enabled: boolean;
+  canToggle: boolean;
+  displayName?: string;
+  shortDescription?: string;
+  defaultPrompt?: string;
+}
+
 export interface Project {
+  serverOnly?: boolean;
+  standalone?: boolean;
   projectPrompt?: { before: string; after: string } | null;
   projectId: string;
   path: string;
@@ -293,6 +308,10 @@ export interface ClientApi {
     onState(listener: (state: ConnState) => void): () => void;
   };
   api: {
+    skills?(projectId: string): Promise<Skill[]>;
+    skill?(projectId: string, id: string): Promise<{ skill: Skill; content: string }>;
+    toggleSkill?(projectId: string, id: string, enabled: boolean): Promise<Skill>;
+    createSkill?(projectId: string, input: { name: string; description: string; instructions: string }): Promise<Skill>;
     me(): Promise<Me>;
     projects(): Promise<Project[]>;
     /** folder：电脑上必填（本机文件夹）；手机不传 */

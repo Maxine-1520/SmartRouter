@@ -139,6 +139,14 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const [focus, toggleFocus] = useFocusMode();
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState('');
+  useEffect(() => {
+    const compose = (event: Event) => {
+      const text = (event as CustomEvent).detail?.text;
+      if (typeof text === 'string' && text) setDraft(old => old ? old + '\n' + text : text);
+    };
+    window.addEventListener('codex:compose', compose);
+    return () => window.removeEventListener('codex:compose', compose);
+  }, []);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [selected, setPrefs] = useState<SendOptions>(() => loadPrefs(provider, conn.keyId));
   const restricted = codex && !!conn.policy?.codexWorkspaceOnly;

@@ -272,6 +272,16 @@ const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'fake' } });
+  if (m.method === 'skills/list') {
+    const cwd = m.params.cwds[0];
+    const root = path.join(cwd, '.agents', 'skills');
+    const skills = fs.existsSync(root) ? fs.readdirSync(root).map(name => ({
+      path: path.join(root, name, 'SKILL.md'), name, scope: 'repo', enabled: true, description: 'test'
+    })) : [];
+    skills.push({ path: path.join(home, 'skills', 'other', 'SKILL.md'), name: 'private', scope: 'user', enabled: true, description: 'excluded' });
+    return send({id:m.id, result:{data:[{cwd,skills}]}});
+  }
+  if (m.method === 'skills/config/write') return send({id:m.id,result:{effectiveEnabled:m.params.enabled}});
   if (['thread/start','thread/resume','thread/fork'].includes(m.method)) {
     cwd = m.params.cwd;
     threadId = m.method === 'thread/resume' ? m.params.threadId : uid();
@@ -460,6 +470,32 @@ describe('gateway', () => {
     expect((await api(secretA, 'GET', `/v1/sessions/${sessionA}/messages`)).status).toBe(200);
     expect((await api(secretA, 'GET', `/v1/sessions/${sessionB}/messages`)).status).toBe(404);
     expect((await api(secretA, 'POST', '/v1/projects', { name: '../escape' })).status).toBe(400);
+  });
+
+  it('manages only explicitly enabled project skills and rechecks the Key on every request', async () => {
+    const secret = 'V'.repeat(43);
+    const { id } = gateway.state.issue(digestOf(secret), 'skills');
+    try {
+      const { projectId } = (await api(secret, 'POST', '/v1/projects', { name: 'skills' })).body.project;
+      const route = (skill = '') => '/v1/skills' + (skill ? '/' + skill : '') + '?projectId=' + projectId;
+      const policy = { codexWorkspaceOnly: true, host: false, native: true, files: false };
+      expect((await api(secret, 'GET', route())).status).toBe(403);
+      gateway.manage({ op: 'keys.update', id, policy: { ...policy, projectSkills: true } });
+      expect((await api(secret, 'GET', '/v1/skills?projectId=not-owned')).status).toBe(404);
+      expect((await api(secret, 'GET', route())).body.skills).toEqual([]);
+      const input = { name: 'check-paper', description: '论文', instructions: '核对引用' };
+      expect((await api(secret, 'POST', route(), { ...input, name: '../bad' })).status).toBe(400);
+      const { skill } = (await api(secret, 'POST', route(), input)).body;
+      expect(skill).toMatchObject({ name: input.name, scope: 'repo', canToggle: true });
+      expect((await api(secret, 'POST', route(), input)).status).toBe(409);
+      expect((await api(secret, 'GET', route(skill.id))).body.content).toContain(input.instructions);
+      expect((await api(secret, 'PUT', route(skill.id), { enabled: false })).body.skill.enabled).toBe(false);
+      gateway.manage({ op: 'keys.update', id, policy });
+      expect((await api(secret, 'GET', route(skill.id))).status).toBe(403);
+    } finally {
+      gateway.state.update(id, { revoked: true });
+      gateway.state.remove(id);
+    }
   });
 
   it('clears prompts and local folders when a project changes Keys, even if assigned back', async () => {

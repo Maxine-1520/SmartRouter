@@ -11,7 +11,18 @@ import { keepLegacyDataDir, migrateUserData } from './migrate';
 import { Settings } from './settings';
 import { parseTicket, type Ticket } from './ticket';
 
+import { WorkspaceController } from './workspaceIpc';
+import { closeBrowserPreview, registerBrowserPreview } from './browserPreview';
+import type { Skill } from '../shared/types';
+
 let window: BrowserWindow | undefined;
+let workspace: WorkspaceController;
+let projectRevision = 0;
+function resetWorkspace() {
+  projectRevision++;
+  closeBrowserPreview();
+  workspace?.reset();
+}
 let keys: KeyStore;
 let client: GatewayClient | undefined;
 let bridge: HostBridge;
@@ -165,7 +176,11 @@ function createWindow() {
   window.webContents.on('will-navigate', (e) => e.preventDefault());
   if (process.env.ELECTRON_RENDERER_URL) void window.loadURL(process.env.ELECTRON_RENDERER_URL);
   else void window.loadFile(join(__dirname, '../renderer/index.html'));
-  window.on('closed', () => (window = undefined));
+  window.webContents.on('render-process-gone', resetWorkspace);
+  window.webContents.on('did-start-navigation', (_e, _url, inPage, main) => {
+    if (main && !inPage) resetWorkspace();
+  });
+  window.on('closed', () => { resetWorkspace(); window = undefined; });
 }
 
 function setHost(next: HostControlState) {
@@ -195,6 +210,7 @@ async function prepareHost(c: GatewayClient, info: unknown) {
 }
 
 function connect() {
+  resetWorkspace();
   client?.stop();
   let ticket: Ticket;
   try {
@@ -208,10 +224,15 @@ function connect() {
   }
   const c = new GatewayClient(ticket);
   client = c;
-  c.on('state', () => pushState());
+  c.on('state', () => {
+    if (client !== c) return;
+    if (c.state().status === 'disconnected' || c.state().policy?.host === false) resetWorkspace();
+    pushState();
+  });
   c.on('frame', (frame) => {
     if (c !== client) return;
     if (frame.kind === 'cf_policy' && c.state().policy?.host === false) setHost({ state: 'offline' });
+    if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject)) resetWorkspace();
     send('chat:frame', frame);
     notifyDone(frame);
   });
@@ -222,6 +243,9 @@ function connect() {
 }
 
 async function start() {
+  workspace = new WorkspaceController(app.getPath('userData'), () => window, () => client?.ticket.id);
+  workspace.register();
+  app.once('will-quit', registerBrowserPreview(() => window));
   keys = new KeyStore(app.getPath('userData'));
   app.setAppUserModelId('io.github.claudefans.client');
   bridge = new HostBridge(opensshPayload(), join(app.getPath('userData'), 'hostbridge'));
@@ -257,6 +281,7 @@ async function start() {
     const next = keys.remove(target);
     if (target !== before) return;
     // 删的是当前 Key：断开，改连剩下的另一把（没有了就保持未连接）
+    resetWorkspace();
     client?.stop();
     client = undefined;
     keyError = undefined;
@@ -266,6 +291,7 @@ async function start() {
 
   handle('conn:connect', () => connect());
   handle('conn:disconnect', () => {
+    resetWorkspace();
     client?.stop();
     client = undefined;
     setHost({ state: 'offline' });
@@ -289,10 +315,36 @@ async function start() {
   });
 
   handle('api:me', () => requireClient().http<Me>('GET', '/v1/me'));
-  handle('api:projects', async () => (await requireClient().http<{ projects: Project[] }>('GET', '/v1/projects')).projects);
-  handle('api:createProject', async (name: string, folder: string) => (await requireClient().http<{ project: Project }>('POST', '/v1/projects', { name, folder })).project);
+  handle('api:projects', async () => {
+    const c = requireClient();
+    const rev = ++projectRevision;
+    const { projects } = await c.http<{ projects: Project[] }>('GET', '/v1/projects');
+    if (client === c && rev === projectRevision) workspace.replace(c.ticket.id, c.state().policy?.host === false ? [] : projects);
+    return projects;
+  });
+  const bind = async (method: 'PUT' | 'POST', url: string, folder: string | undefined, name?: string) => {
+    const c = requireClient();
+    const selected = folder ? await workspace.selection(c.ticket.id, folder) : undefined;
+    if (client !== c) throw new Error('连接已切换');
+    const { project } = await c.http<{ project: Project }>(method, url, { name, folder });
+    if (client === c && selected && c.state().policy?.host !== false) {
+      projectRevision++;
+      workspace.forget(c.ticket.id, project.projectId);
+      workspace.bind(c.ticket.id, project, selected);
+    }
+    return project;
+  };
+  handle('api:createProject', (name: string, folder?: string) => bind('POST', '/v1/projects', folder, name));
+  const skills = (p: string, id?: string) => {
+    if (!p || (id !== undefined && !/^[a-f0-9]{64}$/.test(id))) throw new Error('项目或技能无效');
+    return '/v1/skills' + (id ? '/' + id : '') + '?projectId=' + enc(p);
+  };
+  handle('api:skills', async (p: string) => (await requireClient().http<{skills: Skill[]}>('GET', skills(p), undefined, 45000)).skills);
+  handle('api:skill', (p: string, id: string) => requireClient().http('GET', skills(p, id), undefined, 45000));
+  handle('api:toggleSkill', async (p: string, id: string, enabled: boolean) => (await requireClient().http<{skill: Skill}>('PUT', skills(p, id), { enabled }, 45000)).skill);
+  handle('api:createSkill', async (p: string, input: unknown) => (await requireClient().http<{skill: Skill}>('POST', skills(p), input, 45000)).skill);
   handle('api:setPrompt', (projectId: string, before: string, after: string) => requireClient().http('PUT', '/v1/projects/' + enc(projectId) + '/prompt', { before, after }));
-  handle('api:setFolder', async (projectId: string, folder: string) => (await requireClient().http<{ project: Project }>('PUT', `/v1/projects/${enc(projectId)}/folder`, { folder })).project);
+  handle('api:setFolder', (p: string, folder: string) => bind('PUT', '/v1/projects/' + enc(p) + '/folder', folder));
   handle('api:renameProject', (projectId: string, displayName: string) => requireClient().http('PUT', `/v1/projects/${enc(projectId)}`, { displayName }));
   handle('api:deleteProject', (projectId: string) => requireClient().http('DELETE', `/v1/projects/${enc(projectId)}`));
   handle('api:usage', (days: number) => requireClient().http<UsageSummary>('GET', `/v1/usage?days=${days}&tz=${new Date().getTimezoneOffset()}`, undefined, 60_000));
@@ -332,8 +384,11 @@ async function start() {
       ),
   );
   handle('api:pickFolder', async () => {
+    const id = requireClient().ticket.id;
     const result = await dialog.showOpenDialog(window!, { title: '选择这个项目在本机的文件夹', properties: ['openDirectory', 'createDirectory'] });
-    return result.canceled ? null : (result.filePaths[0] ?? null);
+    const folder = result.canceled ? undefined : result.filePaths[0];
+    if (folder) await workspace.pick(id, folder);
+    return folder ?? null;
   });
   handle('api:sessions', (projectId: string, offset = 0) =>
     requireClient().http<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>('GET', `/v1/projects/${enc(projectId)}/sessions?limit=50&offset=${offset}`));
@@ -434,6 +489,7 @@ async function start() {
 
 // 退出前先请网关停止任务（最多等 1.5 秒），再真正退出
 app.on('before-quit', (event) => {
+  resetWorkspace();
   if (quitting || !client) return;
   event.preventDefault();
   quitting = true;

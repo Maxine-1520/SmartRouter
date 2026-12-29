@@ -43,6 +43,7 @@ export interface KeyPolicy {
   codexWorkspaceOnly: boolean;
   host: boolean;
   files: boolean;
+  projectSkills?: boolean;
   native: boolean;
   /** 受限模式仅开放本 Key 的原生线程。 */
   nativeOnly?: boolean;
@@ -58,7 +59,7 @@ export function policyOf(key: Pick<KeyRecord, 'policy'>): KeyPolicy {
   if (key.policy?.nativeOnly && nativeFullAllowed(key.policy)) return { ...key.policy };
   if (key.policy?.nativeOnly || key.policy?.restrictReads) return {
     nativeOnly: true, host: false, native: true, codexWorkspaceOnly: true, files: key.policy.files === true,
-    ...(key.policy.restrictReads ? { restrictReads: true } : {}),
+    ...(key.policy.restrictReads ? { restrictReads: true } : key.policy.projectSkills ? { projectSkills: true } : {}),
   };
   return { ...(key.policy ?? LEGACY_POLICY) };
 }
@@ -71,7 +72,7 @@ export function nativeFullAllowed(p: KeyPolicy): boolean {
 function parsePolicy(value: unknown): KeyPolicy {
   const fields = Object.keys(LEGACY_POLICY);
   if (value && typeof value === 'object') {
-    for (const k of ['nativeOnly', 'restrictReads', 'nativeFullAccess']) if (Object.hasOwn(value, k)) fields.push(k);
+    for (const k of ['nativeOnly', 'restrictReads', 'nativeFullAccess', 'projectSkills']) if (Object.hasOwn(value, k)) fields.push(k);
   }
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       Object.keys(value).length !== fields.length ||
@@ -79,6 +80,7 @@ function parsePolicy(value: unknown): KeyPolicy {
     throw new Error('Key 策略需要完整的布尔选项');
   }
   const policy = value as KeyPolicy;
+  if (policy.projectSkills && policy.restrictReads) throw new Error('限制读取时不能管理项目技能');
   if (policy.nativeFullAccess && !nativeFullAllowed(policy)) {
     throw new Error('原生完全放行要求开启原生 Codex，不得同时强制工作区、限制读取，或在仅原生模式下开启本机回连');
   }

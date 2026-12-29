@@ -37,6 +37,7 @@ type ModalApi = ReturnType<typeof AntApp.useApp>['modal'];
  * - 电脑：网关在一把 Key 的电脑客户端全部断开约 45 秒后会停掉它的任务。手机断开不影响任务，不用提醒。
  */
 async function confirmLeave(modal: ModalApi, conn: ConnState, target: string): Promise<boolean> {
+  if (!window.dispatchEvent(new Event('workspace:leave', { cancelable: true }))) return false;
   const running = mobile || conn.status !== 'connected' ? [] : await cf.api.running().catch(() => []);
   if (!running.length && !conn.outbox) return true;
   return new Promise((resolve) =>
@@ -113,6 +114,7 @@ export function KeyManager({ open, conn, onClose }: { open: boolean; conn: ConnS
   };
 
   const remove = async (k: SavedKey) => {
+    if (k.id === conn.keyId && !window.dispatchEvent(new Event('workspace:leave', { cancelable: true }))) return;
     try {
       await cf.keys.remove(k.id);
       load();

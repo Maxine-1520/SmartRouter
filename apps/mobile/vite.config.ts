@@ -7,6 +7,7 @@ import { defineConfig, type Plugin } from 'vite';
 const define = { __APP_VERSION__: JSON.stringify((JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as { version: string }).version) };
 
 const alias = {
+  './workspace/Desktop': resolve(__dirname, 'web/src/NoDesktop.tsx'),
   '@shared': resolve(__dirname, '../client/src/shared'),
   '@client': resolve(__dirname, '../client/src/renderer/src'),
 };

@@ -2,6 +2,7 @@ import { MenuUnfoldOutlined } from '@ant-design/icons';
 import { App as AntApp, Button } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppSettings, ConnState, KeyPolicy, Project } from '@shared/types';
+import { Desktop } from './workspace/Desktop';
 import { ChatView } from './components/ChatView';
 import { KeyManager } from './components/KeyManager';
 import { ScheduledOverview } from './components/Schedule';
@@ -253,6 +254,9 @@ export function App() {
         onScheduled={() => setScheduledOpen(true)}
       />}
       <div className="main">
+        <Desktop key={keyed} conn={conn} sessionId={active?.sessionId}
+          project={active && conn.keyId === shownKey ? projects.find(p => p.projectId === active.projectId) : undefined}
+          refresh={() => void refresh()}>
         {active && conn.keyId && conn.keyId === shownKey ? (
           <ChatView key={active.sessionId} sessionId={active.sessionId} project={projects.find((p) => p.projectId === active.projectId)} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
             onFork={(sessionId) => { open({ projectId: active.projectId, sessionId }); void refresh(); }} />
@@ -262,6 +266,7 @@ export function App() {
             <div>{conn.status === 'connected' ? '在左侧选择一个对话，或新建项目开始。' : mobile ? '点左上角的按钮打开侧栏，再点左下角的“Key”，粘贴管理端签发的 Key 连接服务器。' : '点左下角的“Key”，粘贴管理端签发的 Key 连接服务器。'}</div>
           </div>
         )}
+        </Desktop>
       </div>
       <KeyManager open={keysOpen} conn={conn} onClose={() => setKeysOpen(false)} />
       <UsagePanel key={`usage-${keyed}`} open={usageOpen} onClose={() => setUsageOpen(false)} />

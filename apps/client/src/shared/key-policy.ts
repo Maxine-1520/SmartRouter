@@ -4,7 +4,8 @@ import type { Frame, KeyPolicy } from './types';
 export function validKeyPolicy(input: unknown): input is KeyPolicy {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
   const p = input as Partial<KeyPolicy>;
-  return typeof p.host === 'boolean' && typeof p.files === 'boolean' && typeof p.native === 'boolean' &&
+  return (p.projectSkills === undefined || typeof p.projectSkills === 'boolean') &&
+    typeof p.host === 'boolean' && typeof p.files === 'boolean' && typeof p.native === 'boolean' &&
     typeof p.codexWorkspaceOnly === 'boolean' && (p.nativeOnly === undefined || typeof p.nativeOnly === 'boolean') &&
     (p.nativeFullAccess === undefined || typeof p.nativeFullAccess === 'boolean') &&
     (!p.nativeFullAccess || (p.native && !p.codexWorkspaceOnly && !p.restrictReads)) &&
