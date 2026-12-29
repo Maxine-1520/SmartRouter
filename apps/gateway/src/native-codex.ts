@@ -96,7 +96,7 @@ export class NativeCodex extends NativeHistory {
   }
 
   private entry(run: Run, value: Frame) {
-    const frame = { id: randomUUID(), ...value };
+    const frame = { id: randomUUID(), timestamp: new Date().toISOString(), ...value };
     this.record(run.session, frame);
     this.emit(run, frame);
   }

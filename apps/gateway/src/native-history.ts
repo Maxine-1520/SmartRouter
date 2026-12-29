@@ -74,7 +74,7 @@ export class NativeHistory {
   /** 只保存最终用户可见的条目，不落盘中间增量、审批请求和原始 RPC。 */
   record(s: NativeSession, frame: NativeFrame) {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const entry = { ...frame, provider: 'codex', timestamp: new Date().toISOString() };
+    const entry = { ...frame, provider: 'codex', timestamp: frame.timestamp ?? new Date().toISOString() };
     appendFileSync(this.path(s.id), JSON.stringify(entry) + '\n', { mode: 0o600 });
   }
 

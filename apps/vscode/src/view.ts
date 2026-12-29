@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it';
 import renderMath from 'katex/contrib/auto-render';
+import { formatTime } from '../../client/src/shared/chat';
 import type { ChatItem, PendingPermission } from '../../client/src/shared/chat';
 import type { ModelOption } from '../../client/src/shared/types';
 
@@ -67,7 +68,9 @@ function message(item: ChatItem) {
       body.textContent = item.text;
       for (const file of item.attachments ?? []) body.append(make('small', '附件 · ' + file.name));
     } else markdown(body, item.text);
-    node.append(make('strong', role), body);
+    node.append(make('strong', role));
+    if ('at' in item && item.at !== undefined) node.append(make('small', '  ' + formatTime(item.at)));
+    node.append(body);
   }
   rendered.set(item.id, { signature, node });
   return node;

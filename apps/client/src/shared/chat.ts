@@ -115,11 +115,24 @@ function historyAttachments(list: unknown, kind: 'image' | 'file'): UserAttachme
 }
 
 /** 把 CloudCLI 历史消息转为界面条目。 */
+export function messageTime(value: unknown): number | undefined {
+  const n = typeof value === 'number' ? value : typeof value === 'string' ?
+    (/^\d+$/.test(value) ? Number(value) : Date.parse(value)) : NaN;
+  const ms = n > 1e9 && n < 1e11 ? n * 1000 : n;
+  return Number.isFinite(new Date(ms).getTime()) ? ms : undefined;
+}
+
+export function formatTime(at?: number) {
+  if (at === undefined) return '';
+  const d = new Date(at);
+  return [d.getFullYear(), d.getMonth()+1, d.getDate()].map(n=>String(n).padStart(2,'0')).join('-') + ' ' + d.toTimeString().slice(0,8);
+}
+
 export function fromHistory(messages: Frame[]): ChatItem[] {
   const items: ChatItem[] = [];
   for (const m of messages) {
     const id = String(m.id ?? localId());
-    const at = typeof m.timestamp === 'string' ? Date.parse(m.timestamp) || undefined : typeof m.timestamp === 'number' ? m.timestamp : undefined;
+    const at = messageTime(m.timestamp ?? m.createdAt);
     const sp = special(m, id);
     if (sp) {
       // 历史里不会留下"进行中"；万一有，同一段里后来的结果会替换它
@@ -218,8 +231,8 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
       if (f.role === 'user') {
         // 实时回显的用户消息：已有本地乐观条目则只去掉"发送中"标记（还在等待送达的插话不算）
         const pending = s.items.findIndex((i) => i.type === 'user' && i.pending && !i.interject);
-        if (pending >= 0) return { ...s, items: s.items.map((i, n) => (n === pending ? { ...i, pending: false } : i)) };
-        push({ type: 'user', id, text: textOf(f.content) });
+        if (pending >= 0) return { ...s, items: s.items.map((i, n) => (n === pending && i.type === 'user' ? { ...i, pending: false, at: messageTime(f.timestamp) ?? i.at } : i)) };
+        push({ type: 'user', id, at: messageTime(f.timestamp) ?? Date.now(), text: textOf(f.displayText ?? f.content) });
         return s;
       }
       {
@@ -235,7 +248,7 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
           return { ...s, streaming: '', items: settlePending(s.items) };
         }
       }
-      push({ type: 'assistant', id, text: textOf(f.content), model: f.model as string | undefined });
+      push({ type: 'assistant', id, at: messageTime(f.timestamp) ?? Date.now(), text: textOf(f.content), model: f.model as string | undefined });
       return { ...s, streaming: '', running: true, items: settlePending(s.items) };
     case 'thinking': {
       const last = s.items[s.items.length - 1];
@@ -314,7 +327,7 @@ export function keepPending(local: ChatItem[], history: ChatItem[], fresh: Reado
 
 /** 本地乐观添加用户消息。 */
 export function addUserMessage(state: ChatState, text: string, clientMessageId: string, attachments?: UserAttachment[], interject = false): ChatState {
-  const item: ChatItem = { type: 'user', id: clientMessageId, text, pending: true, clientMessageId, ...(attachments?.length ? { attachments } : {}), ...(interject ? { interject: true } : {}) };
+  const item: ChatItem = { type: 'user', id: clientMessageId, text, at: Date.now(), pending: true, clientMessageId, ...(attachments?.length ? { attachments } : {}), ...(interject ? { interject: true } : {}) };
   return { ...state, items: [...state.items, item], running: interject ? state.running : true };
 }
 

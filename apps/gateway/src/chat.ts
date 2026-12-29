@@ -443,7 +443,7 @@ class Bridge implements TunnelPeer {
   }
 
   private send(frame: Frame) {
-    if (this.clientOpen() && this.hub.ctx.state.byDigest(this.key.digest)) this.client.send(JSON.stringify(frame));
+    if (this.clientOpen() && this.hub.ctx.state.byDigest(this.key.digest)) this.client.send(JSON.stringify(frame.kind === 'text' && frame.timestamp == null ? { ...frame, timestamp: new Date().toISOString() } : frame));
   }
 
   // 本机远程控制的回连数据流经这条主连接传输（见 tunnel.ts）

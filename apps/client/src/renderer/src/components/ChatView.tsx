@@ -1,7 +1,7 @@
 import { ArrowUpOutlined, BulbOutlined, CameraOutlined, CloseOutlined, CompressOutlined, ControlOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
 import { Alert, App as AntApp, Button, Input, Modal, Select, Spin } from 'antd';
 import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
-import { addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, type ChatItem, type ChatState, type UserAttachment } from '@shared/chat';
+import { formatTime, addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, type ChatItem, type ChatState, type UserAttachment } from '@shared/chat';
 import type { AppSettings, Attachment, ConnState, Frame, Interjection, ModelOption, Project, Provider, SendOptions } from '@shared/types';
 import { CopyMenu } from '../rich/CopyMenu';
 import { AttachmentThumb, rememberThumb } from './AttachmentThumb';
@@ -951,6 +951,10 @@ function MessageNavigation({ scroller, onBottom, focus, onFocus }: { scroller: R
   );
 }
 
+function MessageTime({ at }: { at?: number }) {
+  return at === undefined ? null : <time style={{display:'block',fontSize:12,opacity:0.7,marginTop:5,fontVariantNumeric:'tabular-nums'}} dateTime={new Date(at).toISOString()}>{formatTime(at)}</time>;
+}
+
 const Item = memo(function Item({ item, index }: { item: ChatItem; index: number }) {
   switch (item.type) {
     case 'user':
@@ -966,6 +970,7 @@ const Item = memo(function Item({ item, index }: { item: ChatItem; index: number
               </div>
             )}
             <MessageContent copyable content={item.text} />
+            <MessageTime at={item.at} />
           </div>
         </CopyMenu>
       );
@@ -973,6 +978,7 @@ const Item = memo(function Item({ item, index }: { item: ChatItem; index: number
       return (
         <CopyMenu className="msg" index={index} markdown={item.text}>
           <MessageContent copyable className="msg-assistant" content={item.text} />
+          <MessageTime at={item.at} />
         </CopyMenu>
       );
     case 'thinking':
