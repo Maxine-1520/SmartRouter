@@ -17,9 +17,11 @@ button.primary:not(:disabled):hover { background: var(--vscode-button-hoverBackg
 button:disabled { cursor: default; opacity: .5; }
 :focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
 select { background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); max-width: 42%; }
-#notice, #requests, #plan { background: var(--vscode-textBlockQuote-background); border-left: 2px solid var(--accent); max-height: 25vh; overflow: auto; padding: 8px 12px; overflow-wrap: anywhere; }
-#notice { white-space: pre-wrap; }
-#notice > button { float: right; }
+#target, #notice, #requests, #plan { background: var(--vscode-textBlockQuote-background); border-left: 2px solid var(--accent); max-height: 25vh; overflow: auto; padding: 8px 12px; overflow-wrap: anywhere; }
+#mode.full { color: var(--vscode-editorWarning-foreground, #bf6500); border-color: currentColor; }
+#target, #notice { white-space: pre-wrap; }
+#target > button, #notice > button { float: right; }
+#target > span { display: block; max-height: 11vh; overflow-y: auto; }
 .goal-drafts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 #requests:empty { display: none; }
 #requests button + button { margin-left: 8px; }

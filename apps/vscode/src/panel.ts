@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { applyFrame, emptyChat, fromHistory, addUserMessage } from '../../client/src/shared/chat';
-import { codexPanelFor, goalDrafts, goalConfirmation } from '../../client/src/shared/codex';
-import type { Frame, CodexGoalResult, HistoryPage, ModelOption, SendOptions } from '../../client/src/shared/types';
+import { codexPanelFor, compatibleAction, compatibleConfirm, continuation, goalDrafts, goalConfirmation } from '../../client/src/shared/codex';
+import type { Frame, CodexGoalResult, GoalAction, HistoryPage, ModelOption, SendOptions } from '../../client/src/shared/types';
 import { GatewayHttpError, type GatewayClient } from '../../client/src/main/gateway';
 import { id, safeLabel } from './common';
 
@@ -19,6 +19,7 @@ function markup(web: vscode.Webview, base: vscode.Uri) {
     </head><body>
     <header><div><strong id="name">SmartRouter</strong><span id="place"></span></div>
     <nav><button id="changes" title="在只读编辑器中查看最近一轮报告的补丁" hidden>差异</button><button id="goal" title="查看已保存的 Goal">目标</button><button id="fork">分叉</button><button id="reload">刷新</button></nav></header>
+    <div id="target" role="status" hidden></div>
     <div id="notice" role="status" hidden></div>
     <main id="scroll"><button id="more" hidden>查看更多历史</button><section id="messages"></section><article id="stream" aria-live="polite"></article></main>
     <footer>
@@ -28,6 +29,7 @@ function markup(web: vscode.Webview, base: vscode.Uri) {
       <div class="compose"><textarea id="prompt" aria-label="输入消息" placeholder="输入任务，Ctrl+Enter 发送" rows="4" maxlength="100000"></textarea>
       <div class="tools"><select aria-label="模型" id="model"><option value="">默认模型</option></select>
         <select aria-label="推理强度" id="effort"><option value="">默认强度</option></select>
+        <button id="mode" type="button" title="更改下次发送的 Codex 权限" hidden>工作区写入</button>
         <span class="grow"></span><button id="stop" hidden>停止</button><button class="primary" id="send" disabled>发送</button>
       </div></div>
       <div id="hint"></div>
@@ -48,6 +50,10 @@ export class ChatPanel implements vscode.Disposable {
   private timer?: NodeJS.Timeout;
   private readonly drafts = new Map<string, string>();
   private pending = '';
+  private goalOpen = false;
+  private goalBusy = false;
+  private goalTimer?: NodeJS.Timeout;
+  private savedGoal?: CodexGoalResult;
   private access = '';
   private plan: unknown = [];
   private diff = '';
@@ -58,7 +64,8 @@ export class ChatPanel implements vscode.Disposable {
   constructor(extension: vscode.Uri, private readonly client: GatewayClient, readonly session: string,
     private readonly project: string, title: string, private readonly refresh: () => void,
     private readonly openFork: (id: string) => void, private readonly forget: () => void, focus: () => void,
-    private readonly showDiff: (diff: string) => Promise<void>) {
+    private readonly showDiff: (diff: string) => Promise<void>,
+    private readonly prefs?: vscode.Memento, private readonly redrawAccess?: () => void) {
     this.route = '/v1/sessions/' + id(session);
     this.native = session.startsWith('cx-');
     this.panel = vscode.window.createWebviewPanel('smartrouter.chat', safeLabel(title) || 'Codex', vscode.ViewColumn.Beside, {
@@ -86,13 +93,41 @@ export class ChatPanel implements vscode.Disposable {
   private post(info: Change) { if (!this.closed) void this.panel.webview.postMessage(info); }
   private warn(err: unknown) { this.post({ kind: 'notice', text: err instanceof Error ? err.message : '操作失败，请重试。' }); }
 
+  // 仅扩展宿主持有已确认的授权。Webview 不能通过发送参数提权。
+  static accessPreference(ticket: GatewayClient['ticket']) {
+    return 'cloudcli.full.' + ticket.origin + '.' + ticket.id;
+  }
+  private get prefId() { return ChatPanel.accessPreference(this.client.ticket); }
+  private mayChoose() {
+    const policy = this.client.state().policy;
+    return !this.native && !!this.prefs && vscode.workspace.isTrusted &&
+      policy?.codexWorkspaceOnly === false && policy.nativeOnly === false;
+  }
+  private full() { return this.mayChoose() && this.prefs?.get(this.prefId) === true; }
+  accessChanged() { this.draw(); }
+
+  private async changeAccess() {
+    if (!this.online() || !this.prefs || !this.mayChoose()) return;
+    const full = this.full();
+    if (!full) {
+      const title = '允许此 Key 的兼容会话完全放行';
+      const answer = await vscode.window.showWarningMessage('在 VS Code 中启用完全放行？', {
+        modal: true, detail: '将关闭 Codex 文件沙箱并跳过逐项审批，可能访问服务器及已绑定的电脑。仅用于可信的个人项目。此选择会在本机按网关和 Key 保存，适用于该 Key 的所有 CloudCLI 会话。已发出和排队的任务不变。',
+      }, title);
+      if (answer !== title || !this.online() || !this.mayChoose()) return;
+    }
+    await this.prefs.update(this.prefId, full ? undefined : true);
+    this.redrawAccess?.();
+    this.draw();
+  }
+
   private draw = () => {
     if (this.timer || !this.initialized || this.closed) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       const { items, streaming, permissions, running, queuePosition, tokenUsage } = this.state;
       this.post({ kind: 'chat', items, streaming, permissions, running, queuePosition, tokenUsage, access: this.access,
-        plan: this.plan, changes: !!this.diff, hasMore: this.hasMore, online: this.online(), pending: !!this.pending });
+        full: this.full(), canChoose: this.mayChoose(), background: !!this.state.background.length, plan: this.plan, changes: !!this.diff, hasMore: this.hasMore, online: this.online(), pending: !!this.pending });
     }, 65);
   };
 
@@ -106,6 +141,7 @@ export class ChatPanel implements vscode.Disposable {
       this.draw();
     }
     if (frame.sessionId !== this.session) return;
+    if (this.goalOpen && ['cf_goal_changed', 'cf_codex_goal', 'complete', 'cf_dispatched'].includes(String(frame.kind))) this.nextGoal(750);
     if (frame.kind === 'cf_codex_diff' && this.native) {
       this.diff = typeof frame.diff === 'string' ? frame.diff : '';
       if (frame.tooLarge) this.warn(new Error('本轮差异超过 256 KiB，请查看项目文件。'));
@@ -116,7 +152,7 @@ export class ChatPanel implements vscode.Disposable {
     }
     if (frame.kind === 'cf_codex_plan') this.plan = frame.plan;
     if (frame.kind === 'complete') this.plan = [];
-    if (frame.kind === 'cf_codex_goal') {
+    if (frame.kind === 'cf_codex_goal' && !this.goalOpen) {
       this.post({ kind: 'notice', text: 'Goal · ' + (frame.status ?? '已清除') + ' · ' + (frame.used ?? 0) + (frame.budget ? ' / ' + frame.budget : '') + ' tokens' });
     }
     const mid = frame.clientMessageId;
@@ -171,11 +207,50 @@ export class ChatPanel implements vscode.Disposable {
     }
   }
 
-  async goal() {
-    const { ready, goal } = await this.client.http<CodexGoalResult>('GET', this.route + '/codex/goal', undefined, 30_000);
-    const text = !ready ? '还未生成 Codex 线程。' : !goal ? '还未设置 Goal。'
+  private nextGoal(ms: number) {
+    clearTimeout(this.goalTimer);
+    if (!this.closed && this.goalOpen) this.goalTimer = setTimeout(() => void this.goal().catch(e => this.warn(e)), ms);
+  }
+
+  private showGoal(result: CodexGoalResult) {
+    this.savedGoal = result;
+    const { ready, goal, revision } = result;
+    const text = !ready ? '还未生成 Codex 线程。' : !goal ? this.state.running ? '运行中，等待 Codex 保存目标。' : '还未设置 Goal。'
       : goal.status + ' · ' + goal.tokensUsed + (goal.tokenBudget ? ' / ' + goal.tokenBudget : '') + ' tokens · ' + goal.timeUsedSeconds + ' 秒\n' + goal.objective;
-    this.post({ kind: 'notice', text, drafts: this.native && !this.state.running && !this.pending && !this.state.queuePosition ? goalDrafts(goal?.status) : undefined });
+    this.post({ kind: 'target', text, revision, supported: this.native || !!revision,
+      drafts: this.native || goal ? goalDrafts(goal?.status) : [] });
+  }
+
+  async goal() {
+    this.goalOpen = true;
+    if (this.goalBusy) return this.nextGoal(900);
+    this.goalBusy = true;
+    try {
+      const result = await this.client.http<CodexGoalResult>('GET', this.route + '/codex/goal', undefined, 30_000);
+      if (this.goalOpen && !this.closed) this.showGoal(result);
+    } finally {
+      this.goalBusy = false;
+      if (this.state.running) this.nextGoal(12000);
+    }
+  }
+
+  private async changeGoal(action: GoalAction, revision: unknown) {
+    const allowed = () => this.online() && this.goalOpen && !this.native && !this.state.running && !this.pending &&
+      !this.state.queuePosition && !this.state.background.length && typeof revision === 'string' && !!revision && this.savedGoal?.revision === revision;
+    if (this.goalBusy || !allowed() || !this.savedGoal?.goal ||
+        !goalDrafts(this.savedGoal.goal.status).some(item => compatibleAction(item.command) === action)) {
+      return this.warn(new Error('请先等任务结束并刷新目标。'));
+    }
+    this.goalBusy = true;
+    try {
+      const ok = await vscode.window.showWarningMessage(compatibleConfirm(action), { modal: true }, '确认');
+      if (ok !== '确认' || !allowed()) return;
+      const result = await this.client.http<CodexGoalResult>('POST', this.route + '/codex/goal/control', { action, revision }, 60_000);
+      if (!this.closed && this.goalOpen) {
+        this.showGoal(result);
+        if (action === 'resume' && result.goal?.status === 'active') this.post({kind:'continueGoal', text:continuation});
+      }
+    } finally { this.goalBusy = false; }
   }
 
   async fork() {
@@ -216,7 +291,14 @@ export class ChatPanel implements vscode.Disposable {
     switch (m.kind) {
       case 'ready': return this.init();
       case 'changes': if (this.diff) await this.showDiff(this.diff); return;
+      case 'mode': return this.changeAccess();
       case 'goal': return this.goal();
+      case 'closeGoal': this.goalOpen = false; clearTimeout(this.goalTimer); return;
+      case 'goalAction': {
+        const action = typeof m.command === 'string' && compatibleAction(m.command);
+        if (action) await this.changeGoal(action, m.revision);
+        return;
+      }
       case 'fork': return this.fork();
       case 'refresh': this.client.watch(this.session); return this.reload();
       case 'more': this.limit = Math.min(500, this.limit + 60); return this.reload();
@@ -226,9 +308,9 @@ export class ChatPanel implements vscode.Disposable {
         if (!this.online() || this.pending || this.state.queuePosition) return this.warn(new Error('请等连接或排队任务就绪。'));
         if (typeof m.text !== 'string' || !m.text.trim() || m.text.length > 100000) return;
         const text = m.text.trim();
-        const cmd = codexPanelFor('codex', text);
+        const cmd = !this.native && compatibleAction(text) ? 'goal' : codexPanelFor('codex', text);
         if (cmd) this.post({ kind: 'sent', original: m.text });
-        if (cmd === 'status') return this.post({ kind: 'notice', text: [this.project, this.native ? '原生 Codex · VPS' : 'CloudCLI · Codex', this.access || '请求工作区写入', this.state.running ? '运行中' : '空闲'].join(' · ') });
+        if (cmd === 'status') return this.post({ kind: 'notice', text: [this.project, this.native ? '原生 Codex · VPS' : 'CloudCLI · Codex', this.access || (this.full() ? '请求完全放行' : '请求工作区写入'), this.state.running ? '运行中' : '空闲'].join(' · ') });
         if (cmd === 'goal') return this.goal();
         if (cmd === 'fork') return this.fork();
         const isSteer = this.state.running;
@@ -236,7 +318,9 @@ export class ChatPanel implements vscode.Disposable {
         if (isSteer && (/^\//.test(text) || text.length > 20000)) return this.warn(new Error('插话仅支持 20,000 字符以内的普通文本。'));
         const model = this.models.find((x) => x.value === m.model);
         const effort = model?.effort?.values?.find((x) => x.value === m.effort)?.value;
-        const options: SendOptions = { model: model?.value, effort, permissionMode: 'acceptEdits' };
+        const full = this.full();
+        if (!isSteer && full !== (m.full === true)) return this.warn(new Error('权限已变化，请核对后重新发送。'));
+        const options: SendOptions = { model: model?.value, effort, permissionMode: full ? 'bypassPermissions' : 'acceptEdits' };
         const confirmation = this.native && goalConfirmation(text);
         if (confirmation) {
           const ok = await vscode.window.showWarningMessage(confirmation, { modal: true }, '确认');
@@ -259,6 +343,7 @@ export class ChatPanel implements vscode.Disposable {
     if (this.closed) return;
     this.closed = true;
     clearTimeout(this.timer);
+    clearTimeout(this.goalTimer);
     this.client.off('state', this.draw);
     this.client.off('frame', this.onFrame);
     this.client.unwatch(this.session);

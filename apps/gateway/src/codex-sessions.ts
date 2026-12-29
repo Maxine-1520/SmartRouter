@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { UpstreamError, type CloudCli } from './cloudcli.js';
@@ -46,9 +47,52 @@ function validatedGoal(result: { goal?: Record<string, unknown> | null }, thread
   return { objective: g.objective, status: g.status, tokensUsed: g.tokensUsed, tokenBudget: g.tokenBudget, timeUsedSeconds: g.timeUsedSeconds };
 }
 
-/** 两个窄接口。客户端只能传应用会话 ID，不能指定线程、项目路径、命令或 RPC 参数。 */
+export type GoalChange = { action: 'pause' | 'resume' | 'clear'; revision: string };
+
+function snapshot(threadId: string, result: { goal?: Record<string, unknown> | null }) {
+  const goal = validatedGoal(result, threadId);
+  const revision = goal ? createHash('sha256').update(JSON.stringify([threadId, goal, result.goal?.createdAt, result.goal?.updatedAt])).digest('hex') : undefined;
+  return { ready: true, goal, revision };
+}
+
+/** 只改已保存的兼容 Goal，不加载线程、不发消息、不代替 CloudCLI 执行任务。 */
+export async function compatibleGoal(call: CodexCall, threadId: string, project: string, change?: GoalChange, beforeWrite?: () => Promise<void>) {
+  await checkThread(call, threadId, project);
+  const get = async () => snapshot(threadId, await call('thread/goal/get', { threadId }) as { goal?: Record<string, unknown> | null });
+  if (!change) return get();
+  if (!beforeWrite) throw new Error('missing authorization check');
+  await beforeWrite();
+  const current = await get();
+  const goal = current.goal;
+  if (!goal || current.revision !== change.revision) throw new UpstreamError(409, '目标已变化，请刷新后重试', 'GOAL_CHANGED');
+  const { action } = change;
+  if ((action === 'pause' && goal.status !== 'active') ||
+      (action === 'resume' && !['active', 'paused', 'blocked'].includes(goal.status))) {
+    throw new UpstreamError(409, '当前目标状态不支持该操作，请刷新', 'GOAL_STATE');
+  }
+  const args = { threadId, origin: 'user' };
+  if (action === 'clear') {
+    const reply = await call('thread/goal/clear', args) as { cleared?: boolean };
+    const check = await get();
+    if (!reply?.cleared || check.goal !== null) throw new Error('goal clear not confirmed');
+    return check;
+  }
+  const status = action === 'pause' ? 'paused' : 'active';
+  if (goal.status === status) return current;
+  const reply = await call('thread/goal/set', { ...args, status }) as { goal?: Record<string, unknown> | null };
+  const check = await get();
+  for (const g of [validatedGoal(reply, threadId), check.goal]) {
+    if (g?.status !== status || g.objective !== goal.objective || g.tokenBudget !== goal.tokenBudget) {
+      throw new Error('goal update not confirmed');
+    }
+  }
+  return check;
+}
+
+/** 客户端不能指定线程、项目路径、命令或 RPC 参数。 */
 export class CodexSessions {
-  private readonly pending = new Map<string, 'goal' | 'fork'>();
+  private readonly pending = new Map<string, 'goal' | 'fork' | 'control'>();
+  private readonly queries = new Map<string, { keyId: string; value: ReturnType<CodexSessions['goal']> }>();
 
   constructor(private readonly ctx: Context) {}
 
@@ -56,7 +100,11 @@ export class CodexSessions {
     return this.pending.get(id) === 'fork';
   }
 
-  async run(key: KeyRecord, id: string, action: 'goal' | 'fork') {
+  isChanging(id: string) {
+    return this.pending.get(id) === 'control';
+  }
+
+  async run(key: KeyRecord, id: string, action: 'goal' | 'fork' | GoalChange) {
     const { ownership, state } = this.ctx;
     await ownership.assertSession(key, id);
     const project = await ownership.sessionPath(id);
@@ -71,19 +119,33 @@ export class CodexSessions {
       if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
     };
     verify();
-    // 两种操作都会临时启动 app-server，避免小内存 VPS 因刷新或双击而并发启动过多进程。
+    // 桌面端和插件同时读同一目标时，共用一次 RPC。每个请求分别校验归属。
+    const query = this.queries.get(id);
+    if (action === 'goal' && query?.keyId === key.id) {
+      const result = await query.value;
+      verify();
+      return result;
+    }
+    if (typeof action === 'object' && this.ctx.native.get(id)) throw new NotFound('兼容会话');
     if (this.pending.has(id) || this.pending.size >= 2) throw new UpstreamError(429, 'Codex 会话操作正在进行，请稍后重试', 'CODEX_BUSY');
-    this.pending.set(id, action);
+    this.pending.set(id, typeof action === 'object' ? 'control' : action);
     try {
-      const result = action === 'goal' ? await this.goal(id, project) : await this.fork(id, project, verify);
+      const start = () => {
+        if (action === 'fork') return this.fork(id, project, verify);
+        const value = this.goal(id, project, action === 'goal' ? undefined : action, verify);
+        if (action === 'goal') this.queries.set(id, { keyId: key.id, value });
+        return value;
+      };
+      const result = await start();
       verify();
       return result;
     } finally {
+      this.queries.delete(id);
       this.pending.delete(id);
     }
   }
 
-  private async goal(id: string, project: string) {
+  private async goal(id: string, project: string, change: GoalChange | undefined, verify: () => void) {
     const { cloud, config } = this.ctx;
     const launcher = codexLauncher(config.codexBin);
     if (!launcher) throw new UpstreamError(501, '网关找不到 Codex 程序，无法读取目标', 'CODEX_UNAVAILABLE');
@@ -93,11 +155,29 @@ export class CodexSessions {
       if (local && !local.threadId) return { ready: false, goal: null };
       const { sessionId: threadId } = local ? { sessionId: local.threadId } : await cloud.data<{ sessionId: string }>('GET', `/api/providers/sessions/${id}/provider-id`);
       if (typeof threadId !== 'string' || !threadId) throw new Error('Missing thread id');
-      const goal = await withCodexAppServer(launcher, home, config.codexHome !== undefined,
-        (call) => readGoal(call, threadId, project), 12_000);
-      return { ready: true, goal };
+      const beforeWrite = async () => {
+        const { sessions } = await cloud.data<{ sessions: Array<{ sessionId: string }> }>('GET', '/api/providers/sessions/running');
+        if (!Array.isArray(sessions) || sessions.some((s) => s.sessionId === id) || this.ctx.busy(id)) {
+          throw new UpstreamError(409, '请先停止任务或等对话空闲，再操作目标', 'SESSION_BUSY');
+        }
+        verify();
+      };
+      return await withCodexAppServer(launcher, home, config.codexHome !== undefined, async (call) => {
+        if (local) return { ready: true, goal: await readGoal(call, threadId, project) };
+        return compatibleGoal(async (method, params) => {
+          if (method === 'thread/goal/set' || method === 'thread/goal/clear') {
+            verify();
+            if (this.ctx.busy(id)) throw new UpstreamError(409, '会话正在运行', 'SESSION_BUSY');
+          }
+          return call(method, params);
+        }, threadId, project, change, beforeWrite);
+      }, change ? 25_000 : 12_000, !!change);
     } catch (err) {
       if (err instanceof NotFound) throw err;
+      if (change) {
+        if (err instanceof UpstreamError && ['SESSION_BUSY', 'GOAL_STATE', 'GOAL_CHANGED', 'PROVIDER_DENIED'].includes(err.code)) throw err;
+        throw new UpstreamError(502, '未确认 Goal 操作结果，请先刷新目标并检查 Codex 版本', 'GOAL_UNCONFIRMED');
+      }
       if (err instanceof UpstreamError && err.code === 'PROVIDER_SESSION_ID_NOT_AVAILABLE') return { ready: false, goal: null };
       throw new UpstreamError(502, '无法读取 Codex 目标，请确认对话已保存且 Codex 支持 Goal', 'CODEX_GOAL_FAILED');
     }

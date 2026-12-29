@@ -384,7 +384,7 @@ export class Gateway {
       sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id) });
+    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id) });
   }
 
   authenticate(req: IncomingMessage): KeyRecord | null {
@@ -811,6 +811,17 @@ export class Gateway {
         return json(res, 200, { cancelled: true });
       }
     }
+    if (method === 'POST' && (m = path.match(/^\/v1\/sessions\/([\w-]+)\/codex\/goal\/control$/))) {
+      const body = await readBody(req, 1024);
+      const { action, revision } = body;
+      if (Object.keys(body).length !== 2 || (action !== 'pause' && action !== 'resume' && action !== 'clear') ||
+          typeof revision !== 'string' || !/^[0-9a-f]{64}$/.test(revision)) {
+        return fail(res, 400, 'INVALID_GOAL_CONTROL', '目标操作或版本无效');
+      }
+      const result = await this.codexSessions.run(key, m[1]!, { action, revision });
+      this.hub.notifyAll(key.id, { kind: 'cf_goal_changed', sessionId: m[1]! });
+      return json(res, 200, result);
+    }
     if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/codex\/(goal|fork)$/))) {
       const goal = m[2] === 'goal';
       if (method !== (goal ? 'GET' : 'POST')) return fail(res, 405, 'METHOD_NOT_ALLOWED', '不支持的会话操作');
@@ -844,7 +855,7 @@ export class Gateway {
           return json(res, 200, { sessionId, summary });
         }
         if (method === 'DELETE' && !sub) {
-          if (this.busy(sessionId) || this.admission.isQueued(sessionId) || this.codexSessions.isForking(sessionId)) throw new UpstreamError(409, '请先结束当前任务', 'SESSION_BUSY');
+          if (this.busy(sessionId) || this.admission.isQueued(sessionId) || this.codexSessions.isForking(sessionId) || this.codexSessions.isChanging(sessionId)) throw new UpstreamError(409, '请先结束当前任务', 'SESSION_BUSY');
           native.archived = true;
           this.native.save(native);
           return json(res, 200, { sessionId, archived: true });

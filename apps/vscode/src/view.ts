@@ -21,6 +21,9 @@ let models: ModelOption[] = [];
 let running = false;
 let enabled = false;
 let native = false;
+let full = false;
+let background = false;
+let supported = false;
 let more = false;
 let lastPermissions = '';
 const md = new MarkdownIt({ html: false, breaks: true, linkify: false, typographer: false });
@@ -98,6 +101,9 @@ interface Snapshot {
   changes: boolean;
   queuePosition?: number;
   access?: string;
+  canChoose?: boolean;
+  full?: boolean;
+  background?: boolean;
   tokenUsage?: { used?: number; total?: number };
   plan: { step: string; status: string }[];
 }
@@ -120,7 +126,15 @@ function draw(state: Snapshot) {
   else if (follow) scrollArea.scrollTop = scrollArea.scrollHeight;
   el('stop').hidden = !(running || state.queuePosition);
   el<HTMLButtonElement>('fork').disabled = running || !enabled;
-  el('status').textContent = [!state.online ? '等待重连' : state.pending ? '正在发送' : state.queuePosition ? '排队 · ' + state.queuePosition : running ? '运行中' : '在线', state.access || (native ? '工作区沙箱' : '请求工作区写入')].join(' · ');
+  background = !!state.background;
+  full = !!state.full;
+  const mode = el<HTMLButtonElement>('mode');
+  mode.hidden = native;
+  mode.disabled = !state.online || !state.canChoose;
+  mode.textContent = full ? '完全放行' : state.canChoose ? '工作区写入' : '工作区 · 策略限制';
+  mode.title = full ? '切回工作区写入。只影响后续发送。' : state.canChoose ? '切换到完全放行。需要在 VS Code 确认。' : '此 Key 受网关策略限制';
+  mode.classList.toggle('full', full);
+  el('status').textContent = [!state.online ? '等待重连' : state.pending ? '正在发送' : state.queuePosition ? '排队 · ' + state.queuePosition : running ? '运行中' : '在线', state.access || (native ? '工作区沙箱' : full ? '下次发送 · 完全放行' : '请求工作区写入')].join(' · ');
   const ctx = state.tokenUsage;
   el('usage').textContent = ctx?.total ? '上下文 ' + Math.round((ctx.used || 0) / ctx.total * 100) + '%' : '';
   model.disabled = effort.disabled = running;
@@ -134,12 +148,20 @@ function draw(state: Snapshot) {
 
 function updateInput() {
   const value = input.value.trim();
-  const command = /^\/(goal(?: status)?|status|fork)$/.test(value);
+  const command = /^\/(goal(?: status)?|status|fork)$/.test(value) || (!native && /^\/goal\s+(pause|clear|resume)$/.test(value));
+  const locked = !enabled || running || background || !!input.value.trim();
+  for (const button of Array.from(el('target').querySelectorAll('button[data-action]'))) {
+    (button as HTMLButtonElement).disabled = locked || !supported;
+  }
+  const note = document.getElementById('goal-note');
+  if (note) note.textContent = !supported ? '操作兼容目标需要网关 0.41.0。' :
+    running || background ? '请先停止当前任务或等它结束。' : input.value.trim() ? '请先处理草稿。' :
+    !enabled ? '等待连接或排队结束。' : native ? '点击填入草稿，核对后发送。' : '继续会激活目标并填写草稿，需发送后执行。';
   submit.textContent = command ? '执行' : running ? '插话' : '发送';
   submit.disabled = !enabled || !value || input.value.length > input.maxLength;
   el('hint').textContent = native
     ? '原生指令  /plan 任务  ·  /review  ·  /goal --budget 30000 目标  ·  /compact'
-    : 'CloudCLI · /goal 查询  ·  /fork 分叉  ·  /status 状态，其他指令按文字发送';
+    : 'CloudCLI · /goal 查看和管理目标 · /fork 分叉 · /status 状态';
 }
 function option(value: string, label: string) {
   const node = make('option', label);
@@ -150,7 +172,7 @@ model.onchange = () => {
   const settings = models.find((m) => m.value === model.value)?.effort;
   effort.replaceChildren(option('', '默认强度'), ...(settings?.values ?? []).map((v) => option(v.value, v.value)));
 };
-function publish() { if (!submit.disabled) send('send', { text: input.value, model: model.value, effort: effort.value, steer: running }); }
+function publish() { if (!submit.disabled) send('send', { text: input.value, model: model.value, effort: effort.value, full, steer: running }); }
 input.oninput = updateInput;
 input.onkeydown = (e) => {
   if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); publish(); }
@@ -159,6 +181,7 @@ submit.onclick = publish;
 el('reload').onclick = () => send('refresh');
 el('more').onclick = () => { more = true; send('more'); };
 el('changes').onclick = () => send('changes');
+el('mode').onclick = () => send('mode');
 el('goal').onclick = () => send('goal');
 el('fork').onclick = () => send('fork');
 el('stop').onclick = () => send('stop');
@@ -179,27 +202,43 @@ window.addEventListener('message', ({ data }) => {
     input.value += (input.value ? '\n\n' : '') + data.text;
     input.focus();
     updateInput();
+  } else if (data.kind === 'target') {
+    const target = el('target');
+    const close = make('button', '关闭');
+    close.onclick = () => { target.hidden = true; send('closeGoal'); };
+    supported = data.supported === true;
+    target.hidden = false;
+    target.replaceChildren(close, make('span', data.text));
+    if (Array.isArray(data.drafts) && data.drafts.length) {
+      const actions = make('div');
+      actions.className = 'goal-drafts';
+      for (const { label, command } of data.drafts) {
+        const button = make('button', label);
+        button.dataset.action = label;
+        button.onclick = () => {
+          if (button.disabled || input.value.trim() || running || background || !enabled) return;
+          if (!native) return send('goalAction', {command, revision:data.revision});
+          input.value = command;
+          input.focus();
+          close.click();
+          updateInput();
+        };
+        actions.append(button);
+      }
+      const note = make('small');
+      note.id = 'goal-note';
+      target.append(actions, note);
+    }
+    updateInput();
+  } else if (data.kind === 'continueGoal') {
+    if (!input.value.trim()) { input.value = data.text; input.focus(); }
+    else { el('notice').textContent = '已激活目标。草稿已保留，请手动发送继续请求。'; el('notice').hidden = false; }
+    updateInput();
   } else if (data.kind === 'notice') {
     const close = make('button', '关闭');
     close.onclick = () => { el('notice').hidden = true; };
     el('notice').hidden = false;
     el('notice').replaceChildren(close, make('span', data.text));
-    if (Array.isArray(data.drafts) && !input.value.trim()) {
-      const actions = make('div', '填入草稿 ');
-      actions.className = 'goal-drafts';
-      for (const { label, command } of data.drafts) {
-        const button = make('button', label);
-        button.onclick = () => {
-          if (input.value.trim() || running) return;
-          input.value = command;
-          input.focus();
-          updateInput();
-          el('notice').hidden = true;
-        };
-        actions.append(button);
-      }
-      el('notice').append(actions);
-    }
   }
 });
 send('ready');

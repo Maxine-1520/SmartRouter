@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ConnectionPolicy, executionChanged, validKeyPolicy } from '../src/shared/key-policy';
-import { codexAccess, codexPanelFor, goalConfirmation, goalDrafts } from '../src/shared/codex';
+import { compatibleAction, codexAccess, codexPanelFor, goalConfirmation, goalDrafts } from '../src/shared/codex';
 
 describe('Codex 会话入口', () => {
   it('校验每次握手的 Key 和完整策略，新版连接拒绝降级', () => {
@@ -35,7 +35,16 @@ describe('Codex 会话入口', () => {
     expect(codexPanelFor('agy', '/fork')).toBeUndefined();
   });
 
-  it('不会直接执行目标按钮，耗尽预算时不建议恢复', () => {
+  it('只对完整的兼容目标操作弹出确认面板，保留正文和目标描述', () => {
+    for (const action of ['pause', 'resume', 'clear']) {
+      expect(compatibleAction(' /goal ' + action + ' ')).toBe(action);
+    }
+    for (const text of ['/goal status', '/goal clear cache', '/goal 暂停', '讲解 /goal pause', '/goal paused']) {
+      expect(compatibleAction(text)).toBeUndefined();
+    }
+  });
+
+  it('按目标状态选择按钮，耗尽预算时不建议恢复', () => {
     expect(goalDrafts()).toEqual([{ label: '设置目标', command: '/goal --budget 30000 ' }]);
     expect(goalDrafts('budgetLimited').map((a) => a.command)).toEqual(['/goal clear']);
     expect(goalDrafts('paused')[0]?.command).toBe('/goal resume');

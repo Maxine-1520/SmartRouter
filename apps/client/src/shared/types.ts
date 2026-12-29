@@ -54,7 +54,10 @@ export interface SessionSummary {
 export type Provider = 'claude' | 'codex' | 'agy';
 
 export type CodexGoalStatus = 'active' | 'paused' | 'blocked' | 'budgetLimited' | 'usageLimited' | 'complete';
+export type GoalAction = 'pause' | 'resume' | 'clear';
 export interface CodexGoalResult {
+  /** 仅兼容引擎返回，修改目标必须匹配最近一次读取。 */
+  revision?: string;
   /** 空对话还没有原生线程；与已创建线程但未设置目标分开。 */
   ready: boolean;
   goal: {
@@ -303,6 +306,7 @@ export interface ClientApi {
     /** provider：Claude Code（默认）、Codex 或 Antigravity，新建后不能再改 */
     createSession(projectId: string, provider?: Provider, engine?: 'native'): Promise<{ sessionId: string }>;
     codexGoal(sessionId: string): Promise<CodexGoalResult>;
+    changeGoal(sessionId: string, action: GoalAction, revision: string): Promise<CodexGoalResult>;
     forkCodex(sessionId: string): Promise<{ sessionId: string }>;
     /** 新建对话时可选的类型（旧网关只有 Claude） */
     providers(): Promise<ProviderOption[]>;

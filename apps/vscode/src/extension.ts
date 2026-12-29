@@ -116,7 +116,8 @@ export function activate(context: vscode.ExtensionContext) {
       (next) => showChat(client, project, next, '分支 · ' + title),
       () => { panels.delete(sid); if (last === panel) last = undefined; },
       () => { if (client === current) last = panel; },
-      async (diff) => { if (client === current && policy?.files) await docs.showDiff(diff); });
+      async (diff) => { if (client === current && policy?.files) await docs.showDiff(diff); },
+      context.globalState, () => { for (const p of panels.values()) p.accessChanged(); });
     panels.set(sid, panel);
     last = panel;
   };
@@ -125,7 +126,16 @@ export function activate(context: vscode.ExtensionContext) {
       prompt: '粘贴可信管理端签发的 cf2. 凭证。验证通过后由 VS Code SecretStorage 保存，切换会关闭已有对话面板。' });
     if (raw?.trim()) await attach(raw.trim(), true);
   });
-  command('disconnect', async () => { disconnect(); await context.secrets.delete(secretName); });
+  command('disconnect', async () => {
+    let ticket = current?.ticket;
+    disconnect();
+    if (!ticket) {
+      const raw = await context.secrets.get(secretName);
+      if (raw) try { ticket = parseTicket(raw); } catch { /* 损坏的凭证仍可忘记 */ }
+    }
+    if (ticket) await context.globalState.update(ChatPanel.accessPreference(ticket), undefined);
+    await context.secrets.delete(secretName);
+  });
   command('refresh', async () => {
     const client = requireClient();
     const me = await client.http<Me>('GET', '/v1/me');

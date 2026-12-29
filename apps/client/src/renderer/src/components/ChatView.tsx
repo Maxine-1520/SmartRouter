@@ -15,7 +15,7 @@ import { ScheduleBanner, SchedulePicker, useScheduled } from './Schedule';
 import { BackgroundBar, Checklist, PlanRecord, QuestionRecord } from './SpecialTools';
 import { UsageRing } from './UsageRing';
 import { CodexSession } from './CodexSession';
-import { codexAccess, codexPanelFor, goalConfirmation, type CodexPanel } from '@shared/codex';
+import { codexAccess, codexPanelFor, compatibleAction, goalConfirmation, type CodexPanel } from '@shared/codex';
 
 const cf = window.claudefans;
 
@@ -142,7 +142,8 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   const restricted = codex && !!conn.policy?.codexWorkspaceOnly;
   const prefs: SendOptions = (restricted || native) ? { ...selected, permissionMode: 'acceptEdits' } : selected;
   const [panel, setPanel] = useState<CodexPanel>();
-  const localCommand = codexPanelFor(provider, draft);
+  const control = codex && !native ? compatibleAction(draft) : undefined;
+  const localCommand = control ? 'goal' : codexPanelFor(provider, draft);
   const [attachments, setAttachments] = useState<Pending[]>([]);
   const [uploading, setUploading] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -454,6 +455,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
       message.warning('会话命令不能附带文件，请先处理附件');
       return true;
     }
+    if (control) message.info('请在目标面板核对当前目标，再点击对应操作。');
     setPanel(localCommand);
     setDraft('');
     return true;
@@ -565,7 +567,7 @@ function ChatBody({ sessionId, project, conn, shortcuts, onChanged, onFork, prov
   return (
     <>
       {codex && panel && (
-        <CodexSession native={native} accessLabel={access} restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
+        <CodexSession key={sessionId} native={native} accessLabel={access} restricted={restricted} sessionId={sessionId} section={panel} busy={busy} online={online} prefs={prefs} usage={usage}
           hasDraft={!!draft.trim() || !!attachments.length || uploading > 0} onClose={() => setPanel(undefined)}
           onDraft={(text) => { setPanel(undefined); setDraft(text); }}
           onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />

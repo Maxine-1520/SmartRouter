@@ -1,8 +1,8 @@
 import { BranchesOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Alert, Button, Modal, Radio, Tag } from 'antd';
+import { Alert, App, Button, Modal, Radio, Tag } from 'antd';
 import { useEffect, useRef, useState } from 'react';
-import type { CodexGoalResult, CodexGoalStatus, SendOptions } from '@shared/types';
-import { codexAccess, goalDrafts, type CodexAccess, type CodexPanel } from '@shared/codex';
+import type { CodexGoalResult, CodexGoalStatus, GoalAction, SendOptions } from '@shared/types';
+import { codexAccess, compatibleAction, compatibleConfirm, continuation, goalDrafts, type CodexAccess, type CodexPanel } from '@shared/codex';
 import { cleanError } from '../util';
 
 const statusLabel: Record<CodexGoalStatus, string> = {
@@ -40,11 +40,12 @@ interface Props {
   onClose(): void;
 }
 
-/** 由桌面、安卓及网页共用。只在用户查询时读取目标，不后台轮询。 */
+/** 只在面板展开时查目标。运行期间低频更新，状态变化后重新核对。 */
 export function CodexSession({ sessionId, section, busy, online, native, accessLabel, restricted, hasDraft, prefs, usage, onAccess, onFork, onClose, onDraft }: Props) {
+  const { modal, message } = App.useApp();
   const [goal, setGoal] = useState<CodexGoalResult>();
   const [error, setError] = useState('');
-  const [pending, setPending] = useState<'goal' | 'fork'>();
+  const [pending, setPending] = useState<'goal' | 'fork' | 'change'>();
   const alive = useRef(false);
   const inFlight = useRef(false);
   const access = codexAccess(prefs.permissionMode);
@@ -56,7 +57,6 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
     try {
       const api = window.claudefans.api;
       if (action === 'goal') {
-        setGoal(undefined);
         const result = await api.codexGoal(sessionId);
         if (alive.current) setGoal(result);
       } else {
@@ -70,15 +70,58 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
       if (alive.current) setPending(undefined);
     }
   };
+  const latest = useRef({ busy, online, hasDraft, run });
+  latest.current = { busy, online, hasDraft, run };
   useEffect(() => {
     alive.current = true;
-    if (section === 'goal') void run('goal');
     return () => { alive.current = false; };
   }, []);
+  useEffect(() => {
+    if (!online || section === 'fork') return;
+    let retry: ReturnType<typeof setTimeout>;
+    const refresh = () => {
+      clearTimeout(retry);
+      if (inFlight.current) retry = setTimeout(refresh, 600);
+      else void latest.current.run('goal');
+    };
+    retry = setTimeout(refresh, 180);
+    const off = window.claudefans.chat.onFrame((f) => {
+      if (f.sessionId !== sessionId || !['cf_goal_changed', 'cf_codex_goal', 'complete'].includes(String(f.kind))) return;
+      clearTimeout(retry);
+      retry = setTimeout(refresh, 700);
+    });
+    const timer = busy ? setInterval(() => {
+      if (!document.hidden && !inFlight.current) void latest.current.run('goal');
+    }, 12000) : undefined;
+    return () => { clearInterval(timer); clearTimeout(retry); off(); };
+  }, [sessionId, busy, online, section]);
+
+  const change = async (action: GoalAction) => {
+    if (!goal?.revision || !online || busy || hasDraft || inFlight.current || native) return;
+    inFlight.current = true;
+    setPending('change');
+    setError('');
+    try {
+      if (!await modal.confirm({ title: '确认 Goal 操作', content: compatibleConfirm(action), okText: '确认', cancelText: '取消' })) return;
+      if (!alive.current || !latest.current.online || latest.current.busy || latest.current.hasDraft) return;
+      const result = await window.claudefans.api.changeGoal(sessionId, action, goal.revision);
+      if (!alive.current) return;
+      setGoal(result);
+      if (action === 'resume' && result.goal?.status === 'active' && !latest.current.hasDraft) {
+        onDraft(continuation);
+        message.info('已激活目标。核对并发送草稿后开始下一轮。');
+      }
+    } catch (e) {
+      if (alive.current) setError(cleanError(e));
+    } finally {
+      inFlight.current = false;
+      if (alive.current) setPending(undefined);
+    }
+  };
 
   return (
-    <Modal open centered title="Codex 会话" width={480} footer={null} closable={pending !== 'fork'} keyboard={pending !== 'fork'}
-      onCancel={() => { if (pending !== 'fork') onClose(); }}>
+    <Modal open centered title={native ? 'Codex 会话 · 原生 VPS' : 'Codex 会话 · CloudCLI'} width={480} footer={null} closable={!pending || pending === 'goal'} keyboard={!pending || pending === 'goal'}
+      onCancel={() => { if (!pending || pending === 'goal') onClose(); }}>
       <div className="codex-session">
         <div className="codex-row">
           <strong>已选 {prefs.model || '默认模型'} · {prefs.effort || '默认推理强度'}</strong>
@@ -107,12 +150,17 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
               {goal ? '刷新目标' : '查询目标'}
             </Button>
           </div>
-          {goal ? <GoalDetail result={goal} native={native} /> : <p>按需读取 Codex 已保存的目标，不发送聊天消息。</p>}
-          {native && goal && !busy && !hasDraft && <div className="goal-drafts">
-            <span>填入草稿</span>
-            {goalDrafts(goal.goal?.status).map(({ label, command }) =>
-              <Button key={label} size="small" disabled={!online || !!pending} onClick={() => onDraft(command)}>{label}</Button>)}
-          </div>}
+          {goal && busy && !goal.goal ? <p>运行中，暂未读到已保存的 Goal。已开启自动刷新。</p> : goal ? <GoalDetail result={goal} native={native} /> : <p>按需读取 Codex 已保存的目标，不发送聊天消息。</p>}
+          {goal && (native || goal.goal) && <>
+            <div className="goal-drafts">
+              {native && <span>填入草稿</span>}
+              {goalDrafts(goal.goal?.status).map(({ label, command }) =>
+                <Button key={label} size="small" disabled={!online || !!pending || busy || hasDraft || (!native && !goal.revision)}
+                  onClick={() => native ? onDraft(command) : void change(compatibleAction(command)!)}>{label}</Button>)}
+            </div>
+            {!native && !goal.revision && <p>此网关只支持查询。请更新至 0.41.0 以操作兼容目标。</p>}
+            {busy ? <p>请先停止当前任务或等它结束，再操作目标。</p> : hasDraft ? <p>请先处理草稿和附件。</p> : null}
+          </>}
         </section>
         <section>
           <strong>分叉对话</strong>
@@ -122,7 +170,7 @@ export function CodexSession({ sessionId, section, busy, online, native, accessL
             {busy ? '请等任务结束后再分叉' : hasDraft ? '请先处理草稿和附件' : '创建分支并打开'}
           </Button>
         </section>
-        {error && <Alert type="warning" showIcon title={error} description="目标与分叉需要本分支网关 0.40.0 及配套的 CloudCLI 和 Codex。" />}
+        {error && <Alert type="warning" showIcon title={error} description="请核对会话和网关版本。兼容目标操作需要网关 0.41.0。" />}
       </div>
     </Modal>
   );

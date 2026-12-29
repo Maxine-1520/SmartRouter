@@ -330,6 +330,8 @@ async function start() {
   handle('api:createSession', (projectId: string, provider?: Provider, engine?: 'native') =>
     requireClient().http<{ sessionId: string }>('POST', engine === 'native' ? '/v1/codex/sessions' : '/v1/sessions', provider && provider !== 'claude' ? { projectId, provider } : { projectId }));
   handle('api:codexGoal', (sessionId: string) => requireClient().http('GET', `/v1/sessions/${enc(sessionId)}/codex/goal`, undefined, 60_000));
+  handle('api:changeGoal', (sessionId: string, action: string, revision: string) =>
+    requireClient().http('POST', `/v1/sessions/${enc(sessionId)}/codex/goal/control`, { action, revision }, 60_000));
   handle('api:forkCodex', (sessionId: string) => requireClient().http('POST', `/v1/sessions/${enc(sessionId)}/codex/fork`, {}, 90_000));
   handle('api:sessionProvider', async (sessionId: string): Promise<Provider> => {
     const { provider } = await requireClient().http<{ provider?: string }>('GET', `/v1/sessions/${encodeURIComponent(sessionId)}`);

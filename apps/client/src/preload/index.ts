@@ -43,6 +43,7 @@ const api: ClientApi = {
     sessions: (projectId, offset) => invoke('api:sessions', projectId, offset),
     createSession: (projectId, provider, engine) => invoke('api:createSession', projectId, provider, engine),
     codexGoal: (sessionId) => invoke('api:codexGoal', sessionId),
+    changeGoal: (sessionId, action, revision) => invoke('api:changeGoal', sessionId, action, revision),
     forkCodex: (sessionId) => invoke('api:forkCodex', sessionId),
     providers: () => invoke('api:providers'),
     sessionProvider: (sessionId) => invoke('api:sessionProvider', sessionId),

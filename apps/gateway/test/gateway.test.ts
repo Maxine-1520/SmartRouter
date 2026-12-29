@@ -311,6 +311,16 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     send({id:m.id,result:{}});
     return finish('interrupted');
   }
+  const stored = (m.params?.threadId||'').startsWith('prov-') ? path.join(home, m.params.threadId+'-goal') : undefined;
+  if(stored && m.method==='thread/goal/clear'){
+    fs.writeFileSync(stored,'null');
+    return send({id:m.id,result:{cleared:true}});
+  }
+  if(stored && m.method==='thread/goal/set'){
+    const goal={...JSON.parse(fs.readFileSync(stored,'utf8')),status:m.params.status};
+    fs.writeFileSync(stored,JSON.stringify(goal));
+    return send({id:m.id,result:{goal}});
+  }
   if (m.method === 'thread/goal/set') {
     return send({id:m.id,result:{goal:{...m.params,threadId}}});
   }
@@ -321,6 +331,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     return send({ id: m.id, result: { thread: { id, cwd: fs.readFileSync(path.join(home, id), 'utf8') } } });
   }
   if (m.method === 'thread/goal/get') {
+    if(stored && fs.existsSync(stored))return send({id:m.id,result:{goal:JSON.parse(fs.readFileSync(stored,'utf8'))}});
     // 同号反向请求不应冒充应答，中文被拆在两个数据块中也不能损坏。
     send({ id: m.id, method: 'mock/serverRequest', params: {} });
     const goal = { threadId: m.params.threadId, status: 'complete', objective: '测试目标', tokenBudget: 100, tokensUsed: 7, timeUsedSeconds: 8, extra: 'private' };
@@ -644,8 +655,38 @@ describe('gateway', () => {
     expect((await api(secretA, 'GET', endpoint)).body).toEqual({ ready: false, goal: null });
     noThread.delete(id);
     expect((await api(secretA, 'GET', endpoint + '?threadId=other')).body).toEqual({
-      ready: true, goal: { status: 'complete', objective: '测试目标', tokensUsed: 7, tokenBudget: 100, timeUsedSeconds: 8 },
+      ready: true, revision: expect.stringMatching(/^[a-f0-9]{64}$/), goal: { status: 'complete', objective: '测试目标', tokensUsed: 7, tokenBudget: 100, timeUsedSeconds: 8 },
     });
+    expect(runEvents.has(id)).toBe(false);
+  });
+
+  it('controls only the current idle compatible goal, verifies revision and never starts a turn', async () => {
+    const id = (await api(secretA, 'POST', '/v1/sessions', { projectId: projectA, provider: 'codex' })).body.sessionId;
+    const base = '/v1/sessions/' + id + '/codex/goal';
+    const endpoint = base + '/control';
+    const file = join(codexHome, 'prov-' + id + '-goal');
+    const goal = { threadId: 'prov-' + id, status: 'active', objective: '论文', tokenBudget: 99, tokensUsed: 8, timeUsedSeconds: 4 };
+    writeFileSync(file, JSON.stringify(goal));
+    const [a,b] = await Promise.all([api(secretA, 'GET', base),api(secretA, 'GET', base)]);
+    expect(a.status).toBe(200);
+    expect(b.body).toEqual(a.body);
+    const pause = { action: 'pause', revision: a.body.revision };
+    expect((await api(secretB, 'POST', endpoint, pause)).status).toBe(404);
+    expect((await api(secretA, 'POST', endpoint, { ...pause, threadId: goal.threadId })).status).toBe(400);
+    expect((await api(secretA, 'POST', endpoint, { ...pause, action: 'set' })).status).toBe(400);
+    running.add(id);
+    try { expect((await api(secretA, 'POST', endpoint, pause)).status).toBe(409); }
+    finally { running.delete(id); }
+    const paused = await api(secretA, 'POST', endpoint, pause);
+    expect(paused.body.goal).toMatchObject({status: 'paused', objective: '论文', tokensUsed: 8, tokenBudget: 99});
+    expect((await api(secretA, 'POST', endpoint, { ...pause, action: 'clear' })).status).toBe(409);
+    const resumed = await api(secretA, 'POST', endpoint, {action:'resume', revision:paused.body.revision});
+    expect(resumed.body.goal.status).toBe('active');
+    writeFileSync(file, JSON.stringify({ ...goal, status:'budgetLimited' }));
+    const limited = await api(secretA, 'GET', base);
+    expect((await api(secretA, 'POST', endpoint, {action:'resume', revision:limited.body.revision})).status).toBe(409);
+    expect((await api(secretA, 'POST', endpoint, {action:'clear', revision:limited.body.revision})).body.goal).toBeNull();
+    expect((await api(secretA, 'GET', base)).body.goal).toBeNull();
     expect(runEvents.has(id)).toBe(false);
   });
 

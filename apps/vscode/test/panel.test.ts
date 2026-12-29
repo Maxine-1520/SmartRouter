@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
-import type * as vscode from 'vscode';
+import * as vscode from 'vscode';
 import type { GatewayClient } from '../../client/src/main/gateway';
 import { ChatPanel } from '../src/panel';
 
@@ -13,12 +13,13 @@ const web = vi.hoisted(() => ({
 vi.mock('vscode', () => ({
   Uri: { joinPath: (_base: string, name: string) => name },
   ViewColumn: { Beside: 2 },
+  workspace: { isTrusted:true },
   window: {
     createWebviewPanel: () => ({
       webview: web, reveal() {}, dispose() {},
       onDidDispose: () => ({ dispose() {} }), onDidChangeViewState: () => ({ dispose() {} }),
     }),
-    showWarningMessage: () => Promise.resolve('confirm'),
+    showWarningMessage: vi.fn(async (_message:string, _options:unknown, ok:string) => ok),
   },
 }));
 
@@ -65,4 +66,53 @@ it('webview never receives secrets or arbitrary HTTP access, sends selected sett
   } finally { panel.dispose(); }
   expect(client.unwatch).toHaveBeenCalledWith('cx-example');
   expect(client.listenerCount('frame')).toBe(0);
+});
+it('CloudCLI uses only host-confirmed access, applies Key restrictions, and verifies Goal changes without starting a turn', async () => {
+  const policy = { host:true, native:false, files:false, nativeOnly:false, codexWorkspaceOnly:false };
+  const goal = {status:'active', objective:'test', tokensUsed:10, timeUsedSeconds:2, tokenBudget:20};
+  const client = Object.assign(new EventEmitter(), {
+    ticket:{secret:'hidden-test-token',origin:'https://127.0.0.1',id:'sample'},
+    state:()=>({status:'connected',policy}),watch:vi.fn(),unwatch:vi.fn(),send:vi.fn(()=>'send1'),
+    http:vi.fn(async (method:string,route:string,body?:any) => {
+      if (route.endsWith('/control')) {
+        expect(method).toBe('POST');
+        expect(body.revision).toBe('r1');
+        return { ready:true, goal:{...goal,status:'paused'}, revision:'r2' };
+      }
+      if (route.endsWith('/goal')) return { ready:true, goal, revision:'r1' };
+      return { messages:[],hasMore:false };
+    }),
+  });
+  let full=false;
+  const prefs={get:()=>full,update:vi.fn(async (_key:string,v:boolean)=>{full=v})};
+  const panel = new ChatPanel('extension' as unknown as vscode.Uri, client as unknown as GatewayClient,
+    'sess-01','项目','测试',vi.fn(),vi.fn(),vi.fn(),vi.fn(),vi.fn(),prefs as unknown as vscode.Memento);
+  try{
+    web.sent.length=0;
+    web.receive({kind:'ready'});
+    await vi.waitFor(()=>expect(web.sent.some(m=>m.kind==='chat'&&m.full===false)).toBe(true));
+    web.receive({kind:'send',text:'fake',full:true,permissionMode:'bypassPermissions'});
+    expect(client.send).not.toHaveBeenCalled();
+    await panel.goal();
+    const shown=web.sent.find(m=>m.kind==='target');
+    expect(shown.drafts.map((d:any)=>d.label)).toEqual(['暂停','继续','清除']);
+    web.receive({kind:'goalAction',command:'/goal pause',revision:'stale'});
+    expect(client.http.mock.calls.some(c=>c[0]==='POST')).toBe(false);
+    web.receive({kind:'goalAction',command:'/goal pause',revision:'r1'});
+    await vi.waitFor(()=>expect(web.sent.some(m=>m.kind==='target'&&m.revision==='r2')).toBe(true));
+    expect(client.send).not.toHaveBeenCalled();
+    vi.mocked(vscode.window.showWarningMessage).mockResolvedValueOnce(undefined);
+    web.receive({kind:'mode'});
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(prefs.update).not.toHaveBeenCalled();
+    web.receive({kind:'mode'});
+    await vi.waitFor(()=>expect(prefs.update).toHaveBeenCalledWith('cloudcli.full.https://127.0.0.1.sample',true));
+    policy.codexWorkspaceOnly=true;
+    web.receive({kind:'send',text:'restricted',full:true});
+    expect(client.send).not.toHaveBeenCalled();
+    policy.codexWorkspaceOnly=false;
+    web.receive({kind:'send',text:'ok',full:true});
+    expect(client.send).toHaveBeenCalledWith('sess-01','ok',expect.objectContaining({permissionMode:'bypassPermissions'}));
+    expect(JSON.stringify(web.sent)).not.toContain('hidden-test-token');
+  } finally {panel.dispose();}
 });

@@ -1,4 +1,4 @@
-import type { CodexGoalStatus, Provider, SendOptions } from './types';
+import type { CodexGoalStatus, Provider, SendOptions, GoalAction } from './types';
 
 export type CodexPanel = 'status' | 'goal' | 'fork';
 
@@ -13,7 +13,7 @@ export function codexPanelFor(provider: Provider, text: string): CodexPanel | un
   }
 }
 
-/** 各端只把控制指令填入草稿，由用户核对并发送。 */
+/** 两种会话共用可选操作。原生会话填入指令，兼容会话经确认后调用网关。 */
 export function goalDrafts(status?: CodexGoalStatus) {
   const actions: Array<{ label: string; command: string }> = [];
   if (status === 'active') actions.push({ label: '暂停', command: '/goal pause' });
@@ -23,6 +23,17 @@ export function goalDrafts(status?: CodexGoalStatus) {
   if (status) actions.push({ label: '清除', command: '/goal clear' });
   else actions.push({ label: '设置目标', command: '/goal --budget 30000 ' });
   return actions;
+}
+
+export function compatibleAction(text: string): GoalAction | undefined {
+  return /^\/goal\s+(pause|resume|clear)$/.exec(text.trim())?.[1] as GoalAction | undefined;
+}
+
+export const continuation = '请继续完成当前已保存的 Goal。';
+export function compatibleConfirm(action: GoalAction) {
+  if (action === 'resume') return '恢复已保存的目标，并把继续请求放入草稿。确认权限并发送草稿后才会开始下一轮。';
+  if (action === 'clear') return '清除当前目标和该目标的用量计数？不会删除历史对话。';
+  return '暂停当前已保存的目标？';
 }
 
 export function goalConfirmation(text: string): string | undefined {
