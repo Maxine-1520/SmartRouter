@@ -166,6 +166,10 @@ export class LocalTerminals {
     try { entry.port.kill(); } catch { /* Already closed. */ }
   }
 
+  count(keyId: string, projectId: string) {
+    return [...this.running.values()].filter(({ ref }) => ref.keyId === keyId && ref.projectId === projectId).length;
+  }
+
   closeUnless(keep?: (ref: WorkspaceRef) => boolean) {
     for (const [id, entry] of this.running) if (!keep?.(entry.ref)) this.close(id);
   }

@@ -315,9 +315,11 @@ export class MobileGateway {
     return clientMessageId;
   }
 
-  interject(sessionId: string, content: string): string {
+  interject(sessionId: string, content: string, folderRevision?: number): string {
     const clientMessageId = uuid();
-    const frame: Frame = { type: 'cf.interject', sessionId, content, clientMessageId };
+    if (folderRevision !== undefined && (!Number.isSafeInteger(folderRevision) || folderRevision < 0)) throw new Error('项目目录版本无效，请刷新项目');
+    const frame: Frame = { type: 'cf.interject', sessionId, content, clientMessageId,
+      ...(folderRevision === undefined ? {} : { options: { folderRevision } }) };
     this.outbox.set(clientMessageId, frame);
     this.raw(frame);
     this.setStatus(this.status, this.lastError);

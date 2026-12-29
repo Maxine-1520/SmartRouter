@@ -96,7 +96,17 @@ export interface Skill {
   defaultPrompt?: string;
 }
 
+/** 目录变更必须引用打开设置时的网关、Key 和确切版本，包括未绑定状态。 */
+export interface FolderBinding {
+  keyId: string;
+  origin?: string;
+  projectId: string;
+  folderRevision: number;
+  localFolder?: string | null;
+}
+
 export interface Project {
+  folderRevision?: number;
   serverOnly?: boolean;
   standalone?: boolean;
   projectPrompt?: { before: string; after: string } | null;
@@ -216,6 +226,7 @@ export interface CodexQuotaView {
 }
 
 export interface ScheduledMessage {
+  projectId?: string;
   id: string;
   sessionId: string;
   content: string;
@@ -270,6 +281,7 @@ export interface AppSettings {
 }
 
 export interface SendOptions {
+  folderRevision?: number;
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;
   /** 仅当前原生发送。与兼容会话的 permissionMode 独立。 */
@@ -322,7 +334,9 @@ export interface ClientApi {
     /** folder：电脑上必填（本机文件夹）；手机不传 */
     createProject(name: string, folder?: string): Promise<Project>;
     setPrompt(projectId: string, before: string, after: string): Promise<unknown>;
-    setFolder(projectId: string, folder: string): Promise<Project>;
+    changeFolder(expected: FolderBinding, folder: string | null): Promise<Project | null>;
+    openFolder(expected: FolderBinding): Promise<void>;
+    computerName(): Promise<string>;
     renameProject(projectId: string, displayName: string): Promise<void>;
     deleteProject(projectId: string): Promise<void>;
     usage(days: number): Promise<UsageSummary>;
@@ -397,7 +411,7 @@ export interface ClientApi {
     /** 立即发送：先停下这个对话正在做的事（这一轮和后台任务），再发这条消息 */
     sendNow(sessionId: string, content: string, options: SendOptions): Promise<string>;
     /** 运行中补充信息（插话），返回消息 ID */
-    interject(sessionId: string, content: string): Promise<string>;
+    interject(sessionId: string, content: string, folderRevision?: number): Promise<string>;
     answer(answer: PermissionAnswer): void;
     onFrame(listener: (frame: Frame) => void): () => void;
   };

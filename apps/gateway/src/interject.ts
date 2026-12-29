@@ -23,7 +23,13 @@ export interface InterjectContext {
   codexBin?: string | false;
 }
 
+interface InterjectAccess {
+  options: Frame;
+  valid(): boolean;
+}
+
 interface Pending {
+  access: InterjectAccess;
   id: string;
   clientMessageId: string;
   text: string;
@@ -171,10 +177,11 @@ export class Interjections {
   }
 
   /** 接收一条插话。Claude 会话 ID 拿不到时（新会话刚启动）只登记，等这一轮结束作为下一条消息发出。 */
-  async submit(keyId: string, sessionId: string, text: string, clientMessageId: string): Promise<void> {
+  async submit(keyId: string, sessionId: string, text: string, clientMessageId: string, access: InterjectAccess): Promise<boolean> {
     const id = `${Date.now().toString().padStart(14, '0')}-${Math.random().toString(16).slice(2, 10)}`;
     let file: string | null = null;
     const providerId = await this.providerId(sessionId);
+    if (!access.valid()) return false;
     if (providerId) {
       const dir = join(this.inbox, providerId);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -183,8 +190,9 @@ export class Interjections {
       writeFileSync(tmp, JSON.stringify({ text }), { mode: 0o600 });
       renameSync(tmp, file);
     }
-    this.pending.set(id, { id, clientMessageId, text, keyId, sessionId, file, at: Date.now() });
+    this.pending.set(id, { id, clientMessageId, text, keyId, sessionId, file, access, at: Date.now() });
     this.ensureTimer();
+    return true;
   }
 
   private async providerId(sessionId: string): Promise<string | undefined> {
@@ -211,6 +219,12 @@ export class Interjections {
   private check() {
     const delivered = new Map<string, Pending[]>();
     for (const p of this.pending.values()) {
+      if (!p.access.valid()) {
+        if (p.file) rmSync(p.file, { force: true });
+        this.pending.delete(p.id);
+        this.ctx.notify(p.keyId, { kind: 'protocol_error', code: 'ACCESS_CHANGED', error: '项目权限或本机目录已变化，插话未继续派发', sessionId: p.sessionId, clientMessageId: p.clientMessageId });
+        continue;
+      }
       if (p.file && !existsSync(p.file)) {
         this.pending.delete(p.id);
         const key = p.keyId + '\n' + p.sessionId;
@@ -258,7 +272,7 @@ export class Interjections {
       }
       if (!taken.length) return;
       const keyId = taken[0]!.keyId;
-      const frame = { kind: 'cf_interject_fallback', sessionId, clientMessageIds: taken.map((p) => p.clientMessageId), content: taken.map((p) => p.text).join('\n\n') };
+      const frame = { kind: 'cf_interject_fallback', sessionId, options: taken[0]!.access.options, clientMessageIds: taken.map((p) => p.clientMessageId), content: taken.map((p) => p.text).join('\n\n') };
       if (!this.ctx.fallback(keyId, frame)) this.ctx.log(`会话 ${sessionId} 有 ${taken.length} 条插话未送达且客户端不在线，已丢弃`);
     }, 1_500).unref?.();
   }

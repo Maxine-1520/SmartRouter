@@ -162,6 +162,14 @@ export class Admission {
     return this.queue.filter((j) => j.keyId === keyId).map((j) => j.sessionId);
   }
 
+  /** 定时任务已有持久队列，名额不足时留在原队列，避免重启丢失或重复入队。 */
+  tryStart(job: Job): boolean {
+    if (this.active.has(job.sessionId) || this.isQueued(job.sessionId)) return false;
+    if (this.queue.some((j) => poolOf(j.provider) === poolOf(job.provider) || this.hasSlot(j)) || !this.canStart(job)) return false;
+    this.start(job);
+    return true;
+  }
+
   admit(job: Job): AdmitResult {
     if (this.isQueued(job.sessionId)) return { status: 'rejected', reason: '该会话已有一条消息在排队' };
     // 同一会话已在运行：交给 CloudCLI 处理（它会回 RUN_IN_PROGRESS），不占新名额。
@@ -170,10 +178,7 @@ export class Admission {
       return { status: 'started' };
     }
     // 前面有同类的在排，或有只差内存的在等：不能插队
-    if (!this.queue.some((j) => poolOf(j.provider) === poolOf(job.provider) || this.hasSlot(j)) && this.canStart(job)) {
-      this.start(job);
-      return { status: 'started' };
-    }
+    if (this.tryStart(job)) return { status: 'started' };
     if (this.queue.length >= this.limits().queue) return { status: 'rejected', reason: this.hasSlot(job) && this.memoryTight() ? '服务器内存紧张，排队也已满，请稍后再试' : '排队已满，请稍后再试' };
     this.queue.push(job);
     this.pump();

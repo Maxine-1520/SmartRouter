@@ -1,6 +1,8 @@
 /** The renderer can address an existing binding but cannot select a path for IPC. */
 export interface WorkspaceRef {
   keyId: string;
+  origin?: string;
+  folderRevision?: number;
   projectId: string;
   folder: string;
 }

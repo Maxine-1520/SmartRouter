@@ -53,7 +53,7 @@ export function FollowUps({ store, scope, sessionId, conn, options, busy, canInt
     if (!item) return;
     refresh();
     try {
-      const id = asInterjection ? await cf.chat.interject(sessionId, item.text)
+      const id = asInterjection ? await cf.chat.interject(sessionId, item.text, options.folderRevision)
         : await cf.chat.send(sessionId, item.text, options, conn.keyId);
       queue.finish(true);
       onSent(id, item.text, !!asInterjection);

@@ -29,6 +29,8 @@ export interface KeyRecord {
   projects: string[];
   /** 项目路径 → 客户端电脑上绑定的文件夹（Windows 绝对路径） */
   folders?: Record<string, string>;
+  /** 解除目录或收回项目后也保留版本，旧请求不能因同一路径重新出现而恢复有效。 */
+  folderRevisions?: Record<string, number>;
   /** 客户端电脑的本机远程控制信息 */
   host?: HostRecord;
   /** 已用额度归零的时间：用量统计只算这之后的记录（对话记录本身不删） */
@@ -152,9 +154,14 @@ export const USD_CNY = 7;
 
 /** Windows 绝对路径（盘符或 UNC），不含控制字符与引号。 */
 export function validFolder(value: unknown): string {
-  let folder = typeof value === 'string' ? value.trim().replace(/[\\/]+$/, '') : '';
-  if (/^[A-Za-z]:$/.test(folder)) folder += '\\'; // 盘符根目录保留结尾的反斜杠
-  if (!folder || folder.length > 260 || /[\x00-\x1f"<>|?*]/.test(folder.slice(2)) || !/^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)/.test(folder + '\\')) {
+  const raw = typeof value === 'string' ? value.trim().replaceAll('/', '\\') : '';
+  const drive = /^[A-Za-z]:\\/.test(raw);
+  const unc = /^\\\\[^\\]+\\[^\\]+/.test(raw);
+  const parts = raw.slice(drive ? 3 : 2).replace(/\\+$/, '').split('\\');
+  const root = drive && parts.length === 1 && parts[0] === '';
+  const folder = root ? raw.slice(0, 3) : raw.replace(/\\+$/, '');
+  if ((!drive && !unc) || folder.length > 260 || (!root && parts.some((p) =>
+    !p || /[\x00-\x1f:"<>|?*]|[. ]$/.test(p) || /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(p)))) {
     throw new Error('请选择本机的文件夹（Windows 绝对路径）');
   }
   return folder;
@@ -317,6 +324,8 @@ export class GatewayState {
 
   unassignProject(id: string, path: string): KeyRecord {
     const key = this.byId(id);
+    if (!key.projects.includes(path)) return { ...key };
+    key.folderRevisions = { ...key.folderRevisions, [path]: this.folderRevision(id, path) + 1 };
     key.projects = key.projects.filter((p) => p !== path);
     if (key.folders) delete key.folders[path];
     if (key.projectPrompts) delete key.projectPrompts[path];
@@ -333,12 +342,27 @@ export class GatewayState {
     this.save();
   }
 
-  setFolder(id: string, projectPath: string, folder: string): KeyRecord {
+  /** 没有版本字段的旧绑定视为首版，新项目从 0 开始。 */
+  folderRevision(id: string, path: string): number {
     const key = this.byId(id);
-    if (!key.projects.includes(projectPath)) throw new Error('项目不属于此 Key');
-    key.folders = { ...(key.folders ?? {}), [projectPath]: validFolder(folder) };
-    this.save();
-    return { ...key };
+    return key.folderRevisions?.[path] ?? (key.folders?.[path] ? 1 : 0);
+  }
+
+  setFolder(id: string, path: string, folder: string | null, expectedRevision = 0): KeyRecord {
+    const key = this.byId(id);
+    if (key.revokedAt || !key.projects.includes(path) || !policyOf(key).host) throw new Error('项目或本机回连权限已变更');
+    const revision = this.folderRevision(id, path);
+    if (!Number.isSafeInteger(revision + 1) || revision < 0 || expectedRevision !== revision) throw new Error('绑定版本已变化');
+    const folders = { ...key.folders };
+    if (folder === null) delete folders[path];
+    else folders[path] = validFolder(folder);
+    const folderRevisions = { ...key.folderRevisions, [path]: revision + 1 };
+    // 落盘成功后才让在线连接看到新绑定。失败不能留下半更新的内存状态。
+    const next = { ...key, folders, folderRevisions };
+    const keys = this.data.keys.map((k) => k === key ? next : k);
+    atomicWrite(this.path, JSON.stringify({ ...this.data, keys }, null, 2));
+    Object.assign(key, { folders, folderRevisions });
+    return next;
   }
 
   folderOf(id: string, projectPath: string): string | undefined {

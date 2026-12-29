@@ -73,6 +73,7 @@ interface Props {
   onManageKeys(): void;
   onUsage(): void;
   onSettings(): void;
+  onProjectSettings(project: Project, tab?: 'folder' | 'prompt'): void;
   hidden: boolean;
   onShow(): void;
   onCollapse(): void;
@@ -94,13 +95,10 @@ function useRename() {
   };
 }
 
-export function Sidebar({ conn, running: all, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
+export function Sidebar({ conn, running: all, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, onProjectSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
   const { message, modal } = AntApp.useApp();
   const { resolved, setMode } = useTheme();
   const rename = useRename();
-  const [draft,setDraft] = useState<{key:string|null;id:string;name:string;before:string;after:string}>();
-  const [savingPrompt,setSavingPrompt] = useState(false);
-  useEffect(()=>setDraft(undefined),[conn.keyId]);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   /** 每个项目额外加载的较早对话 */
   const [older, setOlder] = useState<Record<string, { sessions: SessionSummary[]; hasMore: boolean }>>({});
@@ -205,7 +203,7 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
   const createProject = () =>
     act(async () => {
       if (!first) return void message.warning('当前没有可用的对话类型，请检查授权或服务器登录状态。');
-      const project = await cf.api.createProject(projectName, serverOnly ? undefined : projectFolder);
+      const project = await cf.api.createProject(projectName.trim(), serverOnly ? undefined : projectFolder || undefined);
       setCreating(false);
       setProjectName('');
       setProjectFolder('');
@@ -219,16 +217,14 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
     choose
       ? { key: 'new', icon: <PlusOutlined />, label: '新对话', children: providerItems(p.projectId) }
       : { key: 'new', icon: <PlusOutlined />, label: '新对话', onClick: () => void newChat(p.projectId) },
-    { key: 'prompt', label: '项目提示词', disabled: !online, onClick: () => setDraft({key:conn.keyId,id:p.projectId,name:p.displayName,before:p.projectPrompt?.before??'',after:p.projectPrompt?.after??''}) },
+    { key: 'settings', icon: <SettingOutlined />, label: '项目设置', onClick: () => onProjectSettings(p) },
+    { key: 'prompt', label: '项目提示词', disabled: !online, onClick: () => onProjectSettings(p, 'prompt') },
     { key: 'rename', icon: <EditOutlined />, label: '重命名', onClick: () => rename('重命名项目', p.displayName, (v) => act(() => cf.api.renameProject(p.projectId, v), '已重命名')) },
     serverOnly ? null : {
       key: 'folder',
       icon: <FolderOpenOutlined />,
       label: p.localFolder ? '更换本机文件夹' : '选择本机文件夹',
-      onClick: async () => {
-        const folder = await cf.api.pickFolder();
-        if (folder) void act(() => cf.api.setFolder(p.projectId, folder), '已绑定本机文件夹');
-      },
+      onClick: () => onProjectSettings(p),
     },
     { type: 'divider' },
     {
@@ -391,7 +387,7 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
                   ) : (
                     <IconTip title="新对话"><button className="icon-btn" style={{ padding: '0 6px' }} disabled={!online} onClick={() => void newChat(p.projectId)}><PlusOutlined /></button></IconTip>
                   )}
-                  <Dropdown menu={{ items: projectMenu(p) }} trigger={['click']}><button className="icon-btn" style={{ padding: '0 6px' }}><MoreOutlined /></button></Dropdown>
+                  <Dropdown menu={{ items: projectMenu(p) }} trigger={['click']}><button aria-label={'项目菜单 · ' + p.displayName} className="icon-btn" style={{ padding: '0 6px' }}><MoreOutlined /></button></Dropdown>
                 </span>
               </div>
               {open && (
@@ -478,25 +474,11 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
         </div>}
       </div>
     </div>
-      <Modal open={!!draft} title={'项目提示词 · '+draft?.name} okText="保存" cancelText="取消" confirmLoading={savingPrompt}
-        onCancel={()=>setDraft(undefined)} onOk={async()=>{
-          if (!draft || conn.keyId!==draft.key || savingPrompt) return;
-          setSavingPrompt(true);
-          try {
-            await cf.api.setPrompt(draft.id,draft.before,draft.after);
-            setDraft(undefined);message.success('已保存项目提示词');onRefresh();
-          } catch(err){message.error(cleanError(err));}finally{setSavingPrompt(false)}
-        }}>
-        <p>应用于本项目所有对话的后续普通消息，同一 Key 的设备共享。内容会发送给模型，请勿填写密码。留空并保存即可清除。</p>
-        {draft && (['before','after'] as const).map(pos=><div key={pos} style={{marginBottom:24}}>
-          <label>{pos==='before'?'前置 · 用户消息前':'后置 · 消息和附加说明后'}
-          <Input.TextArea rows={4} showCount maxLength={4000} value={draft[pos]} onChange={ev=>setDraft({...draft,[pos]:ev.target.value})}/></label>
-        </div>)}
-      </Modal>
-      <Modal open={creating} title="新建项目" okText="创建" onOk={() => void createProject()} onCancel={() => setCreating(false)} okButtonProps={{ disabled: !projectName.trim() || (!serverOnly && !projectFolder) }} destroyOnHidden>
+      <Modal open={creating} title="新建项目" okText="创建" onOk={() => void createProject()} onCancel={() => setCreating(false)} okButtonProps={{ disabled: !online || !projectName.trim() }} destroyOnHidden>
         <Space direction="vertical" style={{ width: '100%' }}>
-          {!serverOnly && <Button icon={<FolderOpenOutlined />} onClick={() => void pick()}>{projectFolder ? '重新选择本机文件夹' : '选择本机文件夹'}</Button>}
-          {!serverOnly && projectFolder && <Typography.Text code>{projectFolder}</Typography.Text>}
+          {!serverOnly && <Button icon={<FolderOpenOutlined />} onClick={() => void pick()}>{projectFolder ? '重新选择本机文件夹' : '选择本机文件夹（可稍后绑定）'}</Button>}
+          {!serverOnly && projectFolder && <Space wrap><Typography.Text code>{projectFolder}</Typography.Text>
+            <Button size="small" type="link" onClick={() => setProjectFolder('')}>移除选择</Button></Space>}
           <Input placeholder={serverOnly ? '项目名称' : '项目名称（默认取文件夹名）'} value={projectName} maxLength={64} onChange={(e) => setProjectName(e.target.value)} onPressEnter={() => void createProject()} />
           {choose && (
             <div>

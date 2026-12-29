@@ -136,6 +136,12 @@ export class Ownership {
     return (await this.details(sessionId))?.provider ?? 'claude';
   }
 
+  /** 定时任务可能跨重启和移交，派发时不沿用先前缓存的会话归属。 */
+  async refreshSession(sessionId: string) {
+    if (!/^[A-Za-z0-9-]{8,80}$/.test(sessionId) || this.local?.(sessionId)) return null;
+    return this.details(sessionId);
+  }
+
   private async details(sessionId: string): Promise<{ path: string | null; provider: string } | null> {
     try {
       const details = await this.cloud.data<{ sessionId: string; provider?: string; project?: { path?: string } | null }>('GET', `/api/providers/sessions/${sessionId}`);

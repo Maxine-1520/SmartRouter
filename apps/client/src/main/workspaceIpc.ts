@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { app, dialog, ipcMain, shell, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import type { Project } from '../shared/types';
 import type { CompareTarget, PublishKind, Editor, FileLayer, GitAction, TerminalShell, WorkspaceInfo, WorkspaceRef } from '../shared/workspace';
-import { executable, findFiles, listFiles, previewFile, saveFile, workspaceFile, WorkspaceRoots } from './workspaceFiles';
+import { directorySnapshot, executable, findFiles, listFiles, previewFile, saveFile, workspaceFile, WorkspaceRoots } from './workspaceFiles';
 import { GitActions, NonRepository, repository, review } from './workspaceGit';
 import { compare, historicalPatch, history } from './workspaceHistory';
 import { destination, publish, remotes } from './workspacePublish';
@@ -48,14 +48,18 @@ async function open(root: string, editor: Editor, relative?: string) {
 export class WorkspaceController extends WorkspaceRoots {
   private readonly git = new GitActions();
   private readonly terminals: LocalTerminals;
+  private readonly changing = new Map<string, Promise<void>>();
+  private readonly operations = new Map<string, number>();
+  private generation = 0;
 
   constructor(
     dataFolder: string,
     private readonly window: () => BrowserWindow | undefined,
     key: () => string | undefined,
     appPath = app.getAppPath(),
+    origin?: () => string | undefined,
   ) {
-    super(dataFolder, key);
+    super(dataFolder, key, origin);
     this.terminals = new LocalTerminals(appPath, (event) => {
       const target = this.window()?.webContents;
       if (target && !target.isDestroyed()) target.send('workspace:terminal', event);
@@ -67,6 +71,7 @@ export class WorkspaceController extends WorkspaceRoots {
   }
 
   reset() {
+    this.generation++;
     this.closeTerminals();
     this.git.clear();
     this.clear();
@@ -77,12 +82,48 @@ export class WorkspaceController extends WorkspaceRoots {
     this.terminals.closeUnless((ref) => this.has(ref));
   }
 
-  override forget(keyId: string, projectId: string) {
-    super.forget(keyId, projectId);
-    this.terminals.closeUnless((ref) => this.has(ref));
+  protected override revokeGrant(keyId: string, projectId: string) {
+    const root = super.revokeGrant(keyId, projectId);
+    if (root) this.git.clear(root);
+    this.terminals.closeUnless(ref => this.has(ref) && (ref.keyId !== keyId || ref.projectId !== projectId));
+    return root;
+  }
+
+  /** 先占用项目，再做异步校验和原生弹窗。保存、启动终端和换绑不会互相穿过。 */
+  async changeBinding<T>(keyId: string, projectId: string, run: (check: () => void) => Promise<T>): Promise<T> {
+    if (this.changing.has(projectId)) throw new Error('正在修改此项目的文件夹，请稍后重试');
+    if (this.operations.has(projectId)) throw new Error('工作区正在保存文件、启动终端或执行 Git 操作，请完成后重试');
+    const terminals = this.terminals.count(keyId, projectId);
+    if (terminals) throw new Error(`此项目还有 ${terminals} 个本机终端，请先关闭再修改文件夹`);
+    const generation = this.generation;
+    let finish!: () => void;
+    this.changing.set(projectId, new Promise<void>(resolve => { finish = resolve; }));
+    try {
+      return await run(() => {
+        if (this.generation !== generation) throw new Error('当前工作区已关闭或权限已变化，请重新打开项目');
+      });
+    } finally {
+      this.changing.delete(projectId);
+      finish();
+    }
+  }
+
+  async useBinding<T>(projectId: string, run: () => T | Promise<T>): Promise<T> {
+    if (this.changing.has(projectId)) throw new Error('正在修改此项目的文件夹，请稍后重试');
+    this.operations.set(projectId, (this.operations.get(projectId) ?? 0) + 1);
+    try {
+      return await run();
+    } finally {
+      const left = this.operations.get(projectId)! - 1;
+      if (left) this.operations.set(projectId, left);
+      else this.operations.delete(projectId);
+    }
   }
 
   private async inspect(ref: WorkspaceRef): Promise<WorkspaceInfo> {
+    // 本机换绑时，网关可能先广播新目录、稍后才返回 PUT 结果。等确认的授权落地再显示工作区。
+    const pending = this.changing.get(ref.projectId);
+    if (pending) await pending;
     if (!this.trusted(ref)) return { trusted: false, editors: [] };
     const root = await this.resolve(ref);
     try {
@@ -93,14 +134,19 @@ export class WorkspaceController extends WorkspaceRoots {
   }
 
   private async trust(ref: WorkspaceRef) {
-    if (this.trusted(ref)) return true;
+    if (this.trusted(ref)) {
+      await this.resolve(ref);
+      return true;
+    }
+    const confirmed = await directorySnapshot(ref.folder);
+    if (!this.has(ref)) throw new Error('当前绑定已变化，请重新打开项目');
     const result = await dialog.showMessageBox(this.window()!, {
       type: 'question', title: '本机工作区', message: '允许在此文件夹中使用本机功能？',
-      detail: ref.folder + '\n\n只在你信任这个项目时允许。SmartRouter 将能在此处查看和编辑文件、执行 Git 操作并启动本机终端。',
+      detail: ref.folder + '\n实际目录：' + confirmed.canonical + '\n\n只在你信任这个项目时允许。SmartRouter 将能在此处查看和编辑文件、执行 Git 操作并启动本机终端。',
       buttons: ['允许', '取消'], cancelId: 1, defaultId: 1,
     });
     if (result.response !== 0) return false;
-    await this.approve(ref);
+    await this.approve(ref, confirmed);
     return true;
   }
 
@@ -137,7 +183,10 @@ export class WorkspaceController extends WorkspaceRoots {
     const handle = <A extends unknown[], R>(channel: string, fn: (ref: WorkspaceRef, ...args: A) => R) =>
       ipcMain.handle('workspace:' + channel, (event, ref, ...args) => {
         if (!valid(event)) throw new Error('无效的请求来源');
-        return fn(ref as WorkspaceRef, ...args as A);
+        const execute = () => fn(ref as WorkspaceRef, ...args as A);
+        return ['save', 'start', 'action', 'publish', 'trust', 'open'].includes(channel)
+          ? this.useBinding((ref as WorkspaceRef)?.projectId, execute)
+          : execute();
       });
     const on = <A extends unknown[]>(channel: string, fn: (...args: A) => void) =>
       ipcMain.on('workspace:' + channel, (event, ...args) => { if (valid(event)) fn(...args as A); });
@@ -175,7 +224,9 @@ export class WorkspaceController extends WorkspaceRoots {
     handle('preview', async (ref, path: string) => previewFile(await this.resolve(ref), path));
     handle('save', async (ref, path: string, text: string, version: string) => {
       const root = await this.resolve(ref);
-      return this.git.write(root, () => saveFile(root, path, text, version));
+      return this.git.write(root, () => saveFile(root, path, text, version, () => {
+        if (!this.trusted(ref)) throw new Error('当前绑定已改变，未保存文件');
+      }));
     });
     handle('start', async (ref, shell: TerminalShell, cols: number, rows: number) =>
       this.terminals.start(await this.resolve(ref), ref, shell, cols, rows));

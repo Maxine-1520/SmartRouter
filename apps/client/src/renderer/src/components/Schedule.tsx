@@ -1,10 +1,9 @@
-// 定时发送：对接 CloudCLI 的定时消息（/api/scheduled-messages）。时间按绝对时刻保存，到点由服务器上的 CloudCLI 发出，
-// 本机关机也会照常发送；但 Claude 要通过本机远程控制操作你电脑上的文件夹，所以到点时客户端最好在线。
+// 新计划由网关按绝对时间派发并复核项目绑定，旧 CloudCLI 计划仍可查看和取消。
 import { ClockCircleOutlined, DeleteOutlined } from '@ant-design/icons';
 import { App as AntApp, Button, DatePicker, Empty, List, Modal, Popover, Space, Tooltip, Typography } from 'antd';
 import { IconTip } from './IconTip';
 import dayjs, { type Dayjs } from 'dayjs';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Project, ScheduledMessage, SendOptions } from '@shared/types';
 import { cleanError } from '../util';
 import { sessionTitle } from './Sidebar';
@@ -17,18 +16,22 @@ const when = (iso: string) => {
 };
 
 /** 一个对话的定时消息：CloudCLI 有变动时（新建、取消、已发送、失败）自动刷新。 */
-export function useScheduled(sessionId: string | undefined) {
+export function useScheduled(sessionId: string | undefined, online: boolean) {
   const [list, setList] = useState<ScheduledMessage[]>([]);
+  const requests = useRef(0);
   const load = useCallback(() => {
     if (!sessionId) return;
-    void cf.api.scheduled(sessionId).then(setList, () => undefined);
+    const stamp = ++requests.current;
+    void cf.api.scheduled(sessionId).then(next => { if (requests.current === stamp) setList(next); }, () => undefined);
   }, [sessionId]);
   useEffect(() => {
+    if (!online) return;
     load();
-    return cf.chat.onFrame((f) => {
+    const off = cf.chat.onFrame((f) => {
       if (f.kind === 'scheduled_messages_changed' && f.sessionId === sessionId) load();
     });
-  }, [load, sessionId]);
+    return () => { requests.current++; off(); };
+  }, [load, sessionId, online]);
   return { list, reload: load };
 }
 
@@ -69,8 +72,8 @@ export function SchedulePicker({ sessionId, draft, options, disabled, onSchedule
     if (at.isBefore(dayjs().add(30, 'second'))) return message.warning('请选择一个将来的时间');
     setSaving(true);
     try {
-      const { model, effort, permissionMode } = options;
-      await cf.api.schedule(sessionId, draft.trim(), at.toISOString(), { model, effort, permissionMode });
+      const { model, effort, permissionMode, folderRevision } = options;
+      await cf.api.schedule(sessionId, draft.trim(), at.toISOString(), { model, effort, permissionMode, folderRevision });
       message.success(`已定时：${when(at.toISOString())} 发送`);
       setOpen(false);
       setTime(null);
@@ -120,43 +123,54 @@ export function SchedulePicker({ sessionId, draft, options, disabled, onSchedule
 }
 
 /** 全部定时任务（这把 Key 的所有对话）。 */
-export function ScheduledOverview({ open, projects, onClose, onOpenSession }: { open: boolean; projects: Project[]; onClose(): void; onOpenSession(target: { projectId: string; sessionId: string }): void }) {
+export function ScheduledOverview({ open, online, projects, onClose, onOpenSession }: { open: boolean; online: boolean; projects: Project[]; onClose(): void; onOpenSession(target: { projectId: string; sessionId: string }): void }) {
   const { message } = AntApp.useApp();
   const [list, setList] = useState<ScheduledMessage[] | null>(null);
-  const load = useCallback(() => void cf.api.scheduled().then(setList, (e) => message.error(cleanError(e))), [message]);
+  const requests = useRef(0);
+  const load = useCallback(() => {
+    const stamp = ++requests.current;
+    void cf.api.scheduled().then(next => { if (stamp === requests.current) setList(next); }, (e) => {
+      if (stamp === requests.current) message.error(cleanError(e));
+    });
+  }, [message]);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !online) return;
     setList(null);
     load();
-    return cf.chat.onFrame((f) => f.kind === 'scheduled_messages_changed' && load());
-  }, [open, load]);
-  const where = (sessionId: string) => {
+    const off = cf.chat.onFrame((f) => f.kind === 'scheduled_messages_changed' && load());
+    return () => { requests.current++; off(); };
+  }, [open, online, load]);
+  const where = ({ sessionId, projectId }: ScheduledMessage) => {
     for (const p of projects) {
       const s = p.sessions?.find((x) => x.id === sessionId);
+      if (!s && projectId === p.projectId) return { project: p, title: p.displayName + ' · ' + sessionId };
       if (s) return { project: p, title: `${p.displayName} · ${sessionTitle(s)}` };
     }
     return undefined;
   };
   return (
     <Modal open={open} title="定时任务" footer={null} onCancel={onClose} width={620} destroyOnHidden>
-      {list && list.length === 0 ? (
+      {!online ? <Empty description="已离线，连接恢复后会刷新定时任务。" /> : list && list.length === 0 ? (
         <Empty description="没有待发送的定时消息。在对话的输入栏点时钟按钮即可定时发送。" />
       ) : (
         <List
           loading={!list}
           dataSource={[...(list ?? [])].sort((a, b) => a.scheduledFor.localeCompare(b.scheduledFor))}
           renderItem={(m) => {
-            const at = where(m.sessionId);
+            const at = where(m);
             return (
               <List.Item
                 actions={[
                   at ? (
                     <a key="open" onClick={() => { onOpenSession({ projectId: at.project.projectId, sessionId: m.sessionId }); onClose(); }}>打开对话</a>
                   ) : null,
-                  <Button key="del" size="small" type="text" danger icon={<DeleteOutlined />} onClick={() => void cf.api.cancelScheduled(m.sessionId, m.id).then(load, (e) => message.error(cleanError(e)))}>取消</Button>,
+                  <Button key="del" size="small" type="text" danger disabled={m.status === 'sending'} icon={<DeleteOutlined />} onClick={() => void cf.api.cancelScheduled(m.sessionId, m.id).then(load, (e) => message.error(cleanError(e)))}>{m.status === 'failed' ? '移除' : m.status === 'sending' ? '正在派发' : '取消'}</Button>,
                 ].filter(Boolean)}
               >
-                <List.Item.Meta title={<span><ClockCircleOutlined /> {when(m.scheduledFor)}{at ? <Typography.Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>{at.title}</Typography.Text> : null}</span>} description={<Typography.Paragraph ellipsis={{ rows: 2 }} style={{ marginBottom: 0 }}>{m.content}</Typography.Paragraph>} />
+                <List.Item.Meta title={<span><ClockCircleOutlined /> {when(m.scheduledFor)}{at ? <Typography.Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>{at.title}</Typography.Text> : null}</span>} description={<>
+                    {m.status === 'failed' && <Typography.Text type="danger">{m.failureReason || '未能发送，请检查会话状态'}</Typography.Text>}
+                    <Typography.Paragraph ellipsis={{ rows: 2 }} style={{ marginBottom: 0 }}>{m.content}</Typography.Paragraph>
+                  </>} />
               </List.Item>
             );
           }}

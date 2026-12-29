@@ -12,6 +12,7 @@ import { Settings } from './settings';
 import { parseTicket, type Ticket } from './ticket';
 
 import { WorkspaceController } from './workspaceIpc';
+import { registerFolderIpc } from './workspaceBinding';
 import { closeBrowserPreview, registerBrowserPreview } from './browserPreview';
 import type { Skill } from '../shared/types';
 
@@ -233,6 +234,10 @@ function connect() {
     if (c !== client) return;
     if (frame.kind === 'cf_policy' && c.state().policy?.host === false) setHost({ state: 'offline' });
     if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject)) resetWorkspace();
+    if (frame.kind === 'cf_projects_changed' && typeof frame.folderProject === 'string' && typeof frame.folderRevision === 'number') {
+      projectRevision++;
+      workspace.folderChanged(c.ticket.id, frame.folderProject, frame.folderRevision);
+    }
     send('chat:frame', frame);
     notifyDone(frame);
   });
@@ -243,8 +248,9 @@ function connect() {
 }
 
 async function start() {
-  workspace = new WorkspaceController(app.getPath('userData'), () => window, () => client?.ticket.id);
+  workspace = new WorkspaceController(app.getPath('userData'), () => window, () => client?.ticket.id, app.getAppPath(), () => client?.ticket.origin);
   workspace.register();
+  registerFolderIpc(workspace, () => window, () => client, () => { projectRevision++; });
   app.once('will-quit', registerBrowserPreview(() => window));
   keys = new KeyStore(app.getPath('userData'));
   app.setAppUserModelId('io.github.claudefans.client');
@@ -322,19 +328,18 @@ async function start() {
     if (client === c && rev === projectRevision) workspace.replace(c.ticket.id, c.state().policy?.host === false ? [] : projects);
     return projects;
   });
-  const bind = async (method: 'PUT' | 'POST', url: string, folder: string | undefined, name?: string) => {
+  handle('api:createProject', async (name: string, folder?: string) => {
     const c = requireClient();
     const selected = folder ? await workspace.selection(c.ticket.id, folder) : undefined;
     if (client !== c) throw new Error('连接已切换');
-    const { project } = await c.http<{ project: Project }>(method, url, { name, folder });
+    const { project } = await c.http<{ project: Project }>('POST', '/v1/projects', { name, folder });
     if (client === c && selected && c.state().policy?.host !== false) {
       projectRevision++;
       workspace.forget(c.ticket.id, project.projectId);
       workspace.bind(c.ticket.id, project, selected);
     }
     return project;
-  };
-  handle('api:createProject', (name: string, folder?: string) => bind('POST', '/v1/projects', folder, name));
+  });
   const skills = (p: string, id?: string) => {
     if (!p || (id !== undefined && !/^[a-f0-9]{64}$/.test(id))) throw new Error('项目或技能无效');
     return '/v1/skills' + (id ? '/' + id : '') + '?projectId=' + enc(p);
@@ -344,7 +349,6 @@ async function start() {
   handle('api:toggleSkill', async (p: string, id: string, enabled: boolean) => (await requireClient().http<{skill: Skill}>('PUT', skills(p, id), { enabled }, 45000)).skill);
   handle('api:createSkill', async (p: string, input: unknown) => (await requireClient().http<{skill: Skill}>('POST', skills(p), input, 45000)).skill);
   handle('api:setPrompt', (projectId: string, before: string, after: string) => requireClient().http('PUT', '/v1/projects/' + enc(projectId) + '/prompt', { before, after }));
-  handle('api:setFolder', (p: string, folder: string) => bind('PUT', '/v1/projects/' + enc(p) + '/folder', folder));
   handle('api:renameProject', (projectId: string, displayName: string) => requireClient().http('PUT', `/v1/projects/${enc(projectId)}`, { displayName }));
   handle('api:deleteProject', (projectId: string) => requireClient().http('DELETE', `/v1/projects/${enc(projectId)}`));
   handle('api:usage', (days: number) => requireClient().http<UsageSummary>('GET', `/v1/usage?days=${days}&tz=${new Date().getTimezoneOffset()}`, undefined, 60_000));
@@ -384,10 +388,12 @@ async function start() {
       ),
   );
   handle('api:pickFolder', async () => {
-    const id = requireClient().ticket.id;
+    const c = requireClient();
+    if (c.state().policy?.host === false) throw new Error('当前 Key 未授权本机回连');
     const result = await dialog.showOpenDialog(window!, { title: '选择这个项目在本机的文件夹', properties: ['openDirectory', 'createDirectory'] });
+    if (client !== c || c.state().policy?.host === false) throw new Error('连接或权限已切换，请重新选择');
     const folder = result.canceled ? undefined : result.filePaths[0];
-    if (folder) await workspace.pick(id, folder);
+    if (folder) await workspace.pick(c.ticket.id, folder);
     return folder ?? null;
   });
   handle('api:sessions', (projectId: string, offset = 0) =>
@@ -436,7 +442,8 @@ async function start() {
   ipcMain.on('chat:stopTask', (_e, sessionId: string, taskId: string) => client?.stopTask(String(sessionId), String(taskId)));
   handle('api:running', async () => runningList(await requireClient().http<RunningReply>('GET', '/v1/running')));
   handle('chat:sendNow', (sessionId: string, content: string, options: SendOptions) => requireClient().sendNow(sessionId, content, options));
-  handle('chat:interject', (sessionId: string, content: string) => requireClient().interject(sessionId, String(content).slice(0, 20_000)));
+  handle('chat:interject', (sessionId: string, content: string, folderRevision?: number) =>
+    requireClient().interject(sessionId, String(content).slice(0, 20_000), folderRevision));
   handle('api:scheduled', async (sessionId?: string) =>
     (await requireClient().http<{ scheduled: ScheduledMessage[] }>('GET', sessionId ? `/v1/sessions/${enc(sessionId)}/scheduled` : '/v1/scheduled')).scheduled);
   handle('api:schedule', async (sessionId: string, content: string, scheduledFor: string, options: SendOptions) =>

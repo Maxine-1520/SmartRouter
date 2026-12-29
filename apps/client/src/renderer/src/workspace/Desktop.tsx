@@ -44,7 +44,7 @@ function Desk({ project, conn, sessionId, children, title, onSplitMode }: Props)
       onSplitMode(false);
     };
   }, [split, onSplitMode]);
-  const context = JSON.stringify([conn.keyId, project?.projectId, sessionId]);
+  const context = JSON.stringify([conn.origin, conn.keyId, project?.projectId, project?.folderRevision, project?.localFolder, sessionId]);
   useEffect(() => { if (w.panel) showPreview(false); }, [w.panel]);
   useEffect(() => { showPreview(false); }, [context]);
   useEffect(() => {

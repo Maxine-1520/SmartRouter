@@ -23,7 +23,8 @@ export interface FileEdit {
   focus?: boolean;
 }
 
-export const fileScope = ({ keyId, projectId, folder }: WorkspaceRef) => JSON.stringify([keyId,projectId,folder]);
+export const fileScope = ({ origin, keyId, projectId, folder, folderRevision }: WorkspaceRef) =>
+  JSON.stringify([origin, keyId, projectId, folder, folderRevision]);
 export const filePending = (edit?: FileEdit) => !!(edit && (edit.dirty || edit.saving));
 
 export class FileDrafts {
@@ -129,4 +130,12 @@ export function mountDrafts(store:FileDrafts) {
 }
 export function pendingFileEdits(projectId?:string) {
   return Array.from(mounted).flatMap(store => store.pending(projectId));
+}
+
+/** 另一台设备更换绑定后，旧缓冲区只允许用户手工复制或明确丢弃，不能写到新目录。 */
+export function discardDetachedEdit(edit: FileEdit) {
+  for (const store of mounted) {
+    if (store.get(edit.scope, edit.path) === edit) return store.remove(edit.scope, [edit], true);
+  }
+  return false;
 }

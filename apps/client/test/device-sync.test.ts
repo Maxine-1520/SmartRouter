@@ -16,6 +16,7 @@ vi.mock('../../mobile/web/src/native', () => ({
 const phone = new URL('../../mobile/web/src/gateway.ts', import.meta.url).href;
 interface PhoneGateway {
   start(): void; stop(): void; nudge(resume?: boolean): void;
+  interject(session: string, text: string, revision?: number): string;
   watch(id: string): void; unwatch(id: string): void;
   state(): ConnState; onFrame(fn: (frame: Frame) => void): () => void;
 }
@@ -80,6 +81,22 @@ describe('phone connection', () => {
       expect(wake(true, 'other').sent).toEqual([]);
       expect(received.at(-1)).toMatchObject({ kind: 'stream_delta', seq: 1 });
       expect(c.state().status).toBe('disconnected');
+    } finally { c.stop(); }
+  });
+
+  it('retains the folder revision across an offline interjection, reconnect and fallback', () => {
+    const c = new MobileGateway({ id: 'k', origin: 'https://x', secret: 's' });
+    try {
+      c.start();
+      c.watch('sample');
+      const id = c.interject('sample', '补充', 5);
+      const socket = sockets.at(-1)!;
+      socket.h.open();
+      socket.h.message(JSON.stringify({ kind: 'cf_hello', keyId: 'k' }));
+      expect(socket.sent.at(-1)).toMatchObject({ type: 'cf.interject', clientMessageId: id, options: { folderRevision: 5 } });
+      socket.h.message(JSON.stringify({ kind: 'cf_interject_queued', clientMessageId: id, sessionId: 'sample' }));
+      socket.h.message(JSON.stringify({ kind: 'cf_interject_fallback', sessionId: 'sample', content: '补充', options: { folderRevision: 5 } }));
+      expect(socket.sent.at(-1)).toMatchObject({ type: 'chat.send', options: { folderRevision: 5 } });
     } finally { c.stop(); }
   });
 

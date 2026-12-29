@@ -470,3 +470,28 @@ body {
   .follow-actions { flex-wrap: wrap; }
   .follow-actions span[title] { flex-basis: 100%; }
 }
+
+/* 项目目录只在设置窗口里编辑，超长的 VPS 路径和 Windows 路径都允许换行。 */
+.project-settings .ant-modal-body { max-height: 70vh; overflow: auto; }
+.project-binding, .project-prompt { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.project-prompt { gap: 30px; }
+.project-prompt > button { justify-self: start; }
+.project-location, .project-folder-field, .project-path-label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+.project-location {
+  padding: 7px 10px;
+  margin: 6px 0;
+  border-radius: 6px;
+  background: rgba(127,127,127,.09);
+  font-family: Consolas, monospace;
+  line-height: 1.55;
+}
+.project-location > span { min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.project-folder-field { margin: 6px 0; }
+.project-folder-field .ant-input { min-width: 0; }
+.project-host { margin-inline-start: 12px; opacity: .72; font-size: 13px; }
+.binding-blockers { margin: 0 0 8px; padding-left: 18px; overflow-wrap: anywhere; }

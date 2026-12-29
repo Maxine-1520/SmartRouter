@@ -266,8 +266,9 @@ export class GitActions {
   private readonly busy = new Set<string>();
   private readonly backups = new Map<string, Backup>();
 
-  clear() {
-    this.backups.clear();
+  clear(root?: string) {
+    if (!root) this.backups.clear();
+    else for (const [token, backup] of this.backups) if (samePath(root, backup.root)) this.backups.delete(token);
   }
 
   async apply(root: string, action: GitAction, target?: string): Promise<GitResult> {

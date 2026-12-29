@@ -271,7 +271,9 @@ export const api: ClientApi = {
     projects: async () => (await http<{ projects: Project[] }>('GET', '/v1/projects')).projects,
     createProject: async (name, folder) => (await http<{ project: Project }>('POST', '/v1/projects', folder ? { name, folder } : { name })).project,
     setPrompt: (id, before, after) => http('PUT', '/v1/projects/' + enc(id) + '/prompt', { before, after }),
-    setFolder: () => Promise.reject(new Error('手机上不能绑定本机文件夹，请在电脑客户端上操作')),
+    changeFolder: () => Promise.reject(new Error('请在电脑客户端上编辑本机文件夹')),
+    openFolder: () => Promise.reject(new Error('请在电脑客户端上打开本机文件夹')),
+    computerName: async () => '',
     renameProject: async (projectId, displayName) => void (await http('PUT', `/v1/projects/${enc(projectId)}`, { displayName })),
     deleteProject: async (projectId) => void (await http('DELETE', `/v1/projects/${enc(projectId)}`)),
     usage: (days) => http<UsageSummary>('GET', `/v1/usage?days=${days}&tz=${new Date().getTimezoneOffset()}`, undefined, 60_000),
@@ -382,7 +384,7 @@ export const api: ClientApi = {
     stopTask: (sessionId, taskId) => client?.stopTask(sessionId, taskId),
     answer: (a) => client?.answer(a.requestId, a.allow, a.updatedInput, a.message),
     sendNow: async (sessionId, content, options) => requireClient().sendNow(sessionId, content, options),
-    interject: async (sessionId, content) => requireClient().interject(sessionId, String(content).slice(0, 20_000)),
+    interject: async (sessionId, content, revision) => requireClient().interject(sessionId, String(content).slice(0, 20_000), revision),
     onFrame: (listener) => {
       frameListeners.add(listener);
       return () => void frameListeners.delete(listener);

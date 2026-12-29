@@ -8,6 +8,8 @@ import { clearThumbs } from './components/AttachmentThumb';
 import { ChatView } from './components/ChatView';
 import { KeyManager } from './components/KeyManager';
 import { ScheduledOverview } from './components/Schedule';
+import { ProjectSettings } from './components/ProjectSettings';
+import { pendingFileEdits } from './workspace/fileDrafts';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar, sessionTitle } from './components/Sidebar';
 import { UsagePanel } from './components/UsagePanel';
@@ -50,6 +52,8 @@ export function App() {
   const [active, setActive] = useState<{ projectId: string; sessionId: string } | null>(null);
   const [keysOpen, setKeysOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<{ id: string; identity: string | null; tab: 'folder' | 'prompt' }>();
+  const showProject = (p: Project, tab: 'folder' | 'prompt' = 'folder') => setEditingProject({ id: p.projectId, identity: scopeId, tab });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scheduledOpen, setScheduledOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(mobile);
@@ -125,6 +129,7 @@ export function App() {
         if (!allowed.has(JSON.parse(entry)[0])) state!.followUps.delete(entry);
       }
       setActive(old => old && !allowed.has(old.projectId) ? null : old);
+      setEditingProject(old => old && !allowed.has(old.id) ? undefined : old);
       setProjects(list);
       setListVersion((v) => v + 1);
       return list;
@@ -158,7 +163,10 @@ export function App() {
     };
     const off = cf.chat.onFrame((f) => {
       if (f.kind === 'cf_projects_changed') {
-        if (!f.removed) later(500);
+        if (typeof f.folderProject === 'string') {
+          if (pendingFileEdits(f.folderProject).length) message.warning('项目绑定已更改。请在项目设置中复制原目录未保存的文本。');
+          void refresh();
+        } else if (!f.removed) later(500);
         const gone = () => {
           const a = now.current.active;
           return Boolean(a) && (a!.sessionId === f.removedSession || a!.projectId === f.removedProject);
@@ -195,6 +203,7 @@ export function App() {
       setScheduledOpen(false);
       setUsageOpen(false);
     }
+    setEditingProject(undefined);
     setShownKey(scopeId);
   }, [scopeId, shownKey]);
   // 侧栏和用量等窗口按 Key 重建（key=…），上一把 Key 的额度、用量、AI 列表不会留到下一把；
@@ -233,6 +242,7 @@ export function App() {
 
   const visibleProjects = scopeId === shownKey ? projects : [];
   const project = active ? visibleProjects.find(p => p.projectId === active.projectId) : undefined;
+  const edited = editingProject?.identity === scopeId ? visibleProjects.find(p => p.projectId === editingProject?.id) : undefined;
   const session = project?.sessions?.find(s => s.id === active?.sessionId);
   const toggleLabel = hidden ? '展开侧栏' : '收起侧栏';
   return (
@@ -270,6 +280,7 @@ export function App() {
         onManageKeys={() => setKeysOpen(true)}
         onUsage={() => setUsageOpen(true)}
         onSettings={() => setSettingsOpen(true)}
+        onProjectSettings={showProject}
         hidden={hidden}
         onShow={() => showSidebar(true)}
         onCollapse={() => showSidebar(false)}
@@ -280,7 +291,7 @@ export function App() {
           project={project} title={session ? sessionTitle(session) : '对话'} onSplitMode={setSplitMode}
           refresh={() => void refresh()}>
         {active && conn.keyId && scopeId === shownKey ? (
-          <ChatView session={cache.get(active.projectId, active.sessionId)} localChanges={<LocalChanges />} followUps={followUps} key={JSON.stringify([scope, active.projectId, active.sessionId])} sessionId={active.sessionId} project={project} conn={conn} shortcuts={shortcuts} onChanged={() => void refresh()}
+          <ChatView session={cache.get(active.projectId, active.sessionId)} localChanges={<LocalChanges />} followUps={followUps} key={JSON.stringify([scope, active.projectId, active.sessionId])} sessionId={active.sessionId} project={project} conn={conn} shortcuts={shortcuts} onProjectSettings={showProject}
             onFork={(sessionId) => { open({ projectId: active.projectId, sessionId }); void refresh(); }} />
         ) : (
           <div className="empty-hint">
@@ -305,7 +316,16 @@ export function App() {
       </div>
       <KeyManager open={keysOpen} conn={conn} onClose={() => setKeysOpen(false)} />
       <UsagePanel key={`usage-${keyed}`} open={usageOpen} onClose={() => setUsageOpen(false)} />
-      <ScheduledOverview key={`scheduled-${keyed}`} open={scheduledOpen} projects={projects} onClose={() => setScheduledOpen(false)} onOpenSession={openHere} />
+      <ScheduledOverview online={conn.status === 'connected'} key={`scheduled-${keyed}`} open={scheduledOpen} projects={projects} onClose={() => setScheduledOpen(false)} onOpenSession={openHere} />
+      {edited && editingProject && <ProjectSettings key={JSON.stringify([scope, edited.projectId])}
+        conn={conn} project={edited} running={running} followUps={followUps} initial={editingProject.tab}
+        close={() => setEditingProject(undefined)}
+        refresh={result => {
+          if (scopeId !== keyNow.current) return;
+          if (result) setProjects(list => list.map(p => p.projectId === result.projectId && (p.folderRevision ?? 0) <= (result.folderRevision ?? 0)
+            ? { ...p, localFolder: result.localFolder, folderRevision: result.folderRevision } : p));
+          void refresh();
+        }}/>}
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} onSaved={(s) => setShortcuts(s.shortcuts)} />
     </div>
     </div>

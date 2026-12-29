@@ -8,7 +8,7 @@ type Frame = Record<string, unknown>;
 export function sessionOptions(key: KeyRecord, provider: Pool, input: unknown, uploads?: UploadStore, native = false): Frame {
   const raw = input && typeof input === 'object' && !Array.isArray(input) ? input as Frame : {};
   const out: Frame = provider === 'codex' ? {} : { ...raw };
-  for (const field of ['cwd', 'projectPath', 'sessionId']) delete out[field];
+  for (const field of ['cwd', 'projectPath', 'sessionId', 'folderRevision']) delete out[field];
   if (provider === 'codex') {
     for (const field of ['model', 'effort', 'permissionMode']) {
       const value = raw[field];

@@ -131,6 +131,36 @@ describe('watching running sessions', () => {
     } finally { client.stop(); }
   }, 10_000);
 
+  it('binds interjections and their fallback send to the original folder revision, including zero and offline retry', async () => {
+    const { client, requests, peers, push, waitForCount } = await connectedStreams();
+    try {
+      expect(() => client.interject('A', '无效版本', -1)).toThrow(/版本/);
+      expect(() => client.interject('A', '无效选项', { nativeFullAccess: true } as unknown as number)).toThrow(/版本/);
+      const first = client.interject('A', '补充', 0);
+      client.start();
+      await waitForCount(requests, 1);
+      expect(requests[0]).toEqual({ type: 'cf.interject', sessionId: 'A', content: '补充', clientMessageId: first, options: { folderRevision: 0 } });
+      peers[0]!.close();
+      await waitForCount(requests, 2);
+      expect(requests[1]).toEqual(requests[0]);
+      push({ kind: 'cf_interject_queued', sessionId: 'A', clientMessageId: first });
+      push({ kind: 'cf_interject_fallback', sessionId: 'A', clientMessageIds: [first], content: '补充', options: { model: 'mock', folderRevision: 0 } });
+      await waitForCount(requests, 4);
+      expect(requests[3]).toMatchObject({ type: 'chat.send', sessionId: 'A', content: '补充', options: { model: 'mock', folderRevision: 0 } });
+      push({ kind: 'cf_dispatched', sessionId: 'A', clientMessageId: requests[3]!.clientMessageId });
+      const legacy = client.interject('B', '旧版');
+      await waitForCount(requests, 5);
+      expect(requests[4]).toEqual({ type: 'cf.interject', sessionId: 'B', content: '旧版', clientMessageId: legacy });
+      push({ kind: 'cf_interject_queued', sessionId: 'B', clientMessageId: legacy });
+      await vi.waitFor(() => expect(client.state().outbox).toBe(0));
+      // 另一台设备的未送达插话由本连接代发，仍使用网关封存的版本。
+      push({ kind: 'cf_interject_fallback', sessionId: 'A', clientMessageIds: ['other'], content: '跨端', options: { folderRevision: 27, nativeFullAccess: true, cwd: 'untrusted' } });
+      await waitForCount(requests, 6);
+      expect(requests[5]).toMatchObject({ type: 'chat.send', sessionId: 'A' });
+      expect(requests[5]!.options).toEqual({ folderRevision: 27 });
+    } finally { client.stop(); }
+  }, 10_000);
+
   it('repairs a gap once, accepts truncated replay and starts fresh after complete', async () => {
     const { client, requests, received, push, deltas, waitForCount } = await connectedStreams();
     try {

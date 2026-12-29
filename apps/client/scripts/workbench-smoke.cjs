@@ -11,14 +11,16 @@ async function main() {
   const tmp = fs.mkdtempSync(path.join(client, '.cf-smoke-'));
   let app, page;
   try {
-    for (const dir of ['home','project']) fs.mkdirSync(path.join(tmp,dir));
+    for (const dir of ['home','project','中文 目录 B']) fs.mkdirSync(path.join(tmp,dir));
     require('node:child_process').execFileSync('git', ['init', '-q', '-b', 'main', path.join(tmp,'project')]);
     fs.writeFileSync(path.join(tmp,'project','notes.txt'), 'Hello smart workspace');
+    fs.writeFileSync(path.join(tmp,'中文 目录 B','second.txt'), '第二个目录');
     const reply = 'Answer\r\n第二行\r\n\r\n新段落\n最后一行';
     await esbuild.build({
       bundle:true, platform:'node', external:['electron'], outfile:path.join(tmp,'host.cjs'),
       stdin: { resolveDir: client, contents: `
-        const { app, BrowserWindow, ipcMain } = require('electron');
+        const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+        const { registerFolderIpc } = require('./src/main/workspaceBinding');
         const path = require('node:path');
         const { WorkspaceController } = require('./src/main/workspaceIpc');
         const { DEFAULT_SETTINGS } = require('./src/shared/settings');
@@ -28,7 +30,7 @@ async function main() {
           const win = new BrowserWindow({show:false,backgroundColor:'#ffffff',width:1440,height:900,
             webPreferences:{backgroundThrottling:false,contextIsolation:true,sandbox:true,preload:path.resolve(__dirname,'../out/preload/index.js')}});
           const ctl = new WorkspaceController(home, () => win, () => 'fixture');
-          const project = {projectId:'p',path:'/sample',displayName:'Test',localFolder:path.join(__dirname,'project'),
+          const project = {projectId:'p',folderRevision:1,path:'/sample',displayName:'Test',localFolder:path.join(__dirname,'project'),
             sessions:[
               {id:'cx-12345678',summary:'Offline chat',provider:'codex',engine:'native'},
               {id:'claude-test',summary:'Claude sample',provider:'claude'},
@@ -36,13 +38,59 @@ async function main() {
               {id:'codex-test',summary:'Codex sample',provider:'codex'},
             ]};
           ctl.replace('fixture',[project]);
-          await ctl.approve({keyId:'fixture',projectId:'p',folder:project.localFolder});
+          await ctl.approve({keyId:'fixture',projectId:'p',folder:project.localFolder,folderRevision:1});
           ctl.register();
           const policy={native:true,host:true,files:true,codexWorkspaceOnly:true,projectSkills:true};
+          const projects=[project];
+          globalThis.project=project;
+          globalThis.projects=projects;
+          globalThis.bindings=[];
+          globalThis.confirmations=[];
+          dialog.showMessageBox=async(_,options)=>{
+            globalThis.confirmations.push(options.detail);
+            return {response:globalThis.refuse?1:0};
+          };
+          shell.openPath=async folder=>{globalThis.opened=folder;return '';};
+          const client={
+            ticket:{id:'fixture'}, state:()=>({status:'connected',policy,outbox:0}),
+            async http(method,route,data) {
+              if (route==='/v1/projects' && method==='GET') return {projects:projects.map(p=>({...p}))};
+              const project=projects.find(p=>route==='/v1/projects/'+p.projectId+'/folder');
+              if(!project || !['PUT','DELETE'].includes(method) ||
+                project.folderRevision!==data.expectedRevision)throw Error('unexpected folder call');
+              globalThis.bindings.push({method,...data});
+              project.localFolder=data.folder ?? null;
+              project.folderRevision++;
+              return {project:{...project}};
+            },
+          };
+          registerFolderIpc(ctl,()=>win,()=>client,()=>{});
+          ipcMain.handle('api:createProject',(_,name,folder)=>{
+            if(folder) throw Error('expected initially unbound project');
+            const created={projectId:'another',path:'/sample2',displayName:name,sessions:[],localFolder:null,folderRevision:0};
+            projects.push(created);
+            ctl.replace('fixture',projects);
+            return created;
+          });
+          ipcMain.handle('api:createSession',(_,id,provider)=>{
+            const target=projects.find(p=>p.projectId===id);
+            const sessionId='another-chat';
+            target.sessions.push({id:sessionId,summary:'Unbound chat',provider:provider || 'claude'});
+            return {sessionId};
+          });
+          ipcMain.handle('api:pickFolder',async()=>{
+            const folder=path.join(__dirname,'project');
+            await ctl.pick('fixture',folder);
+            return folder;
+          });
+          ipcMain.handle('api:setPrompt',(_,id,before,after)=>{
+            if(id!==project.projectId)throw Error('wrong project');
+            project.projectPrompt={before,after};
+          });
           const replies={
             'keys:list':{current:'fixture',keys:[{id:'fixture',name:'Offline'}]},'keys:current':{id:'fixture',name:'Offline'},
             'settings:get':DEFAULT_SETTINGS,'conn:state':{keyId:'fixture',nativeControls:true,status:'connected',attempts:0,outbox:0,policy},
-            'api:me':{keyId:'fixture',policy},'api:projects':[project], 'api:providers':[
+            'api:me':{keyId:'fixture',policy},'api:projects':projects, 'api:providers':[
               {id:'codex',label:'Codex',ready:true}, {id:'claude',label:'Claude Code',ready:true},
               {id:'agy',label:'Antigravity',ready:false},
             ],
@@ -183,6 +231,88 @@ async function main() {
       console.log('PASS same-key project transfer while offline');
       console.log('PASS three running sessions, late history, draft, scroll and subscription reuse');
     };
+    const settings = page.locator('.project-settings');
+    const click = locator => locator.evaluate(el=>el.click());
+    const editProject = async () => {
+      await click(page.locator('button[aria-label="项目菜单 · Test"]'));
+      await click(page.getByText('项目设置',{exact:true}).last());
+      await settings.getByText('/sample',{exact:true}).waitFor();
+    };
+    const folderTest = async () => {
+      await page.locator('.session-row').first().waitFor();
+      await click(page.locator('.session-row').filter({hasText:'Claude sample'}));
+      const first=path.join(tmp,'project'), second=path.join(tmp,'中文 目录 B');
+      await button('更换本机文件夹').waitFor();
+      await click(button('更换本机文件夹'));
+      const pathInput=page.getByLabel('本机文件夹',{exact:true});
+      await pathInput.waitFor();
+      assert.equal(await pathInput.inputValue(),first);
+      await click(settings.getByRole('button',{name:/打开目录/}));
+      await page.waitForFunction(()=>!document.querySelector('.project-settings .ant-btn-loading'));
+      assert.equal(await app.evaluate(()=>globalThis.opened),first);
+      await pathInput.fill(second);
+      await app.evaluate(()=>{globalThis.refuse=true;});
+      await click(button('保存绑定'));
+      await page.waitForFunction(()=>!document.querySelector('.project-settings .ant-btn-loading'));
+      assert.equal(await app.evaluate(()=>globalThis.project.localFolder),first);
+      await app.evaluate(()=>{globalThis.refuse=false;});
+      await click(button('保存绑定'));
+      await settings.waitFor({state:'detached'});
+      assert.equal(await app.evaluate(()=>globalThis.project.localFolder),second);
+      assert.ok(await app.evaluate((_,p)=>globalThis.confirmations.some(d=>d.includes(p)),second));
+      const stale=await page.evaluate(async folder=>{
+        try {await window.smartWorkspace.preview({keyId:'fixture',projectId:'p',folder,folderRevision:1},'notes.txt');return false;}
+        catch {return true;}
+      },first);
+      assert.equal(stale,true);
+      await click(button('项目文件'));
+      await page.locator('.ws-node[title="second.txt"]').waitFor();
+      assert.equal(await page.locator('.ws-node[title="notes.txt"]').count(),0);
+      await click(page.locator('.ws-panel-switch').first());
+      await editProject();
+      await click(button('解除绑定'));
+      await settings.waitFor({state:'detached'});
+      await page.getByRole('button',{name:/选择文件夹/}).waitFor();
+      assert.equal(await app.evaluate(()=>globalThis.project.localFolder),null);
+      assert.equal(fs.readFileSync(path.join(second,'second.txt'),'utf8'),'第二个目录');
+      await click(page.getByRole('button',{name:/选择文件夹/}));
+      await click(settings.getByRole('button',{name:/浏\s*览/}));
+      await page.waitForFunction(folder=>document.querySelector('#project-folder')?.value===folder,first);
+      await click(button('保存绑定'));
+      await settings.waitFor({state:'detached'});
+      assert.deepEqual(await app.evaluate(()=>globalThis.bindings.map(b=>[b.method,b.expectedRevision])),[['PUT',1],['DELETE',2],['PUT',3]]);
+      assert.equal(await app.evaluate(()=>globalThis.project.localFolder),first);
+      assert.equal(await app.evaluate(()=>globalThis.project.path),'/sample');
+      await editProject();
+      await click(settings.getByRole('tab',{name:'项目提示词'}));
+      await page.getByLabel('前置提示词').fill('项目说明');
+      await click(button('保存提示词'));
+      await settings.waitFor({state:'detached'});
+      assert.equal(await app.evaluate(()=>globalThis.project.projectPrompt.before),'项目说明');
+      await click(button('新建项目'));
+      const modal=page.locator('.ant-modal').filter({hasText:'新建项目'});
+      await modal.getByPlaceholder(/项目名称/).fill('新项目');
+      await click(modal.locator('.ant-modal-footer .ant-btn-primary'));
+      await page.locator('.project-row').filter({hasText:'新项目'}).waitFor();
+      await click(page.locator('button[aria-label="项目菜单 · 新项目"]'));
+      await click(page.getByText('项目设置',{exact:true}).last());
+      await settings.getByText('/sample2',{exact:true}).waitFor();
+      const created=await app.evaluate(()=>globalThis.projects[1]);
+      assert.equal(created.localFolder,null);
+      await pathInput.fill(second);
+      await click(button('保存绑定'));
+      await settings.waitFor({state:'detached'});
+      assert.equal(await app.evaluate(()=>globalThis.projects[1].folderRevision),1);
+      assert.equal(await app.evaluate(()=>globalThis.projects[1].localFolder),second);
+      assert.equal(await app.evaluate(()=>globalThis.project.localFolder),first);
+      console.log('PASS new project without local folder, then bind later');
+      console.log('PASS project settings, cancel, real directory IPC, stale access, Chinese path, unbind, browse, rebind and project prompt');
+    };
+    if(process.argv.includes('--folder-only')) {
+      await folderTest();
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if(process.argv.includes('--switch-only')) {
       await page.locator('.session-row').first().waitFor();
       await switchTest();
@@ -212,6 +342,13 @@ async function main() {
     await editor.click();
     await editor.press('Control+End');
     await page.keyboard.insertText(' 中文验证');
+    await editProject();
+    await settings.locator('.binding-blockers').getByText(/notes.txt/).waitFor();
+    await page.getByLabel('本机文件夹',{exact:true}).fill(path.join(tmp,'中文 目录 B'));
+    assert.ok(await button('保存绑定').isDisabled());
+    assert.ok(await button('解除绑定').isDisabled());
+    await click(settings.locator('.ant-modal-close'));
+    await settings.waitFor({state:'detached'});
     await editor.press('Control+s');
     await page.waitForFunction(()=>!document.querySelector('[aria-label="项目文件"]').textContent.includes('·'));
     assert.equal(fs.readFileSync(path.join(tmp,'project','notes.txt'),'utf8'),'Hello smart workspace 中文验证');
@@ -280,6 +417,7 @@ async function main() {
       assert.equal(options.modelContextWindow,128000);
       assert.equal(options.modelAutoCompactTokenLimit,90000);
       assert.ok(!options.nativeFullAccess);
+      assert.equal(options.folderRevision,undefined);
     }
     await frame({kind:'cf_dispatched',clientMessageId:'send-2'});
     await frame({kind:'complete'});
@@ -325,6 +463,7 @@ async function main() {
     }
     console.log('PASS 900–1360px split view, themes, search drawer, local Git, native and compatible Codex, Claude, Antigravity');
     await resize(1280);
+    await folderTest();
     await switchTest();
     assert.deepEqual(errors,[]);
     console.log('PASS built desktop, quote, project skill to draft, real file IPC, CodeMirror edit and save');

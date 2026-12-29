@@ -50,6 +50,7 @@ function loadPrefs(provider: Provider, key: string | null): SendOptions {
     const stored = localStorage.getItem(prefsKey(provider, key)) ?? (provider === 'codex' ? localStorage.getItem(CODEX_PREFS_KEY) : null);
     const saved = { ...base, ...(JSON.parse(stored ?? '{}') as SendOptions) };
     delete saved.nativeFullAccess;
+    delete saved.folderRevision;
     delete saved.modelContextWindow;
     delete saved.modelAutoCompactTokenLimit;
     if (saved.effort === 'persistent') delete saved.effort;
@@ -71,7 +72,7 @@ const MODES: Array<{ value: NonNullable<SendOptions['permissionMode']>; label: s
   { value: 'plan', label: '计划模式' },
 ];
 
-type ChatProps = { session: ChatSession; localChanges?: ReactNode; followUps: Map<string, FollowUpQueue>; sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onChanged(): void; onFork(sessionId: string): void };
+type ChatProps = { session: ChatSession; localChanges?: ReactNode; followUps: Map<string, FollowUpQueue>; sessionId: string; project?: Project; conn: ConnState; shortcuts: AppSettings['shortcuts']; onProjectSettings(project: Project): void; onFork(sessionId: string): void };
 
 /** 先弄清这段对话是 Claude、Codex 还是 Antigravity（对话列表里有就直接用，没有再问网关），再显示对话 */
 export function ChatView(props: ChatProps) {
@@ -95,7 +96,7 @@ export function ChatView(props: ChatProps) {
   return <ChatBody key={provider} {...props} provider={provider} />;
 }
 
-function ChatBody({ session, localChanges, followUps, sessionId, project, conn, shortcuts, onChanged, onFork, provider }: ChatProps & { provider: Provider }) {
+function ChatBody({ session, localChanges, followUps, sessionId, project, conn, shortcuts, onProjectSettings, onFork, provider }: ChatProps & { provider: Provider }) {
   const { message, modal } = AntApp.useApp();
   const codex = provider === 'codex';
   const native = codex && sessionId.startsWith('cx-');
@@ -141,6 +142,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
     ...selected, ...context.value, effort: canPersist && persistent ? 'persistent' : fixed,
     ...(restricted || native ? { permissionMode: 'acceptEdits' } : {}),
     ...(nativeFull ? { nativeFullAccess: true } : {}),
+    ...(!native && project?.folderRevision != null ? { folderRevision: project.folderRevision } : {}),
   };
   const [panel, setPanel] = useState<CodexPanel>();
   const control = codex && !native ? compatibleAction(draft) : undefined;
@@ -157,7 +159,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   };
   const online = conn.status === 'connected';
   const streaming = useSmoothText(state.streaming);
-  const schedule = useScheduled(sessionId);
+  const schedule = useScheduled(sessionId, online);
 
   const anchor = useRef<number | null>(null);
   const loadOlder = () => session.older(() => {
@@ -252,18 +254,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   const folder = native || conn.policy?.host === false ? null : project?.localFolder ?? null;
   /** 手机没有本机远程控制，不要求绑定文件夹 */
   const ready = native || mobile || conn.policy?.host === false || Boolean(folder);
-  const chooseFolder = async () => {
-    if (!project) return;
-    try {
-      const picked = await cf.api.pickFolder();
-      if (!picked) return;
-      await cf.api.setFolder(project.projectId, picked);
-      message.success('已绑定本机文件夹');
-      onChanged();
-    } catch (e) {
-      message.error(cleanError(e));
-    }
-  };
+  const chooseFolder = () => { if (project) onProjectSettings(project); };
 
   const outsideFilesDisabled = !!conn.policy?.restrictReads;
   /** 上传一组本机文件（粘贴或拖入）。图片在本地生成预览。 */
@@ -337,7 +328,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
       return;
     }
     try {
-      const id = await cf.chat.interject(sessionId, text);
+      const id = await cf.chat.interject(sessionId, text, prefs.folderRevision);
       remember(id, text);
       dispatch({ type: 'user', text, id, interject: true });
       session.sent(draft);
@@ -429,7 +420,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
     void cf.chat.send(sessionId, '/compact', prefs).then((id) => dispatch({ type: 'user', text: '/compact', id }), (e) => message.error(cleanError(e)));
   };
   const last = state.items[state.items.length - 1];
-  const scope = JSON.stringify([project?.projectId, sessionId, folder]);
+  const scope = JSON.stringify([project?.projectId, sessionId, folder, native ? null : project?.folderRevision]);
   const waiting = state.running && !streaming && state.queuePosition == null && last?.type !== 'tool' && state.permissions.length === 0;
 
   // 桌面权限放在输入框下方，给分屏时的模型选择与发送操作留出宽度。
@@ -683,7 +674,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
                   options={prefs}
                   disabled={!ready || !online || !!localCommand}
                   onScheduled={() => {
-                    setDraft('');
+                    session.sent(draft);
                     schedule.reload();
                   }}
                 />

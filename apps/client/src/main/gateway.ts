@@ -396,7 +396,9 @@ export class GatewayClient extends EventEmitter {
     if (frame.kind === 'cf_pong') return;
     // 插话没赶上这一轮：网关请本机把它作为下一条普通消息发出（沿用该会话上次的选项）
     if (frame.kind === 'cf_interject_fallback' && sessionId && typeof frame.content === 'string' && frame.content.trim()) {
-      this.send(sessionId, frame.content, (frame.options && typeof frame.options === 'object' ? frame.options : {}) as SendOptions);
+      // 多端代发也只沿用网关封存的兼容会话选项和原目录版本，不读取当前目录的新版本。
+      const { model, effort, permissionMode, folderRevision } = (frame.options ?? {}) as SendOptions;
+      this.send(sessionId, frame.content, { model, effort, permissionMode, folderRevision });
     }
     this.emit('frame', frame);
   }
@@ -491,9 +493,11 @@ export class GatewayClient extends EventEmitter {
   }
 
   /** 插话：运行中补充信息。与普通消息一样进发件箱，断线重连后重发，网关按消息 ID 去重。 */
-  interject(sessionId: string, content: string): string {
+  interject(sessionId: string, content: string, folderRevision?: number): string {
+    if (folderRevision !== undefined && (!Number.isSafeInteger(folderRevision) || folderRevision < 0)) throw new Error('本机文件夹版本无效，请刷新项目');
     const clientMessageId = randomUUID();
     const frame: Frame = { type: 'cf.interject', sessionId, content, clientMessageId };
+    if (folderRevision !== undefined) frame.options = { folderRevision };
     this.outbox.set(clientMessageId, { clientMessageId, frame });
     this.raw(frame);
     this.emit('state', this.state());

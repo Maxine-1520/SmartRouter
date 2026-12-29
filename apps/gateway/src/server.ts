@@ -12,8 +12,9 @@ import { BIG_TRANSCRIPT_BYTES, BigHistory, sizeOf, type HistoryPage } from './bi
 import { systemMemory } from './memory.js';
 import { CpuTamer } from './cputame.js';
 import { ChatHub } from './chat.js';
-import { sessionOptions } from './session-policy.js';
-import { guidanceFor, projectInput, stripGuidance, hostGuidance, serverGuidance } from './hostssh.js';
+import { ScheduledQueue, type ScheduledMessage } from './scheduled.js';
+import { ProjectFolders, folderBusy, folderConflict } from './project-folders.js';
+import { stripGuidance } from './hostssh.js';
 import { Interjections } from './interject.js';
 import { StopGuard } from './stopguard.js';
 import { CloudCli, UpstreamError } from './cloudcli.js';
@@ -29,7 +30,7 @@ import { inspectFile, managedRoot } from './project-files.js';
 import { CodexSessions } from './codex-sessions.js';
 import { Ownership, NotFound, type CloudProject } from './ownership.js';
 import { AgyRuntime, type AgyOptions } from './agy.js';
-import { GatewayState, sessionTemplate, USD_CNY, digestOf, policyOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
+import { GatewayState, USD_CNY, digestOf, policyOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
 
 import { adminSocketPath, Certificates, RETRY_MS, type TlsStatus } from './cert.js';
 import type { AcmeOptions, IssuedCert } from './acme.js';
@@ -182,21 +183,11 @@ const firstSnippet = (session: { matches?: unknown }): string | undefined => {
   const m = Array.isArray(session.matches) ? (session.matches[0] as { snippet?: unknown } | undefined) : undefined;
   return typeof m?.snippet === 'string' ? m.snippet.slice(0, 160) : undefined;
 };
-interface ScheduledMessage {
-  id: string;
-  sessionId: string;
-  content: string;
-  options?: Record<string, unknown>;
-  scheduledFor: string;
-  status: string;
-  failureReason?: string | null;
-  createdAt?: string;
-}
-
 /** 给客户端看的定时消息：去掉网关附加的本机远程控制说明。 */
 const stripScheduled = (m: ScheduledMessage) => ({
   id: m.id,
   sessionId: m.sessionId,
+  projectId: m.projectId,
   content: stripGuidance(String(m.content ?? '')),
   scheduledFor: m.scheduledFor,
   status: m.status,
@@ -270,6 +261,8 @@ export class Gateway {
   readonly ownership: Ownership;
   readonly admission: Admission;
   readonly hub: ChatHub;
+  readonly schedules: ScheduledQueue;
+  readonly folders: ProjectFolders;
   readonly hostSsh: HostSsh;
   readonly tunnels: Tunnels;
   readonly usage: UsageIndex;
@@ -423,7 +416,7 @@ export class Gateway {
       codexBin: config.codexBin,
       notify: (keyId, frame) => this.hub.notifyAll(keyId, frame),
       // 这一轮已结束：请一个在线客户端用该会话上次的选项把插话作为下一条消息发出
-      fallback: (keyId, frame) => this.hub.fallbackInterject(keyId, String(frame.sessionId), { ...frame, options: this.hub.lastOptions.get(String(frame.sessionId)) ?? null }),
+      fallback: (keyId, frame) => this.hub.fallbackInterject(keyId, String(frame.sessionId), frame),
       log,
     });
     this.stopGuard = new StopGuard({
@@ -434,7 +427,9 @@ export class Gateway {
       sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id) });
+    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path) });
+    this.schedules = new ScheduledQueue(config.stateDir, this, log);
+    this.folders = new ProjectFolders(this);
   }
 
   authenticate(req: IncomingMessage): KeyRecord | null {
@@ -482,7 +477,7 @@ export class Gateway {
   }
 
   /** 这把 Key 的项目或对话列表有变化：告诉它在线的全部设备，电脑和手机的列表保持一致 */
-  private listChanged(keyId: string, extra: { removedProject?: string; removedSession?: string } = {}) {
+  private listChanged(keyId: string, extra: { removedProject?: string; removedSession?: string; folderProject?: string; folderRevision?: number } = {}) {
     this.ownership.invalidate();
     this.hub.notifyAll(keyId, { kind: 'cf_projects_changed', ...extra });
   }
@@ -582,6 +577,23 @@ export class Gateway {
     res.end(method === 'HEAD' ? undefined : body);
   }
 
+  /** 新计划保留原 Key 和项目身份，旧 CloudCLI 任务按实时会话归属过滤。 */
+  private async scheduled(key: KeyRecord, sessionId?: string) {
+    const url = '/api/scheduled-messages' + (sessionId ? '?sessionId=' + encodeURIComponent(sessionId) : '');
+    const legacy = await this.cloud.data<ScheduledMessage[]>('GET', url);
+    const owned = new Map((await this.ownership.ownedProjects(key)).map((p) => [p.path, p.projectId]));
+    const mine: ScheduledMessage[] = [];
+    for (const item of legacy) {
+      if (sessionId && item.sessionId !== sessionId) continue;
+      const path = await this.ownership.sessionPath(item.sessionId);
+      if (path && owned.has(path)) mine.push({ ...item, projectId: owned.get(path) });
+    }
+    for (const plan of this.schedules.list(key.id, sessionId)) {
+      if (key.createdAt === plan.keyCreatedAt && owned.get(plan.projectPath) === plan.projectId) mine.push(plan);
+    }
+    return mine.sort((a, b) => a.scheduledFor.localeCompare(b.scheduledFor)).map(stripScheduled);
+  }
+
   async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'https://gateway');
     const path = url.pathname;
@@ -612,7 +624,15 @@ export class Gateway {
       const snap = this.admission.snapshot();
       return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
     }
-    const withFolder = <P extends { path: string }>(p: P) => ({ ...p, projectPrompt: key.projectPrompts?.[p.path] ?? null, localFolder: policyOf(key).host ? this.state.folderOf(key.id, p.path) ?? null : null });
+    const mobile = ['mobile', 'vscode'].includes(String(req.headers['x-smartrouter-client'] ?? ''));
+    const checkDesktop = () => {
+      if (mobile || !policyOf(key).host) throw new UpstreamError(403, '请在已授权本机回连的电脑上修改目录', 'HOST_DISABLED');
+    };
+    const withFolder = <P extends { path: string }>(p: P) => ({
+      ...p, projectPrompt: key.projectPrompts?.[p.path] ?? null,
+      localFolder: policyOf(key).host ? this.state.folderOf(key.id, p.path) ?? null : null,
+      folderRevision: this.state.folderRevision(key.id, p.path),
+    });
     // 项目里的 Antigravity 对话（网关自己记录）与 CloudCLI 的对话合在一起，按最近活动排序
     const localSessions = (path: string) => [...(nativeOnly() ? [] : this.agy.list(path)), ...this.native.list(path, key.id)];
     const withLocal = (p: CloudProject): CloudProject => {
@@ -675,10 +695,13 @@ export class Gateway {
     }
     if (method === 'POST' && path === '/v1/projects') {
       const body = await readBody(req);
-      if (!policyOf(key).host && body.folder !== undefined) throw new UpstreamError(403, '本机回连未启用', 'HOST_DISABLED');
+      if (body.folder !== undefined) checkDesktop();
       const folder = body.folder === undefined ? undefined : validFolderOr400(body.folder);
       const project = await own.createProject(key, body.name);
-      if (folder) this.state.setFolder(key.id, project.path, folder);
+      if (folder) {
+        this.folders.check(key, project.path, 0);
+        this.state.setFolder(key.id, project.path, folder, 0);
+      }
       this.listChanged(key.id);
       return json(res, 201, { project: withFolder(nativeOnly() ? withLocal(project) : project) });
     }
@@ -762,13 +785,16 @@ export class Gateway {
       this.hub.notifyAll(current.id, { kind: 'cf_projects_changed' });
       return json(res, 200, { saved: true });
     }
-    if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/folder$/))) {
+    if ((method === 'PUT' || method === 'DELETE') && (m = path.match(/^\/v1\/projects\/([\w-]+)\/folder$/))) {
+      const body = await readBody(req);
       const project = await own.project(key, m[1]!);
-      if (!policyOf(key).host) throw new UpstreamError(403, '本机回连未启用', 'HOST_DISABLED');
-      const folder = validFolderOr400((await readBody(req)).folder);
-      this.state.setFolder(key.id, project.path, folder);
-      this.listChanged(key.id);
-      return json(res, 200, { project: withFolder(project) });
+      checkDesktop();
+      const folder = method === 'PUT' ? validFolderOr400(body.folder) : null;
+      const blockers = await this.folders.change(key, project, folder, body.expectedRevision);
+      if (blockers.length) return json(res, 409, { error: folderBusy(blockers) });
+      const result = withFolder(withLocal(project));
+      this.listChanged(key.id, { folderProject: project.projectId, folderRevision: result.folderRevision });
+      return json(res, 200, { project: result });
     }
     if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/sessions$/))) {
       const project = await own.project(key, m[1]!);
@@ -858,58 +884,55 @@ export class Gateway {
       return json(res, 200, { running: out, queued });
     }
     if (method === 'GET' && path === '/v1/scheduled') {
-      if (nativeOnly()) return json(res, 200, { scheduled: [] });
-      // 全部待发送的定时消息，只保留这把 Key 自己的对话
-      const list = (await this.cloud.data<ScheduledMessage[]>('GET', '/api/scheduled-messages')) ?? [];
-      const mine: ScheduledMessage[] = [];
-      for (const item of list) if (await own.ownsSession(key, item.sessionId)) mine.push(item);
-      return json(res, 200, { scheduled: mine.map(stripScheduled) });
+      return json(res, 200, { scheduled: nativeOnly() ? [] : await this.scheduled(key) });
     }
     if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/scheduled(?:\/([\w-]+))?$/))) {
       const sessionId = m[1]!;
+      const scheduleId = m[2];
+      if (method === 'DELETE' && scheduleId && await this.schedules.cancel(key, sessionId, scheduleId)) {
+        return json(res, 200, { cancelled: true });
+      }
       await own.assertSession(key, sessionId);
       if (this.native.has(sessionId)) {
         if (method === 'GET') return json(res, 200, { scheduled: [] });
         throw new UpstreamError(400, '原生 Codex 暂不支持定时消息', 'UNSUPPORTED');
       }
-      const list = async () => ((await this.cloud.data<ScheduledMessage[]>('GET', `/api/scheduled-messages?sessionId=${encodeURIComponent(sessionId)}`)) ?? []).map(stripScheduled);
-      if (method === 'GET' && !m[2]) return json(res, 200, { scheduled: await list() });
-      if (method === 'POST' && !m[2]) {
+      if (method === 'GET' && !scheduleId) return json(res, 200, { scheduled: await this.scheduled(key, sessionId) });
+      if (method === 'POST' && !scheduleId) {
         const body = await readBody(req, 512 * 1024);
         const text = typeof body.content === 'string' ? body.content.trim() : '';
         if (!text || text.length > 100_000) throw new UpstreamError(400, '定时消息内容为空或过长', 'INVALID_CONTENT');
         const when = new Date(String(body.scheduledFor ?? ''));
         if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60_000) throw new UpstreamError(400, '发送时间无效或已经过去', 'INVALID_SCHEDULE_TIME');
         const provider = poolOf(await own.sessionProvider(sessionId));
-        const denied = providerDenied(key, provider);
-        if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
-        // 定时发送由 CloudCLI 执行，它不认识 Antigravity 对话
-        if (this.agy.has(sessionId)) throw new UpstreamError(400, 'Antigravity 对话暂不支持定时消息', 'UNSUPPORTED');
-        // 与即时发送相同的规则：必须先绑定本机文件夹；需要时附上本机远程控制说明（斜杠命令除外）
-        const mobile = req.headers['x-smartrouter-client'] === 'mobile';
+        if (provider === 'agy' || this.agy.has(sessionId)) throw new UpstreamError(400, 'Antigravity 对话暂不支持定时消息', 'UNSUPPORTED');
         const projectPath = await own.sessionPath(sessionId);
-        const folder = projectPath ? this.state.folderOf(key.id, projectPath) : undefined;
-        if (!folder && !mobile && policyOf(key).host) throw new UpstreamError(409, '请先为这个项目选择本机文件夹', 'FOLDER_REQUIRED');
-        let content = text;
-        const policy = policyOf(key);
-        const host = policy.host && !(provider === 'codex' && policy.codexWorkspaceOnly) ? key.host : undefined;
-        // 定时消息到点时电脑是否在线无法预知：电脑上定的、或手机定时电脑正在线，都附本机说明
-        const useHost = host && folder && (!mobile || this.hub.hostOnline(key.id));
-        if (projectPath && !text.trimStart().startsWith('/')) {
-          const local = useHost ? { host: host.hostname, folder, ssh: 'ssh -F ' + this.hostSsh.configPath(key.id) + ' ' + this.hostSsh.alias(key.id) } : undefined;
-          const fallback = useHost ? hostGuidance(host, folder, this.hostSsh.configPath(key.id), this.hostSsh.alias(key.id)) : serverGuidance(Boolean(folder) && mobile);
-          content = projectInput(text + '\n\n' + guidanceFor(sessionTemplate(key, sessionId), fallback, projectPath, local), key.projectPrompts?.[projectPath]);
+        if (!projectPath) throw new NotFound('会话');
+        const project = (await own.ownedProjects(key)).find((p) => p.path === projectPath);
+        const current = this.state.byDigest(key.digest);
+        if (!project || current !== key || !current.projects.includes(projectPath) || nativeOnly()) throw new NotFound('会话');
+        const denied = providerDenied(current, provider);
+        if (denied) throw new UpstreamError(403, denied, 'PROVIDER_DENIED');
+        if (this.folders.isChanging(projectPath)) throw new UpstreamError(409, '正在修改本机绑定，请刷新项目后重试', 'FOLDER_BUSY');
+        const folderRevision = this.state.folderRevision(key.id, projectPath);
+        const expected = (body.options as { folderRevision?: unknown } | null)?.folderRevision;
+        if (expected !== undefined && expected !== folderRevision) throw folderConflict();
+        if (!this.state.folderOf(key.id, projectPath) && !mobile && policyOf(current).host) {
+          throw new UpstreamError(409, '请先为这个项目选择本机文件夹', 'FOLDER_REQUIRED');
         }
-        if (nativeOnly() || !projectPath || !this.state.byDigest(key.digest)?.projects.includes(projectPath)) throw new NotFound('会话');
-        const options = sessionOptions(key, provider, body.options);
-        const created = await this.cloud.data<ScheduledMessage>('POST', '/api/scheduled-messages', { sessionId, content, options, scheduledFor: when.toISOString() });
-        return json(res, 201, { scheduled: stripScheduled({ ...created, content: text }) });
+        const created = this.schedules.create(current, {
+          projectPath, projectId: project.projectId, sessionId, provider, folderRevision,
+          mobile, content: text, scheduledFor: when.toISOString(),
+        }, body.options);
+        return json(res, 201, { scheduled: stripScheduled(created) });
       }
-      if (method === 'DELETE' && m[2]) {
-        // 只能取消这个会话自己的定时消息
-        if (!(await list()).some((x) => x.id === m![2])) throw new NotFound('定时消息');
+      if (method === 'DELETE' && scheduleId) {
+        // 旧 CloudCLI 任务先核对归属，不能借用当前会话取消其他会话的任务。
+        const list = await this.scheduled(key, sessionId);
+        if (!list.some((x) => x.id === scheduleId && x.sessionId === sessionId)) throw new NotFound('定时消息');
         await own.assertSession(key, sessionId);
-        await this.cloud.data('DELETE', `/api/scheduled-messages/${encodeURIComponent(m[2])}`);
+        await this.cloud.data('DELETE', '/api/scheduled-messages/' + encodeURIComponent(scheduleId));
+        this.hub.notifyAll(key.id, { kind: 'scheduled_messages_changed', sessionId });
         return json(res, 200, { cancelled: true });
       }
     }
@@ -1267,6 +1290,7 @@ export class Gateway {
         server.listen(this.config.listen.port, this.config.listen.host, () => {
           server.off('error', reject);
           this.port = (server.address() as { port: number }).port;
+          this.schedules.start();
           log(`SmartRouter 网关 ${GATEWAY_VERSION} 已监听 ${this.config.listen.host}:${this.port}`);
           resolve();
         });
@@ -1336,6 +1360,7 @@ export class Gateway {
     clearInterval(this.reconcileTimer);
     clearInterval(this.sweepTimer);
     clearInterval(this.renewTimer);
+    this.schedules.stop();
     this.hub.closeAll();
     this.tunnels.closeAll();
     this.interjections.close();

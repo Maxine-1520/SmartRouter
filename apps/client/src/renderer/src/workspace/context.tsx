@@ -96,8 +96,9 @@ export function WorkspaceProvider({ children, project, conn, sessionId, onProjec
   const keyId = conn.keyId;
   const projectId = project?.projectId;
   const folder = project?.serverOnly || project?.standalone ? null : project?.localFolder;
-  const ref = useMemo(() => api && keyId && projectId && folder ? { keyId, projectId, folder } : undefined,
-    [api, keyId, projectId, folder]);
+  const ref = useMemo(() => api && keyId && projectId && folder && conn.policy?.host !== false
+    ? { keyId, projectId, folder, origin: conn.origin, folderRevision: project?.folderRevision } : undefined,
+    [api, keyId, projectId, folder, conn.policy?.host, conn.origin, project?.folderRevision]);
   const scope = ref ? fileScope(ref) : '';
   const current = useRef(ref);
   current.current = ref;

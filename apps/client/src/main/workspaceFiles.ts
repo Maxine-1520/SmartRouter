@@ -23,50 +23,67 @@ export function checkFolder(folder: string) {
   }
 }
 
-export async function canonicalFolder(folder: string) {
+export interface DirectorySnapshot { canonical: string; identity: string }
+
+export async function directorySnapshot(folder: string): Promise<DirectorySnapshot> {
   checkFolder(folder);
   const canonical = await realpath(folder).catch(() => { throw new Error('未找到绑定的本机文件夹，请重新选择'); });
   checkFolder(canonical);
-  if (!(await stat(canonical)).isDirectory()) throw new Error('本机项目路径不是文件夹');
-  return canonical;
+  const info = await stat(canonical, { bigint: true });
+  if (!info.isDirectory()) throw new Error('本机项目路径不是文件夹');
+  // 不把 64 位文件号降为 JS number。同一路径重建、联接改向都需要重新确认。
+  return { canonical, identity: [info.dev, info.ino, info.birthtimeNs].join(':') };
 }
 
-interface LocalSelection {
+export async function canonicalFolder(folder: string) {
+  return (await directorySnapshot(folder)).canonical;
+}
+
+export function sameDirectory(a: DirectorySnapshot, b: DirectorySnapshot) {
+  return samePath(a.canonical, b.canonical) && a.identity === b.identity;
+}
+
+export interface LocalSelection extends DirectorySnapshot {
   keyId: string;
+  origin?: string;
   folder: string;
-  canonical: string;
 }
 
 interface Grant extends LocalSelection {
   projectId: string;
+  folderRevision?: number;
 }
 
 /**
- * A remote project list alone never grants filesystem access. Only the native
- * picker or a local confirmation can grant a binding. Remember the real path so
- * replacing a folder with a junction does not silently expand the grant.
+ * The server may report a folder but cannot authorize local access. Grants
+ * require a native user gesture and are scoped to this exact binding version.
  */
 export class WorkspaceRoots {
-  private readonly paths = new Map<string, string>();
+  private readonly paths = new Map<string, WorkspaceRef>();
+  private readonly revisions = new Map<string, number>();
   private readonly selected = new Map<string, LocalSelection>();
   private grants: Grant[] = [];
   private readonly filename: string;
 
-  constructor(dataFolder: string, private readonly key: () => string | undefined) {
+  constructor(dataFolder: string, private readonly key: () => string | undefined, private readonly origin: () => string | undefined = () => undefined) {
     this.filename = join(dataFolder, 'workspace-roots.json');
     try {
       const grants: Grant[] = JSON.parse(readFileSync(this.filename, 'utf8'));
-      if (Array.isArray(grants)) this.grants = grants.filter((x) => x && typeof x.folder === 'string' && typeof x.canonical === 'string');
+      if (Array.isArray(grants)) this.grants = grants.filter((x) => x && typeof x.folder === 'string' && typeof x.canonical === 'string' && typeof x.identity === 'string' && !!x.identity);
     } catch { /* A missing or malformed file requires local confirmation again. */ }
   }
 
   clear() {
     this.selected.clear();
     this.paths.clear();
+    this.revisions.clear();
   }
 
   has(ref: WorkspaceRef): boolean {
-    return !!ref && !!ref.keyId && this.key() === ref.keyId && !!ref.folder && this.paths.get(ref.projectId) === ref.folder;
+    if (!ref || !ref.keyId || this.key() !== ref.keyId || ref.origin !== this.origin() || !ref.folder) return false;
+    const bound = this.paths.get(ref.projectId);
+    return !!bound && bound.keyId === ref.keyId && bound.origin === ref.origin &&
+      bound.folder === ref.folder && bound.folderRevision === ref.folderRevision;
   }
 
   private require(ref: WorkspaceRef) {
@@ -76,7 +93,8 @@ export class WorkspaceRoots {
 
   private grant(ref: WorkspaceRef) {
     this.require(ref);
-    return this.grants.find((entry) => ref.keyId === entry.keyId && ref.projectId === entry.projectId && samePath(ref.folder, entry.folder));
+    return this.grants.find((entry) => ref.keyId === entry.keyId && ref.origin === entry.origin &&
+      ref.projectId === entry.projectId && ref.folderRevision === entry.folderRevision && samePath(ref.folder, entry.folder));
   }
 
   trusted(ref: WorkspaceRef): boolean {
@@ -86,22 +104,30 @@ export class WorkspaceRoots {
   async resolve(ref: WorkspaceRef) {
     const grant = this.grant(ref);
     if (!grant) throw new Error('请先确认本机工作区');
-    const folder = await canonicalFolder(ref.folder);
-    this.require(ref);
-    if (!samePath(grant.canonical, folder)) throw new Error('本机文件夹指向已变化，请重新绑定');
-    return folder;
+    const current = await directorySnapshot(ref.folder).catch(error => {
+      if (this.has(ref) && this.grant(ref) === grant) this.revokeGrant(ref.keyId, ref.projectId);
+      throw error;
+    });
+    if (this.grant(ref) !== grant) throw new Error('当前项目授权已改变，请重新打开项目');
+    if (!sameDirectory(grant, current)) {
+      this.revokeGrant(ref.keyId, ref.projectId);
+      throw new Error('本机文件夹指向或目录标识已变化，请重新确认');
+    }
+    return current.canonical;
   }
 
   async pick(keyId: string, folder: string) {
-    const canonical = await canonicalFolder(folder);
-    if (this.key() !== keyId) throw new Error('连接已切换，请重新选择');
+    const origin = this.origin();
+    const snapshot = await directorySnapshot(folder);
+    if (this.key() !== keyId || this.origin() !== origin) throw new Error('连接已切换，请重新选择');
     if (this.selected.size > 30) this.selected.clear();
-    this.selected.set(folder, { keyId, folder, canonical });
+    this.selected.set(folder, { keyId, origin, folder, ...snapshot });
   }
 
   async selection(keyId: string, folder: string): Promise<LocalSelection> {
     const selected = this.selected.get(folder);
-    if (!selected || keyId !== selected.keyId || keyId !== this.key() || !samePath(selected.canonical, await canonicalFolder(folder))) {
+    if (!selected || keyId !== selected.keyId || keyId !== this.key() || selected.origin !== this.origin() ||
+        !sameDirectory(selected, await directorySnapshot(folder)) || this.selected.get(folder) !== selected) {
       throw new Error('请通过本机对话框重新选择文件夹');
     }
     return selected;
@@ -109,35 +135,69 @@ export class WorkspaceRoots {
 
   replace(keyId: string, projects: Project[]) {
     if (keyId !== this.key()) return;
-    this.paths.clear();
-    for (const project of projects) {
-      if (typeof project.localFolder === 'string' && !project.serverOnly && !project.standalone) this.paths.set(project.projectId, project.localFolder);
-    }
+    const visible = new Set(projects.map(p => p.projectId));
+    for (const id of this.paths.keys()) if (!visible.has(id)) this.forget(keyId, id);
+    for (const project of projects) this.remember(keyId, project);
+  }
+
+  /** Refuse an older HTTP response after the live change notification. */
+  remember(keyId: string, project: Project): boolean {
+    const { projectId, localFolder, folderRevision } = project;
+    const seen = this.revisions.get(projectId);
+    if (keyId !== this.key() || (seen !== undefined && (folderRevision === undefined || folderRevision < seen))) return false;
+    const old = this.paths.get(projectId) ?? this.grants.find(g => g.keyId === keyId && g.origin === this.origin() && g.projectId === projectId);
+    const enabled = !!localFolder && !project.serverOnly && !project.standalone;
+    if (old && (!enabled || old.folder !== localFolder || old.folderRevision !== folderRevision)) this.forget(keyId, projectId);
+    if (folderRevision !== undefined) this.revisions.set(projectId, folderRevision);
+    if (enabled) this.paths.set(projectId, { keyId, origin: this.origin(), projectId, folder: localFolder, folderRevision });
+    return true;
+  }
+
+  folderChanged(keyId: string, projectId: string, revision: number) {
+    if (keyId !== this.key() || !Number.isSafeInteger(revision) || revision <= (this.revisions.get(projectId) ?? -1)) return;
+    this.forget(keyId, projectId);
+    this.revisions.set(projectId, revision);
   }
 
   forget(keyId: string, projectId: string) {
-    if (keyId === this.key()) this.paths.delete(projectId);
+    if (keyId !== this.key()) return;
+    this.paths.delete(projectId);
+    this.revokeGrant(keyId, projectId);
+  }
+
+  protected revokeGrant(keyId: string, projectId: string) {
+    const old = this.grants.find(g => g.keyId === keyId && g.origin === this.origin() && g.projectId === projectId);
+    if (old) {
+      this.grants = this.grants.filter(g => g !== old);
+      this.persist();
+      return old.canonical;
+    }
   }
 
   bind(keyId: string, project: Project, selected: LocalSelection) {
-    if (keyId !== this.key() || keyId !== selected.keyId || project.serverOnly || project.standalone || !project.localFolder || !samePath(project.localFolder, selected.folder)) {
+    if (!selected.identity || keyId !== this.key() || keyId !== selected.keyId || selected.origin !== this.origin() || project.serverOnly || project.standalone ||
+        !project.localFolder || !samePath(project.localFolder, selected.folder) || !this.remember(keyId, project)) {
       throw new Error('网关返回的绑定与所选目录不同，请检查项目设置');
     }
-    this.paths.set(project.projectId, project.localFolder);
     this.selected.delete(selected.folder);
-    this.save({ ...selected, projectId: project.projectId });
+    this.save({ ...selected, projectId: project.projectId, folderRevision: project.folderRevision });
   }
 
-  async approve(ref: WorkspaceRef) {
+  async approve(ref: WorkspaceRef, confirmed?: DirectorySnapshot) {
     this.require(ref);
-    const canonical = await canonicalFolder(ref.folder);
+    const current = await directorySnapshot(ref.folder);
     this.require(ref);
-    this.save({ keyId: ref.keyId, projectId: ref.projectId, folder: ref.folder, canonical });
+    if (confirmed && !sameDirectory(confirmed, current)) throw new Error('本机文件夹指向或目录标识已变化，请重新确认');
+    this.save({ keyId: ref.keyId, origin: ref.origin, projectId: ref.projectId, folder: ref.folder, folderRevision: ref.folderRevision, ...current });
   }
 
   private save(grant: Grant) {
-    this.grants = this.grants.filter((g) => g.keyId !== grant.keyId || g.projectId !== grant.projectId);
+    this.grants = this.grants.filter((g) => g.keyId !== grant.keyId || g.origin !== grant.origin || g.projectId !== grant.projectId);
     this.grants.push(grant);
+    this.persist();
+  }
+
+  private persist() {
     // In-memory grants still work on a read-only profile, never fail the remote
     // create after the gateway has already committed it.
     try {
@@ -272,7 +332,7 @@ async function replaceData(file: FileHandle, data: Buffer) {
 
 /** Do not create, follow or truncate a file before checking the version. Keep
  * the same descriptor for validation, writing and the fallback on I/O errors. */
-export async function saveFile(root: string, path: string, text: string, expectedVersion: string): Promise<Preview> {
+export async function saveFile(root: string, path: string, text: string, expectedVersion: string, checkAccess?: () => void): Promise<Preview> {
   if (typeof expectedVersion !== 'string' || !/^[0-9a-f]{64}$/.test(expectedVersion) || typeof text !== 'string' ||
       text.length > textLimit || text.includes('\0') || Buffer.from(text).toString('utf8') !== text) throw new Error('无法保存此文本');
   const full = await workspaceFile(root, path);
@@ -285,6 +345,7 @@ export async function saveFile(root: string, path: string, text: string, expecte
     const next = Buffer.from((preview.bom ? '\ufeff' : '') + text.replace(/\r\n?|\n/g, eol), 'utf8');
     if (next.length > textLimit) throw new Error('保存的文本不能超过 1 MB');
     if (data.equals(next)) return preview;
+    checkAccess?.();
     try {
       await replaceData(file, next);
       written = next;

@@ -2,7 +2,7 @@
  * 端到端：假 CloudCLI（HTTP + /ws）+ 真网关（自签证书）+ ws 客户端。
  * 验证 Key 鉴权、按 Key 隔离项目/会话、聊天转发过滤、排队与断线后补发。
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer, type Server } from 'node:http';
 import { get as httpsGet } from 'node:https';
@@ -12,7 +12,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { connect, createServer as createTcpServer } from 'node:net';
 import { Gateway } from '../src/server.js';
-import { digestOf } from '../src/state.js';
+import { digestOf, newSecret } from '../src/state.js';
 import { encodeProjectDir } from '../src/usage.js';
 import { imageDigest } from '../src/historyimages.js';
 import { agyCli, fakeAgy } from './fakeagy.js';
@@ -47,6 +47,9 @@ const createdProviders = new Map<string, string>();
 const noThread = new Set<string>();
 const forks: string[] = [];
 let beforeForkReply: (() => Promise<void>) | undefined;
+let beforeLegacyList: (() => Promise<void>) | undefined;
+let unavailableLegacyList = false;
+const receivedSchedule = new Map<string, Frame>();
 /** 已上传过的那张图（对话记录里出现同样内容时网关给原路径） */
 const UPLOADED_PNG = Buffer.from('uploaded-png');
 const scheduled: Array<{ id: string; sessionId: string; content: string; scheduledFor: string; status: string; options?: unknown }> = [];
@@ -131,6 +134,8 @@ function fakeCloudCli(): Promise<Server> {
       return send(201, { success: true, data: { sessionId: id, projectPath, provider: 'codex' } });
     }
     if (url.pathname === '/api/scheduled-messages' && req.method === 'GET') {
+      await beforeLegacyList?.();
+      if (unavailableLegacyList) return send(503, { error: 'not available' });
       const sid = url.searchParams.get('sessionId');
       return send(200, { success: true, data: scheduled.filter((x) => x.status === 'pending' && (!sid || x.sessionId === sid)) });
     }
@@ -180,6 +185,7 @@ function fakeCloudCli(): Promise<Server> {
         return ws.send(JSON.stringify({ kind: 'protocol_error', code: 'RUN_IN_PROGRESS', error: 'busy', sessionId: sid }));
       }
       if (f.type === 'chat.send') {
+        if (String(f.content).startsWith('定时回连')) receivedSchedule.set(sid, f);
         running.add(sid);
         // 和真实 CloudCLI 一样：新一轮的事件只推给发起它的连接，并记下来供订阅时补发
         runEvents.set(sid, [{ kind: 'stream_delta', sessionId: sid, content: 'hi', seq: 1 }]);
@@ -975,7 +981,7 @@ describe('gateway', () => {
     await peer.next((f) => f.kind === 'complete');
     const schedule = '/v1/sessions/' + sessionId + '/scheduled';
     const task = (await api(secret, 'POST', schedule, { content: 'b', options, scheduledFor: new Date(Date.now() + 600_000).toISOString() })).body.scheduled;
-    expect(scheduled.find((s) => s.id === task.id)?.options).toEqual(expected);
+    expect(gateway.schedules.list(id, sessionId).find((s) => s.id === task.id)?.options).toEqual(expected);
     await api(secret, 'DELETE', schedule + '/' + task.id);
     // 在队列中撤销 Codex 的使用权，出队时不可继续放行之前的请求。
     const blocker = 'policy-test-hold';
@@ -1408,7 +1414,8 @@ describe('gateway', () => {
     await a.next((f) => f.kind === 'complete');
     expect(await sendAndSee('g2')).toBe('task');
     await a.next((f) => f.kind === 'complete');
-    await api(secretA, 'PUT', `/v1/projects/${projectA}/folder`, { folder: 'E:\\new' });
+    const revision = gateway.state.folderRevision(digestOf(secretA).slice(0, 16), sessions.get(sessionA)!);
+    expect((await api(secretA, 'PUT', `/v1/projects/${projectA}/folder`, { folder: 'E:\\new', expectedRevision: revision })).status).toBe(200);
     expect(await sendAndSee('g3')).toContain('E:\\new');
     await a.next((f) => f.kind === 'complete');
     // 斜杠命令原样发出（后面的文字会被当成命令参数）；压缩后下一条消息重新附上说明
@@ -1557,7 +1564,7 @@ describe('gateway', () => {
     await until(() => readdirSync(inbox).some((n) => n.endsWith('.json')));
     gateway.hub.observe({ kind: 'complete', sessionId: sessionA });
     const fb = await a.next((f) => f.kind === 'cf_interject_fallback' && (f.clientMessageIds as string[]).includes('ij2'), 4000);
-    expect(fb).toMatchObject({ content: '还有这个', options: { model: 'opus', permissionMode: 'bypassPermissions' } });
+    expect(fb).toMatchObject({ content: '还有这个', options: { model: 'opus', permissionMode: 'bypassPermissions', folderRevision: expect.any(Number) } });
     expect(readdirSync(inbox).filter((n) => n.endsWith('.json'))).toEqual([]);
 
     // 3) 已经不在运行：立即改作普通消息
@@ -1601,9 +1608,11 @@ describe('gateway', () => {
     const when = new Date(Date.now() + 3_600_000).toISOString();
     const created = (await api(secretA, 'POST', `/v1/sessions/${sessionA}/scheduled`, { content: '明早汇总进度', scheduledFor: when, options: { model: 'opus', cwd: '/etc' } })).body.scheduled;
     expect(created).toMatchObject({ sessionId: sessionA, content: '明早汇总进度', status: 'pending' });
-    // 发给 CloudCLI 的内容带本机说明，选项里的 cwd 被去掉；客户端看到的是原文
-    const raw = scheduled.find((x) => x.id === created.id)!;
-    expect(raw.content.startsWith('明早汇总进度\n\n本机是 ')).toBe(true);
+    // 新计划由网关托管，原文和白名单选项落盘，说明在到期复核后才生成。
+    const raw = gateway.schedules.list(digestOf(secretA).slice(0, 16), sessionA).find((x) => x.id === created.id)!;
+    expect(raw.content).toBe('明早汇总进度');
+    expect(raw.projectId).toBe(projectA);
+    expect(scheduled.some((x) => x.id === created.id)).toBe(false);
     expect(raw.options).toEqual({ model: 'opus' });
     expect((await api(secretA, 'GET', '/v1/scheduled')).body.scheduled.map((x: any) => x.content)).toEqual(['明早汇总进度']);
     expect((await api(secretB, 'GET', '/v1/scheduled')).body.scheduled).toEqual([]);
@@ -2254,6 +2263,230 @@ describe('gateway', () => {
       b.ws.close();
     } finally {
       gateway.manage({ op: 'keys.update', id: idA, providers: ['claude', 'codex'] });
+    }
+  });
+});
+
+describe('folder revisions and scheduled delivery', () => {
+  async function setup(bind = true) {
+    const secret = newSecret();
+    const { id } = gateway.state.issue(digestOf(secret), 'folder tests');
+    const project = (await api(secret, 'POST', '/v1/projects', { name: 'folder', ...(bind ? { folder: 'C:\\old' } : {}) })).body.project;
+    const { projectId, path } = project;
+    const sessionId = (await api(secret, 'POST', '/v1/sessions', { projectId })).body.sessionId;
+    const folder = '/v1/projects/' + projectId + '/folder';
+    const schedule = '/v1/sessions/' + sessionId + '/scheduled';
+    const when = new Date(Date.now() + 30_000).toISOString();
+    const put = (expectedRevision: number, target = 'D:\\中文 路径') => api(secret, 'PUT', folder, { folder: target, expectedRevision });
+    const plan = (folderRevision = 1, content = '自动任务') => api(secret, 'POST', schedule, {
+      scheduledFor: when, content, options: { model: 'opus', folderRevision, cwd: 'C:\\bad' },
+    });
+    return { secret, id, project, sessionId, projectId, path, folder, schedule, when, put, plan };
+  }
+
+  it('supports first binding, CAS, unbind and rebind, and broadcasts revisions only to this Key', async () => {
+    const { secret, project, folder, projectId, put } = await setup(false);
+    expect(project).toMatchObject({ folderRevision: 0, localFolder: null });
+    const peer = await client(secret, true);
+    const other = await client(newSecretForObserver(), true);
+    try {
+      await peer.next((f) => f.kind === 'cf_hello');
+      await other.next((f) => f.kind === 'cf_hello');
+      const mobile = await fetch(base + folder, {
+        method: 'PUT', headers: { authorization: 'Bearer ' + secret, 'content-type': 'application/json', 'x-smartrouter-client': 'mobile' },
+        body: JSON.stringify({ folder: 'C:\\x', expectedRevision: 0 }),
+      });
+      expect(mobile.status).toBe(403);
+      expect((await api(secret, 'PUT', folder, { folder: 'C:\\first' })).body.project).toMatchObject({ folderRevision: 1, localFolder: 'C:\\first' });
+      expect((await peer.next((f) => f.folderProject === projectId)).folderRevision).toBe(1);
+      expect((await api(secret, 'PUT', folder, { folder: 'C:\\wrong' })).body.error.code).toBe('FOLDER_REVISION_CONFLICT');
+      expect((await api(secret, 'DELETE', folder, {})).status).toBe(409);
+      expect((await api(secret, 'PUT', folder, { folder: 'C:\\x', expectedRevision: '1' })).status).toBe(409);
+      const results = await Promise.all([put(1), put(1, 'D:\\other')]);
+      expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+      expect(results.find((r) => r.status === 200)?.body.project.folderRevision).toBe(2);
+      expect((await api(secret, 'DELETE', folder, { expectedRevision: 1 })).status).toBe(409);
+      expect((await api(secret, 'DELETE', folder, { expectedRevision: 2 })).body.project).toMatchObject({ folderRevision: 3, localFolder: null });
+      expect((await api(secret, 'PUT', folder, { folder: 'C:\\old' })).status).toBe(409);
+      expect((await put(3)).body.project).toMatchObject({ folderRevision: 4, localFolder: 'D:\\中文 路径' });
+      expect((await api(secret, 'GET', '/v1/projects')).body.projects[0]).toMatchObject({ folderRevision: 4, localFolder: 'D:\\中文 路径' });
+      await peer.next((f) => f.folderRevision === 4);
+      expect(other.frames.some((f) => f.folderProject === projectId)).toBe(false);
+    } finally {
+      peer.ws.close();
+      other.ws.close();
+    }
+  });
+
+  function newSecretForObserver() {
+    const secret = newSecret();
+    gateway.state.issue(digestOf(secret));
+    return secret;
+  }
+
+  it('blocks old external plans, running and queued work, but a native thread keeps its VPS directory', async () => {
+    const { secret, projectId, path, schedule, sessionId, id, put, when } = await setup();
+    const next = (await api(secret, 'POST', '/v1/sessions', { projectId })).body.sessionId;
+    const item = { id: 'legacy-' + sessionId, content: 'old guidance', sessionId, scheduledFor: when, status: 'pending' };
+    scheduled.push(item);
+    backgroundOnly.add(next);
+    try {
+      const result = await put(1);
+      expect(result.status).toBe(409);
+      expect(result.body.error).toMatchObject({ code: 'FOLDER_BUSY' });
+      expect(result.body.error.blockers).toEqual(expect.arrayContaining([
+        { kind: 'scheduled', sessionId, scheduleId: item.id, scheduledFor: when },
+        { kind: 'running', sessionId: next },
+      ]));
+      expect((await api(secret, 'GET', schedule)).body.scheduled[0].projectId).toBe(projectId);
+      expect((await api(secret, 'DELETE', schedule + '/' + item.id)).status).toBe(200);
+      expect(item.status).toBe('cancelled');
+    } finally {
+      item.status = 'cancelled';
+      backgroundOnly.delete(next);
+    }
+    const native = gateway.native.create(id, path);
+    gateway.admission.markRunning(native.id, id, 'codex');
+    gateway.admission.markRunning(next, id, 'claude');
+    const peer = await client(secret);
+    try {
+      await peer.next((f) => f.kind === 'cf_hello');
+      peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content: 'queued without revision', clientMessageId: 'legacy-queued' }));
+      await peer.next((f) => f.kind === 'cf_queued');
+      const result = await put(1);
+      expect(result.body.error.blockers).toEqual(expect.arrayContaining([{ kind: 'queued', sessionId }, { kind: 'running', sessionId: next }]));
+      expect(result.body.error.blockers.some((b: Frame) => b.sessionId === native.id)).toBe(false);
+      // 模拟网关外部先解绑再绑定到同一路径。排队的旧客户端消息也须按版本阻止。
+      gateway.state.setFolder(id, path, null, 1);
+      gateway.state.setFolder(id, path, 'C:\\old', 2);
+      gateway.admission.release(next);
+      expect((await peer.next((f) => f.code === 'ACCESS_CHANGED')).clientMessageId).toBe('legacy-queued');
+      expect(runEvents.has(sessionId)).toBe(false);
+      expect((await put(3)).status).toBe(200);
+      expect(gateway.native.get(native.id)?.projectPath).toBe(path);
+    } finally {
+      gateway.admission.release(next);
+      gateway.admission.release(native.id);
+      peer.ws.close();
+    }
+  });
+
+  it('rejects stale immediate, edit, interjection, send-now and scheduled requests', async () => {
+    const { secret, sessionId, put, plan } = await setup();
+    const peer = await client(secret);
+    try {
+      await peer.next((f) => f.kind === 'cf_hello');
+      expect((await put(1)).status).toBe(200);
+      for (const type of ['chat.send', 'chat.edit-send', 'cf.interject', 'cf.sendNow']) {
+        peer.ws.send(JSON.stringify({ type, sessionId, content: 'stale', clientMessageId: type, options: { folderRevision: 1 } }));
+        const error = await peer.next((f) => f.clientMessageId === type && f.kind === 'protocol_error');
+        expect(error.code).toBe('FOLDER_REVISION_CONFLICT');
+      }
+      expect((await plan(1)).body.error.code).toBe('FOLDER_REVISION_CONFLICT');
+      peer.ws.send(JSON.stringify({ type: 'cf.interject', sessionId, content: 'current', clientMessageId: 'fallback', options: { folderRevision: 2 } }));
+      expect((await peer.next((f) => f.kind === 'cf_interject_fallback')).options).toEqual({ folderRevision: 2 });
+      expect(runEvents.has(sessionId)).toBe(false);
+    } finally { peer.ws.close(); }
+  });
+
+  it('locks new work while inspecting old plans, rechecks authority, and fails closed on a bad upstream response', async () => {
+    const { secret, sessionId, id, path, plan, put } = await setup();
+    const peer = await client(secret);
+    let resume!: () => void;
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    const blocked = new Promise<void>((resolve) => { resume = resolve; });
+    try {
+      await peer.next((f) => f.kind === 'cf_hello');
+      beforeLegacyList = async () => { started(); await blocked; };
+      const changing = put(1);
+      await entered;
+      expect((await plan()).body.error.code).toBe('FOLDER_BUSY');
+      peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, clientMessageId: 'race', content: 'during check' }));
+      await peer.next((f) => f.code === 'FOLDER_BUSY');
+      gateway.state.update(id, { policy: { host: false, native: false, codexWorkspaceOnly: false, files: false } });
+      resume();
+      expect((await changing).status).toBe(403);
+      gateway.state.update(id, { policy: { host: true, native: false, codexWorkspaceOnly: false, files: false } });
+      beforeLegacyList = undefined;
+      unavailableLegacyList = true;
+      expect((await put(1)).body.error.code).toBe('FOLDER_CHECK_FAILED');
+      unavailableLegacyList = false;
+      expect(gateway.state.folderOf(id, path)).toBe('C:\\old');
+      expect((await put(1)).status).toBe(200);
+    } finally {
+      resume();
+      beforeLegacyList = undefined;
+      unavailableLegacyList = false;
+      peer.ws.close();
+    }
+  });
+
+  it('allows precise cancellation after the session is archived and the gateway restarts', async () => {
+    const { secret, id, sessionId, projectId, path, folder, schedule, when } = await setup();
+    const stateDir = mkdtempSync(join(tmpdir(), 'cfgw-plan-restart-'));
+    const config = { ...gateway.config, stateDir };
+    const first = new Gateway(config);
+    first.state.issue(digestOf(secret));
+    first.state.assignProject(id, path);
+    first.state.setFolder(id, path, 'C:\\original', 0);
+    const plan = first.schedules.create(first.state.byId(id), {
+      sessionId, projectPath: path, projectId, folderRevision: 1, content: '归档前的任务',
+      provider: 'claude', scheduledFor: when, mobile: false,
+    }, {});
+    first.stop();
+    sessions.delete(sessionId); // 重启后 CloudCLI 查询该会话返回 404
+    const restarted = new Gateway(config);
+    const http = createServer((req, res) => {
+      void restarted.route(req, res).catch((error) => { res.writeHead(error.status ?? 500); res.end(); });
+    });
+    await new Promise<void>((done) => http.listen(0, '127.0.0.1', done));
+    const request = (url: string, method = 'GET', body?: object) => fetch('http://127.0.0.1:' + (http.address() as { port: number }).port + url, {
+      method, headers: { authorization: 'Bearer ' + secret, 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+    });
+    try {
+      expect(await restarted.ownership.sessionPath(sessionId)).toBeNull();
+      expect(await (await request('/v1/scheduled')).json()).toMatchObject({ scheduled: [{ id: plan.id, projectId }] });
+      const edit = () => request(folder, 'PUT', { expectedRevision: 1, folder: 'D:\\new' });
+      expect((await edit()).status).toBe(409);
+      expect((await request('/v1/sessions/invalid-session/scheduled/' + plan.id, 'DELETE')).status).toBe(404);
+      expect((await request(schedule + '/' + plan.id, 'DELETE')).status).toBe(200);
+      expect((await edit()).status).toBe(200);
+      expect(restarted.schedules.list(id)).toHaveLength(0);
+    } finally {
+      http.close();
+      restarted.stop();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('broadcasts schedule changes, dispatches on a gateway socket and retains explicit upstream failures', async () => {
+    const { secret, sessionId, id, plan, put, schedule } = await setup();
+    gateway.state.setHost(id, { username: 'me', hostname: 'MOCK-PC', hostKey: 'fixture' });
+    const peer = await client(secret, true);
+    const event = (f: Frame) => f.kind === 'scheduled_messages_changed' && f.sessionId === sessionId;
+    try {
+      await peer.next((f) => f.kind === 'cf_hello');
+      const first = (await plan()).body.scheduled;
+      await peer.next(event);
+      expect((await put(1)).body.error.blockers).toMatchObject([{ kind: 'scheduled', sessionId, scheduleId: first.id }]);
+      peer.frames.length = 0;
+      expect((await api(secret, 'DELETE', schedule + '/' + first.id)).status).toBe(200);
+      await peer.next(event);
+      await plan(1, '定时回连');
+      await gateway.schedules.runDue(Date.now() + 60_000);
+      expect(receivedSchedule.get(sessionId)).toMatchObject({ options: { model: 'opus' }, content: expect.stringContaining('C:\\old') });
+      expect(gateway.schedules.list(id)).toHaveLength(0);
+      busyElsewhere.add(sessionId);
+      const rejected = (await plan()).body.scheduled;
+      await gateway.schedules.runDue(Date.now() + 60_000);
+      const list = (await api(secret, 'GET', schedule)).body.scheduled;
+      expect(list).toMatchObject([{ id: rejected.id, status: 'failed', failureReason: expect.stringContaining('上游拒绝') }]);
+      expect((await api(secret, 'DELETE', schedule + '/' + rejected.id)).status).toBe(200);
+      expect((await put(1)).status).toBe(200);
+    } finally {
+      busyElsewhere.delete(sessionId);
+      peer.ws.close();
     }
   });
 });

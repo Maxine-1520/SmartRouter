@@ -2,7 +2,7 @@ import { codexContextError, hasCodexContext } from '../../../packages/core/src/c
 import WebSocket from 'ws';
 import type { UploadStore } from './uploads.js';
 import { poolOf, type Admission, type Job, type QueueInfo } from './admission.js';
-import type { CloudCli } from './cloudcli.js';
+import { UpstreamError, type CloudCli } from './cloudcli.js';
 import { guidanceFor, projectInput, hostGuidance, serverGuidance, stripGuidance, validHostUser, type HostSsh } from './hostssh.js';
 import type { Interjections } from './interject.js';
 import type { StopGuard } from './stopguard.js';
@@ -38,6 +38,7 @@ export interface ChatContext {
   busy?(sessionId: string): boolean;
   isForking?(sessionId: string): boolean;
   isChanging?(sessionId: string): boolean;
+  isBinding?(projectPath: string): boolean;
   /** 当前缓存的额度：客户端连上时先推一次 */
   quota?(): unknown;
   /** 停止单个后台任务后的复查时间（毫秒），测试时缩短 */
@@ -74,7 +75,9 @@ export class ChatHub {
   /** 已没有在线客户端的 Key → 到期后停止它的任务 */
   private readonly offlineTimers = new Map<string, NodeJS.Timeout>();
   /** 每个会话最近一次发送的选项（模型、推理强度、权限模式），插话改作下一条消息时沿用 */
-  readonly lastOptions = new Map<string, Frame>();
+  readonly lastOptions = new Map<string, { keyId: string; options: Frame }>();
+  /** 立即发送正在等旧轮次停止，还没有进入 admission。 */
+  readonly waitingToSend = new Map<symbol, string>();
   /** 每个会话最近派发的消息 ID：CloudCLI 以"已有一轮在运行"拒绝时据此告诉客户端是哪一条没发出去 */
   readonly lastDispatch = new Map<string, { clientMessageId: string; at: number }>();
   /** 正在复查的"停止后台任务"（会话 + 任务） */
@@ -405,7 +408,7 @@ export class ChatHub {
   }
 
   /** 派发连接：断开后下次需要时重建。 */
-  async dispatchViaGateway(frame: Frame): Promise<void> {
+  async gatewaySender(): Promise<(frame: Frame, confirm?: boolean) => Promise<void>> {
     if (!this.dispatcher) {
       this.dispatcher = this.ctx.cloud.openSocket().then((socket) => {
         socket.on('message', (raw) => {
@@ -422,12 +425,47 @@ export class ChatHub {
       this.dispatcher.catch(() => (this.dispatcher = undefined));
     }
     const socket = await this.dispatcher;
-    socket.send(JSON.stringify(frame));
+    return (frame, confirm = false) => new Promise<void>((resolve, reject) => {
+      let timeout: NodeJS.Timeout | undefined;
+      const finish = (error?: Error | null) => {
+        clearTimeout(timeout);
+        socket.off('message', observe);
+        socket.off('close', closed);
+        if (error) reject(error);
+        else resolve();
+      };
+      const closed = () => finish(new Error('派发连接中断'));
+      const observe = (raw: WebSocket.RawData) => {
+        let event: Frame;
+        try { event = JSON.parse(String(raw)); } catch { return; }
+        if (event?.sessionId !== frame.sessionId) return;
+        if (event.kind === 'protocol_error') {
+          return finish(new UpstreamError(409, '上游拒绝了本次派发，请检查会话状态后重新安排', 'SCHEDULE_REJECTED'));
+        }
+        if (event.kind === 'complete' || (typeof event.seq === 'number' && event.kind !== 'chat_subscribed' && event.kind !== 'session_upserted')) finish();
+      };
+      if (confirm) {
+        // socket 写入成功不代表 CloudCLI 已接受，等待该会话首个运行事件或明确拒绝。
+        socket.on('message', observe);
+        socket.once('close', closed);
+        timeout = setTimeout(() => finish(new Error('等待派发确认超时')), 30_000);
+        timeout.unref();
+      }
+      try {
+        socket.send(JSON.stringify(frame), (error) => { if (error || !confirm) finish(error); });
+      } catch (err) { finish(err as Error); }
+    });
+  }
+
+  async dispatchViaGateway(frame: Frame, check?: () => boolean): Promise<void> {
+    const send = await this.gatewaySender();
+    if (!check || check()) await send(frame);
   }
 
   closeAll() {
     for (const t of this.offlineTimers.values()) clearTimeout(t);
     this.offlineTimers.clear();
+    void this.dispatcher?.then((socket) => socket.close(), () => undefined);
     for (const b of this.bridges) b.close(1001, 'gateway shutting down');
   }
 }
@@ -701,15 +739,23 @@ class Bridge implements TunnelPeer {
       return;
     }
 
-    // 发消息、立即发送、插话：这把 Key 要开通了这个对话的类型（管理端可随时调整，每次都按最新设置判断）
-    if (type === 'chat.send' || type === 'chat.edit-send' || type === 'cf.sendNow' || type === 'cf.interject') {
-      const current = ctx.state.byDigest(this.key.digest);
-      const denied = current && providerDenied(current, poolOf(await ctx.ownership.sessionProvider(sessionId)));
+    const projectPath = await ctx.ownership.sessionPath(sessionId);
+    const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
+    const currentKey = ctx.state.byDigest(this.key.digest);
+    if (!projectPath || !currentKey?.projects.includes(projectPath)) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
+    const rawOptions = (frame.options ?? {}) as Frame;
+    // 旧客户端省略版本时在入队前取快照。原生线程只操作 VPS，不依赖电脑目录。
+    const folderRevision = native ? undefined : ctx.state.folderRevision(this.key.id, projectPath);
+    if (type !== 'chat.stop-task') {
+      const denied = providerDenied(currentKey, provider);
       if (denied) return this.reject(frame, 'PROVIDER_DENIED', denied);
+      if (!native && ctx.isBinding?.(projectPath)) return this.reject(frame, 'FOLDER_BUSY', '正在修改项目绑定，请核对后重新发送');
+      if (!native && rawOptions.folderRevision !== undefined && rawOptions.folderRevision !== folderRevision) {
+        return this.reject(frame, 'FOLDER_REVISION_CONFLICT', '本机目录绑定已变化，请刷新项目并确认后重新发送');
+      }
     }
 
     // 原生完全放行单独授权，不继承旧客户端、兼容会话或上次发送的 permissionMode。
-    const rawOptions = (frame.options ?? {}) as Frame;
     if (hasCodexContext(rawOptions)) {
       const error = native ? codexContextError(rawOptions) : '仅原生 Codex 支持自定义上下文';
       if (error) return this.reject(frame, 'INVALID_OPTIONS', error);
@@ -729,13 +775,17 @@ class Bridge implements TunnelPeer {
       recent.add('now:' + clientMessageId);
       this.send({ kind: 'cf_sendnow_stopping', sessionId, clientMessageId });
       // 等待停下可能要几秒：放到后台，不挡住这条连接上的其他消息（心跳、停止、审批答复）
+      const waiting = Symbol();
+      if (!native) this.hub.waitingToSend.set(waiting, sessionId);
       void this.hub.stopAndWait(sessionId, this.key.id).then((stopped) => {
         if (!stopped) return this.reject({ ...frame, clientMessageId }, 'STOP_FAILED', '没能停下正在运行的任务，这条消息没有发送');
         // 停下了：作为普通消息排进这条连接的处理队列（照常排队、附本机说明、按消息 ID 去重）
         this.inbound = this.inbound
-          .then(() => this.handleInbound(JSON.stringify({ ...frame, type: 'chat.send', clientMessageId })))
+          .then(() => this.handleInbound(JSON.stringify({ ...frame, type: 'chat.send', clientMessageId, options: { ...rawOptions, folderRevision } })))
           .catch((error) => this.send({ kind: 'protocol_error', code: 'GATEWAY_ERROR', error: (error as Error).message, sessionId: null }));
-      });
+        return this.inbound;
+      }).catch(() => this.reject(frame, 'STOP_FAILED', '无法确认上轮状态，未发送'))
+        .finally(() => this.hub.waitingToSend.delete(waiting));
       return;
     }
 
@@ -755,17 +805,31 @@ class Bridge implements TunnelPeer {
         });
         return;
       }
+      // 只复用同 Key、同绑定版本的选项。即使没有历史选项，多设备代发也必须沿用插话时的版本。
+      const last = this.hub.lastOptions.get(sessionId);
+      const options = last?.keyId === currentKey.id && last.options.folderRevision === folderRevision
+        ? last.options : { folderRevision };
       // 真的空闲了（没有在跑的一轮，也没有后台任务）：直接请客户端作为普通消息发出。
       // 只剩后台任务时仍按插话处理：等后台任务结束、Claude 接着工作时送到，不会打断它们。
       if (!(ctx.busy ? ctx.busy(sessionId) : ctx.admission.isActive(sessionId))) {
-        return this.send({ kind: 'cf_interject_fallback', sessionId, clientMessageIds: [clientMessageId], content, options: this.hub.lastOptions.get(sessionId) ?? null });
+        return this.send({ kind: 'cf_interject_fallback', sessionId, clientMessageIds: [clientMessageId], content, options });
       }
       // Antigravity：这一轮进行中直接再发一条，agy 在当前步骤之后看到它并接着做
       if (ctx.agy?.has(sessionId)) {
         if (ctx.agy.steer(sessionId, content, clientMessageId)) return this.hub.notifyAll(this.key.id, { kind: 'cf_interject_delivered', sessionId, clientMessageIds: [clientMessageId], items: [{ id: clientMessageId, clientMessageId, text: content }] });
-        return this.send({ kind: 'cf_interject_fallback', sessionId, clientMessageIds: [clientMessageId], content, options: this.hub.lastOptions.get(sessionId) ?? null });
+        return this.send({ kind: 'cf_interject_fallback', sessionId, clientMessageIds: [clientMessageId], content, options });
       }
-      await ctx.interjections.submit(this.key.id, sessionId, content, clientMessageId);
+      const waiting = Symbol();
+      this.hub.waitingToSend.set(waiting, sessionId);
+      const hostAllowed = policyOf(currentKey).host;
+      const valid = () => ctx.state.byDigest(currentKey.digest) === currentKey && currentKey.projects.includes(projectPath) &&
+        !providerDenied(currentKey, provider) && !policyOf(currentKey).nativeOnly && policyOf(currentKey).host === hostAllowed &&
+        ctx.state.folderRevision(currentKey.id, projectPath) === folderRevision;
+      try {
+        if (!await ctx.interjections.submit(currentKey.id, sessionId, content, clientMessageId, { options, valid })) {
+          return this.reject(frame, 'ACCESS_CHANGED', '项目权限或目录已变化，请检查后重新发送插话');
+        }
+      } finally { this.hub.waitingToSend.delete(waiting); }
       return;
     }
     if (type === 'chat.stop-task') {
@@ -783,11 +847,9 @@ class Bridge implements TunnelPeer {
     if (clientMessageId) recent.add(clientMessageId);
 
     // 电脑上的项目必须先绑定本机文件夹（手机不需要）；说明有变化（或编辑重发）时附在这条消息后面
-    const projectPath = await ctx.ownership.sessionPath(sessionId);
-    const folder = projectPath ? ctx.state.folderOf(this.key.id, projectPath) : undefined;
+    const folder = ctx.state.folderOf(this.key.id, projectPath);
     if (!native && !folder && !this.mobile && policyOf(this.key).host) return this.reject({ ...frame, clientMessageId }, 'FOLDER_REQUIRED', '请先为这个项目选择本机文件夹');
-    const provider = poolOf(await ctx.ownership.sessionProvider(sessionId));
-    const policy = policyOf(this.key);
+    const policy = policyOf(currentKey);
     const host = !native && policy.host && !(provider === 'codex' && policy.codexWorkspaceOnly) ? this.key.host : undefined;
     let content = typeof frame.content === 'string' ? frame.content : '';
     const original = content;
@@ -812,7 +874,7 @@ class Bridge implements TunnelPeer {
       }
       const template = sessionTemplate(this.key, sessionId);
       guidance = guidanceFor(template, guidance, projectPath ?? '', local);
-      if (template) signature = 'custom';
+      signature = [this.key.id, folderRevision, template ? 'custom' : signature].join('|');
       if (template || type === 'chat.edit-send' || ctx.state.contextOf(sessionId) !== signature) content = `${content}\n\n${guidance}`;
       else signature = undefined;
       if (projectPath) content = projectInput(content, this.key.projectPrompts?.[projectPath]);
@@ -826,7 +888,7 @@ class Bridge implements TunnelPeer {
     const outbound: Frame = { ...frame, content, options };
     {
       const { images: _i, files: _f, attachments: _a, ...remembered } = options;
-      this.hub.lastOptions.set(sessionId, remembered);
+      if (!native) this.hub.lastOptions.set(sessionId, { keyId: currentKey.id, options: { ...remembered, folderRevision } });
     }
     delete outbound.clientMessageId;
 
@@ -838,6 +900,15 @@ class Bridge implements TunnelPeer {
     this.hub.forgetReturned(keyId, sessionId);
     const list = (kind: 'image' | 'file', value: unknown) => (Array.isArray(value) ? (value as Frame[]) : []).map((d) => ({ path: d.path, name: d.name, size: d.size, mimeType: d.mimeType, kind }));
     const attachments = [...list('image', options.images), ...list('file', options.files), ...list('file', options.attachments)];
+    const access = () => {
+      const current = ctx.state.byDigest(this.key.digest);
+      if (!current?.projects.includes(projectPath) || providerDenied(current, provider) ||
+          (full && !nativeFullAllowed(policyOf(current))) || (!native && policyOf(current).nativeOnly) ||
+          (native && (!policyOf(current).native || native.archived || !!policy.restrictReads !== !!policyOf(current).restrictReads)) ||
+          (!native && (policy.host !== policyOf(current).host || folderRevision !== ctx.state.folderRevision(keyId, projectPath))) ||
+          (host && ((provider === 'codex' && policyOf(current).codexWorkspaceOnly) || host !== current.host))) return;
+      return current;
+    };
     let waited = false;
     const job: Job = {
       keyId, nativeFullAccess: full === true,
@@ -849,12 +920,8 @@ class Bridge implements TunnelPeer {
         // 排过队的：同一把 Key 打开着这个对话的其他设备（或重连后的新连接）也要去掉排队提示
         if (waited) this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_dispatched', sessionId, clientMessageId });
         // 消息可能已经排队很久。实际派发前重新校验，不能携带已经失效的本机说明或权限。
-        const current = ctx.state.byDigest(this.key.digest);
-        if (!current || !projectPath || !current.projects.includes(projectPath) || providerDenied(current, provider) ||
-            (full && !nativeFullAllowed(policyOf(current))) || (!native && policyOf(current).nativeOnly) ||
-            (native && (!policyOf(current).native || native.archived || !!policy.restrictReads !== !!policyOf(current).restrictReads)) ||
-            (host && (!policyOf(current).host || (provider === 'codex' && policyOf(current).codexWorkspaceOnly))) ||
-            (host && (folder !== ctx.state.folderOf(keyId, projectPath) || host !== current.host))) {
+        const current = access();
+        if (!current) {
           queueMicrotask(() => ctx.admission.release(sessionId));
           return this.reject(frame, 'ACCESS_CHANGED', '项目归属或权限已变更，请检查后重新发送');
         }
@@ -895,7 +962,14 @@ class Bridge implements TunnelPeer {
         this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_user_message', sessionId, clientMessageId, content: original, attachments }, this);
         if (clientMessageId) this.hub.lastDispatch.set(sessionId, { clientMessageId, at: Date.now() });
         if (target) target.forward(outbound);
-        else void this.hub.dispatchViaGateway(outbound).catch((error) => ctx.log(`派发失败 ${sessionId}: ${(error as Error).message}`));
+        else void this.hub.dispatchViaGateway(outbound, () => {
+          if (access()) return true;
+          ctx.admission.release(sessionId);
+          return false;
+        }).catch((error) => {
+          ctx.admission.release(sessionId);
+          ctx.log('派发失败 ' + sessionId + ': ' + (error as Error).message);
+        });
         (target ?? this).send({ kind: 'cf_dispatched', sessionId, clientMessageId });
       },
       notify: (info) => this.hub.notifyWatchers(keyId, sessionId, this.hub.queuedFrame(job, info)),
