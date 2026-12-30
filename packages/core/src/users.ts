@@ -20,6 +20,7 @@ export interface GatewayUser {
     engines?: Array<'native' | 'codex' | 'claude' | 'agy'>;
     uid?: number;
     codexContext?: true;
+    claudeCompact?: true;
   };
 }
 export interface GatewayUsers { revision: number; users: GatewayUser[] }

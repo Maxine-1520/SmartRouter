@@ -78,13 +78,34 @@ describe('上下文策略 · 同一套规则供网关、管理和工作台解释
     expect(e).toMatchObject({ windowSource: 'Key · 模型', compactSource: 'Key · 通用' });
     expect(() => resolveContext(e, { modelContextWindow: 99999 })).toThrow('90%');
   });
+  it('只接受已核验的 Claude 自动压缩窗口，旧版非法配置可读、禁止派发', () => {
+    const p = config();
+    const supported = { claudeCompact: true } as const;
+    const rule = { engine: 'claude' as const, model: '*', defaultCompact: 180000 };
+    p.server.push(rule);
+    p.keys[a]!.push({ engine: 'claude', model: '*', allowWindow: true, allowCompact: true });
+    const selected = (id = a, name = 'sonnet[1m]') => effectiveContext(p, id, 'claude', name, undefined, supported);
+    expect(selected()).toMatchObject({ canWindow: false, windowSupported: false, canCompact: true, compactSupported: true });
+    expect(resolveContext(selected(), {})).toEqual({ modelAutoCompactTokenLimit: 180000 });
+    expect(resolveContext(selected(), { modelAutoCompactTokenLimit: 100000 })).toEqual({ modelAutoCompactTokenLimit: 100000 });
+    expect(() => resolveContext(selected(), { modelContextWindow: 180000 })).toThrow('不支持');
+    expect(() => resolveContext(selected(b), { modelAutoCompactTokenLimit: 180000 })).toThrow('未授权');
+    expect(() => resolveContext(selected(a, ''), {})).toThrow('选择');
+    expect(() => resolveContext(selected(), { modelAutoCompactTokenLimit: 99999 })).toThrow('100,000');
+    expect(effectiveContext(p, a, 'claude', 'sonnet', undefined, { codexContext: true }).reason).toContain('不支持');
+    expect(effectiveContext({ ...p, enabled: false }, a, 'claude', 'sonnet', undefined, supported).canCompact).toBe(false);
+    rule.defaultCompact = 99999;
+    expect(() => validateContextPolicy(p)).toThrow('100,000');
+    expect(validateContextPolicy(p, 'stored').server.at(-1)?.defaultCompact).toBe(99999);
+    expect(() => resolveContext(selected(), {})).toThrow('100,000');
+  });
   it('兼容引擎无法执行的强制参数拒绝，Antigravity 只授予压缩权限', () => {
     for (const engine of ['claude', 'codex', 'agy'] as const) {
       const p = config();
       p.server.push({ engine, model: '*', maxWindow: 1 });
       expect(() => resolveContext(effectiveContext(p, a, engine), {})).toThrow('不支持该限制');
       p.server.pop();
-      p.server.push({ engine, model: '*', defaultCompact: 88000 });
+      p.server.push({ engine, model: '*', defaultCompact: engine === 'claude' ? 100000 : 88000 });
       p.keys[a]!.push({ engine, model: '*', allowCompact: true, allowWindow: true });
       const e = effectiveContext(validateContextPolicy(p), a, engine, 'one');
       expect(effectiveContext(p, a, engine).reason).toBeTruthy();

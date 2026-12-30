@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWrite, newSecret } from './state.js';
 import { projectRoot, type ExecutionProfile } from './execution-profile.js';
-import { codexBootstrap, verifiedCodexAdapter, type CodexAdapter } from './cloud-context.js';
+import { contextBootstrap, verifiedClaudeAdapter, verifiedCodexAdapter, type ContextAdapter } from './cloud-context.js';
 import { unixFetch } from './unix-http.js';
 import { CloudCli, type CloudCliOptions } from './cloudcli.js';
 
@@ -13,8 +13,8 @@ import { CloudCli, type CloudCliOptions } from './cloudcli.js';
  * 在该子进程加载入口前，把这一次监听改到私有目录。版本或调用约定变化时拒绝启动。
  * 不写入 node_modules，不通过 NODE_OPTIONS 影响模型和工具进程。
  */
-export function socketBootstrap(socket: string, adapter?: CodexAdapter) {
-  const script = (adapter ? codexBootstrap(adapter) : 'function finishAdapter() {}\n') + `import { Server } from 'node:net';
+export function socketBootstrap(socket: string, codex?: ContextAdapter, claude?: ContextAdapter) {
+  const script = contextBootstrap(codex, claude) + `import { Server } from 'node:net';
     const original = Server.prototype.listen;
     let bound = false;
     Server.prototype.listen = function(port, host, callback) {
@@ -63,10 +63,13 @@ export async function startPrivateCloud(p: ExecutionProfile, onExit: () => void)
     if (!lstatSync(socket).isSocket()) throw Error('CloudCLI 套接字路径已占用');
     unlinkSync(socket);
   }
-  const adapter = verifiedCodexAdapter(p);
-  const child = spawn(process.execPath, ['--import', socketBootstrap(socket, adapter), p.cloudcliEntry], {
+  const codex = verifiedCodexAdapter(p);
+  const claude = await verifiedClaudeAdapter(p);
+  const child = spawn(process.execPath, ['--import', socketBootstrap(socket, codex, claude), p.cloudcliEntry], {
     cwd: home, stdio: 'ignore', env: {
       ...process.env, PATH: [dirname(process.execPath), process.env.PATH].join(':'),
+      // 独立服务使用本机 Linux 文件系统。CloudCLI 默认轮询相隔 6 秒，新会话会短暂显示空历史。
+      CHOKIDAR_USEPOLLING: 'false',
       NODE_ENV: 'production', HOST: '127.0.0.1', SERVER_PORT: '3001',
       WORKSPACES_ROOT: projectRoot(p), DATABASE_PATH: join(state,'cloud.db'), ...(p.engines.includes('claude') && { CLAUDE_CLI_PATH: p.claudeBin }),
     },
@@ -81,7 +84,10 @@ export async function startPrivateCloud(p: ExecutionProfile, onExit: () => void)
     const stat = lstatSync(socket);
     if (failed || !stat.isSocket() || stat.uid !== p.uid || stat.mode & 0o077) throw Error('用户私有 CloudCLI 无法启动');
     const options = await localLogin(state, socket);
-    return { options, stop, codexContext: !!adapter };
+    return { options, stop, cloudContext: {
+      ...(codex && { codexContext: true as const }),
+      ...(claude && { claudeCompact: true as const }),
+    } };
   } catch (error) {
     stop();
     throw error;

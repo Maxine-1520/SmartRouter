@@ -1,6 +1,9 @@
 import { codexContextError, type CodexContextOptions } from './codexContext.js';
 
 export type ContextEngine = 'native' | 'codex' | 'claude' | 'agy';
+/** 仅由已核验的执行服务提供，不从策略文件或客户端请求读入。 */
+export type CloudContextSupport = Readonly<{ codexContext?: true; claudeCompact?: true }>;
+export const CLAUDE_MIN_COMPACT = 100_000;
 export interface ContextRule {
   engine: ContextEngine;
   model: string;
@@ -101,6 +104,9 @@ function settings(layers: Layer[], knownLimit?: number) {
 }
 
 function conflict(engine: ContextEngine, s: ReturnType<typeof settings>, mode: 'write' | 'stored' = 'write') {
+  if (mode === 'write' && engine === 'claude' && s.defaultCompact && s.defaultCompact < CLAUDE_MIN_COMPACT) {
+    return 'Claude 自动压缩窗口至少为 100,000 token';
+  }
   if (s.maxWindow && s.defaultWindow && s.defaultWindow > s.maxWindow) return '默认窗口超过有效上限 ' + s.maxWindow;
   // 旧网关只保存兼容 Codex 数值而不执行。允许读出历史组合供管理员修订，派发和新写入仍严格校验。
   if ((engine === 'native' || (engine === 'codex' && mode !== 'stored')) && s.defaultCompact && (s.defaultWindow || s.modelLimit)) {
@@ -141,7 +147,7 @@ export function validateContextPolicy(input: unknown, mode: 'write' | 'stored' =
   return { enabled: p.enabled, revision: p.revision, keys, server };
 }
 
-export function effectiveContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model = '', knownLimit?: number, cloudCodexContext = false): EffectiveContext {
+export function effectiveContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model = '', knownLimit?: number, support: CloudContextSupport = {}): EffectiveContext {
   const name = model.toLowerCase();
   const server = indexRules(policy.enabled ? policy.server : [], engine);
   const key = indexRules((policy.enabled && Object.hasOwn(policy.keys, keyId)) ? policy.keys[keyId]! : [], engine);
@@ -149,8 +155,8 @@ export function effectiveContext(policy: ContextPolicy, keyId: string, engine: C
     Object.values(policy.keys).some(rules => rules.some(r => r.engine === engine)));
   const layers = [key.get(name), key.get('*'), server.get(name), server.get('*')];
   const s = settings(layers, knownLimit);
-  const windowSupported = engine === 'native' || (engine === 'codex' && cloudCodexContext);
-  const compactSupported = windowSupported || engine === 'agy';
+  const windowSupported = engine === 'native' || (engine === 'codex' && support.codexContext === true);
+  const compactSupported = windowSupported || engine === 'agy' || (engine === 'claude' && support.claudeCompact === true);
   const allowed = (field: 'allowWindow' | 'allowCompact') => managed
     ? (layers[0]?.[field] ?? layers[1]?.[field] ?? false) : engine === 'native';
   let reason: string | undefined;
@@ -182,6 +188,10 @@ export function resolveContext(e: EffectiveContext, raw: Requested): CodexContex
   if (c !== undefined && !positive(c)) throw Error('自动压缩阈值须为正安全整数');
   const window = w ?? e.defaultWindow;
   const limit = c ?? e.defaultCompact;
+  if (e.engine === 'claude' && limit) {
+    if (limit < CLAUDE_MIN_COMPACT) throw Error('Claude 自动压缩窗口至少为 100,000 token');
+    if (!e.model) throw Error('请先选择要设置自动压缩窗口的模型');
+  }
   if (window && e.maxWindow && window > e.maxWindow) throw Error('上下文窗口允许范围为 1 至 ' + e.maxWindow);
   if (e.engine === 'native' || (e.engine === 'codex' && e.windowSupported)) {
     const error = codexContextError({ model: e.model, modelContextWindow: window ?? (limit ? e.modelLimit : undefined), modelAutoCompactTokenLimit: limit });

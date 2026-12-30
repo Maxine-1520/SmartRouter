@@ -115,21 +115,22 @@ export function cloudCodexPaths(entry: string, arch: string = process.arch) {
   ] };
 }
 
+export function trustedFile(path: string) {
+  const file = protectedPath(path);
+  if (!file.isFile() || file.uid !== 0 || file.mode & 0o022) throw unavailable();
+  return file;
+}
+
 function checkCloudInstallation(p: ExecutionProfile) {
-  const trusted = (path: string) => {
-    const file = protectedPath(path);
-    if (!file.isFile() || file.uid !== 0 || file.mode & 0o022) throw unavailable();
-    return file;
-  };
   const manifest = resolve(dirname(p.cloudcliEntry), '..', '..', 'package.json');
-  if (trusted(manifest).size > 256 * 1024) throw unavailable();
+  if (trustedFile(manifest).size > 256 * 1024) throw unavailable();
   const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
   if (pkg.name !== '@cloudcli-ai/cloudcli' || pkg.version !== '1.37.7') throw unavailable();
   if (!p.engines.includes('codex')) return;
   const { executable, metadata } = cloudCodexPaths(p.cloudcliEntry);
-  for (const path of metadata) trusted(path);
-  const cli = trusted(p.codexBin!);
-  const runtime = trusted(executable);
+  for (const path of metadata) trustedFile(path);
+  const cli = trustedFile(p.codexBin!);
+  const runtime = trustedFile(executable);
   if (cli.dev !== runtime.dev || cli.ino !== runtime.ino || !(cli.mode & 0o001)) throw unavailable();
 }
 

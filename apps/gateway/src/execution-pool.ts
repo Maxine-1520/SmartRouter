@@ -1,3 +1,4 @@
+import type { CloudContextSupport } from '../../../packages/core/src/context-policy.js';
 import type { GatewayConfig } from './server.js';
 import { basename, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -35,7 +36,7 @@ class WorkerLink {
   private pending: Promise<void>;
   private grant: Grant;
   online = false;
-  codexContext = false;
+  cloudContext: CloudContextSupport = {};
 
   constructor(readonly profile: ExecutionProfile, private readonly ctx: Controller, private readonly retired: () => void) {
     const { state, admission } = ctx;
@@ -88,12 +89,20 @@ class WorkerLink {
       if (this.closed || !this.peer) throw unavailable();
       const reply = await this.peer.call(initial ? 'start' : 'grant', { grant, lease: this.lease, version: GATEWAY_VERSION, rollback: this.ctx.rollback },
         initial ? 60_000 : 15_000);
-      const codexContext = !!reply && typeof reply === 'object' && 'fingerprint' in reply &&
-        reply.fingerprint === grant.fingerprint && 'codexContext' in reply && reply.codexContext === true &&
-        this.profile.engines.includes('codex');
-      if (!codexContext && reply !== grant.fingerprint) throw unavailable();
+      const support: { codexContext?: true; claudeCompact?: true } = {};
+      if (reply !== grant.fingerprint) {
+        if (!reply || typeof reply !== 'object' || !('fingerprint' in reply) || reply.fingerprint !== grant.fingerprint)
+          throw unavailable();
+        for (const [key, value] of Object.entries(reply)) {
+          if (key === 'fingerprint') continue;
+          if (key === 'codexContext' && value === true && this.profile.engines.includes('codex')) support.codexContext = true;
+          else if (key === 'claudeCompact' && value === true && this.profile.engines.includes('claude')) support.claudeCompact = true;
+          else throw unavailable();
+        }
+        if (!Object.keys(support).length) throw unavailable();
+      }
       if (this.pending === sending && !this.closed) {
-        this.codexContext = codexContext;
+        this.cloudContext = support;
         this.online = true;
       }
     });
@@ -184,7 +193,7 @@ export class ExecutionPool {
       const link = this.links.get(user.id);
       const online = link?.online && workerFingerprint(link.profile) === workerFingerprint(profile);
       return { state: online ? 'online' : 'offline', engines: [...profile.engines], uid: profile.uid,
-        ...(online && link.codexContext && { codexContext: true }) };
+        ...(online && link.cloudContext) };
     } catch { return { state: 'pending' }; }
   }
 

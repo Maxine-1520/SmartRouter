@@ -227,7 +227,7 @@ export class ScheduledQueue {
             const guidance = guidanceFor(sessionTemplate(key, sessionId), fallback, projectPath, local);
             content = projectInput(content + '\n\n' + guidance, key.projectPrompts?.[projectPath]);
           }
-          const latest = provider === 'codex' && state.cloudCodexContext && initial.model
+          const latest = provider === 'codex' && state.cloudContext?.codexContext && initial.model
             ? this.ctx.knownModelLimit?.(initial.model, key) ?? knownLimit : knownLimit;
           const context = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: initial.contextRevision }, latest);
           const options = applyCloudContext(state, sessionOptions(key, provider, plan.options), context);

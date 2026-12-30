@@ -14,7 +14,7 @@ import { CpuTamer } from './cputame.js';
 import { ChatHub } from './chat.js';
 import { ScheduledQueue, type ScheduledMessage } from './scheduled.js';
 import { ContextViolation, effectiveFor, modelName } from './run-context.js';
-import { validateContextPolicy } from '../../../packages/core/src/context-policy.js';
+import { validateContextPolicy, type CloudContextSupport } from '../../../packages/core/src/context-policy.js';
 import { ProjectSessions } from './project-sessions.js';
 import { ProjectFolders, folderBusy, folderConflict } from './project-folders.js';
 import { stripGuidance } from './hostssh.js';
@@ -109,7 +109,7 @@ export interface GatewayConfig {
 }
 
 export interface ExecutionRuntime {
-  cloudCodexContext?: boolean;
+  cloudContext?: CloudContextSupport;
   profile: ExecutionProfile;
   admission: Admission;
   register(key: KeyRecord, path: string): Promise<void>;
@@ -332,7 +332,7 @@ export class Gateway {
   }
 
   async cloudModelLimit(key: KeyRecord, provider: Pool, options: unknown) {
-    if (provider !== 'codex' || !this.state.cloudCodexContext) return;
+    if (provider !== 'codex' || !this.state.cloudContext.codexContext) return;
     const model = modelName(provider, (options as { model?: unknown } | null)?.model);
     if (!model) return;
     await this.loadNativeModels(key);
@@ -408,6 +408,8 @@ export class Gateway {
 
   /** Claude Code 用户设置里的 autoCompactWindow（没有设置时为空），缓存 30 秒 */
   compactWindow(): number | undefined {
+    // 已核验的 Claude 环境可逐轮覆盖设置。无法从历史恢复每一轮的压缩窗口。
+    if (this.state.cloudContext.claudeCompact) return;
     if (this.compactWindowCache && Date.now() - this.compactWindowCache.at < 30_000) return this.compactWindowCache.value;
     let value: number | undefined;
     try {
@@ -436,7 +438,7 @@ export class Gateway {
     }
     if (config.executionOnly !== undefined && typeof config.executionOnly !== 'boolean') throw Error('executionOnly 需要布尔值');
     if (!config.executionOnly && !config.cloudcli) throw Error('共享执行环境缺少 CloudCLI 配置');
-    this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id), execution?.cloudCodexContext);
+    this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id), execution?.cloudContext);
     if (this.state.requiresIsolation && !config.executionOnly) throw Error('已迁移的状态只允许独立控制模式');
     this.environments = new UserEnvironments(this.state, config.stateDir, execution && {
       userId: execution.profile.userId, home: join(execution.profile.root, 'home'),
@@ -742,7 +744,7 @@ export class Gateway {
       };
       check();
       const model = modelName(engine, url.searchParams.get('model') ?? undefined);
-      const hasCatalog = engine === 'native' || (engine === 'codex' && this.state.cloudCodexContext);
+      const hasCatalog = engine === 'native' || (engine === 'codex' && this.state.cloudContext.codexContext);
       if (model && hasCatalog) await this.loadNativeModels(key);
       check();
       const known = hasCatalog && model ? this.catalog(key).limits.get(model.toLowerCase()) : undefined;

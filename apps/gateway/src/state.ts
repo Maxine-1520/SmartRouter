@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DEFAULT_ARTIFACT_BYTES, validArtifactPolicy, type ArtifactPolicy } from '../../../packages/core/src/artifacts.js';
-import { emptyContextPolicy, validateContextPolicy, type ContextPolicy } from '../../../packages/core/src/context-policy.js';
+import { emptyContextPolicy, validateContextPolicy, type CloudContextSupport, type ContextPolicy } from '../../../packages/core/src/context-policy.js';
 
 import type { GatewayUser, GatewayUsers } from '../../../packages/core/src/users.js';
 import { saveUser, staleDirectory, userId, validateUsers } from './gateway-users.js';
@@ -260,7 +260,7 @@ export class GatewayState {
   private readonly path: string;
   private data: StateFile;
 
-  constructor(stateDir: string, private readonly accessChanged?: (keyId: string) => void, readonly cloudCodexContext = false) {
+  constructor(stateDir: string, private readonly accessChanged?: (keyId: string) => void, readonly cloudContext: CloudContextSupport = {}) {
     if (existsSync(join(stateDir, '.migration.json'))) throw Error('迁移尚未完成，请先核对离线迁移记录');
     this.path = join(stateDir, 'state.json');
     this.data = existsSync(this.path)

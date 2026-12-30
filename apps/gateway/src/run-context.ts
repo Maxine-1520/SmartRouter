@@ -30,7 +30,7 @@ export function modelName(engine: ContextEngine, value: unknown) {
 }
 
 export function effectiveFor(state: GatewayState, keyId: string, engine: ContextEngine, model: unknown, knownLimit?: number) {
-  return effectiveContext(state.contextPolicy, keyId, engine, modelName(engine, model), knownLimit, state.cloudCodexContext);
+  return effectiveContext(state.contextPolicy, keyId, engine, modelName(engine, model), knownLimit, state.cloudContext);
 }
 
 /** 每次都从原始请求解析。策略注入的默认值不能在复核时被当成用户主动覆盖。 */
@@ -65,7 +65,9 @@ export function requestedContext(raw: unknown, context: RunContext): Frame {
 
 /** 只在最后一次策略复核之后生成，sessionOptions 已移除所有未识别字段。 */
 export function applyCloudContext(state: GatewayState, options: Frame, context: RunContext): Frame {
-  if (context.engine !== 'codex' || !state.cloudCodexContext) return options;
+  const supported = context.engine === 'codex' && state.cloudContext?.codexContext ||
+    context.engine === 'claude' && state.cloudContext?.claudeCompact;
+  if (!supported) return options;
   const srContext = {
     // null 表示明确继承 CLI 设置。传输中缺失任何一项都应拒绝执行。
     model: context.contextManaged && context.model ? context.model : null,

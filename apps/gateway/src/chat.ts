@@ -822,7 +822,7 @@ class Bridge implements TunnelPeer {
       try { controlOnly = ['status', 'pause', 'clear'].includes(parseCommand(frame.content).kind); }
       catch { /* 无效指令不能借用纯控制的豁免，仍按普通请求校验 */ }
     }
-    const hasCatalog = native || (provider === 'codex' && ctx.state.cloudCodexContext);
+    const hasCatalog = native || (provider === 'codex' && ctx.state.cloudContext?.codexContext);
     if (!controlOnly && hasCatalog && typeof rawOptions.model === 'string' && !providerDenied(this.key, provider)) await ctx.loadNativeModels?.(this.key);
     const currentKey = ctx.state.byDigest(this.key.digest);
     if (!projectPath || !currentKey?.projects.includes(projectPath)) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');

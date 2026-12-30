@@ -31,7 +31,7 @@ const raw = {
 const expected = { model: 'alpha', window: 128_000, compact: 90_000 };
 
 function setup(verified = true) {
-  const state = new GatewayState(dir, undefined, verified);
+  const state = new GatewayState(dir, undefined, verified ? {codexContext:true} : {});
   const user = state.saveUser({ name: 'fixture', account: 'sr_mock', enabled: true, revision: 0 }).users[0]!;
   const issue = (name: string) => {
     const key = state.issue(digestOf(name), name, user.id);
@@ -322,7 +322,7 @@ describe('legacy policy compatibility', () => {
       server: [{ engine: 'codex', model: '*', defaultWindow: 100000, defaultCompact: 95000 }] };
     writeFileSync(path, JSON.stringify(old));
     const controller = new GatewayState(dir);
-    const worker = new GatewayState(join(dir, 'worker'), undefined, true);
+    const worker = new GatewayState(join(dir, 'worker'), undefined, {codexContext:true});
     worker.installExecution({
       user: controller.user(a.userId!), limits: controller.limits, contextPolicy: controller.contextPolicy,
       keys: controller.keys().map(k => ({ ...k, digest: k.id + '0'.repeat(48) })),
@@ -332,7 +332,7 @@ describe('legacy policy compatibility', () => {
       expect(() => state.setContextPolicy(state.contextPolicy)).toThrow(/90%/);
       expect(() => resolveRunContext(state, a.id, 'codex', raw)).toThrow();
       const run = () => resolveRunContext(state, a.id, 'codex', { model: 'alpha' });
-      if (enabled) expect(run).toThrow(state.cloudCodexContext ? /90%/ : /不支持/);
+      if (enabled) expect(run).toThrow(state.cloudContext.codexContext ? /90%/ : /不支持/);
       else {
         expect(run()).toEqual({ engine: 'codex', model: 'alpha', contextRevision: 2, contextManaged: false });
         expect(effectiveFor(state, a.id, 'codex', 'alpha')).toMatchObject({ canWindow: false, canCompact: false });
