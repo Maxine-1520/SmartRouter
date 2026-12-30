@@ -15,6 +15,7 @@ export interface GatewayManifest {
   port: number;
   origin: string;
   installedAt: number;
+  executionOnly?: boolean;
 }
 
 export interface GatewayProbe {
@@ -23,6 +24,8 @@ export interface GatewayProbe {
   /** 未装成系统服务、手动运行中的旧实例 */
   legacy: boolean;
   cloudcli: boolean;
+  executionOnly?: boolean;
+  blocked?: string;
   manifest?: GatewayManifest;
 }
 
@@ -53,32 +56,45 @@ export function probeGateway(ssh: SshSupervisor, prefix: string): Promise<Gatewa
 export interface InstallOptions {
   bundle: string;
   version: string;
-  /** 客户端访问网关的公网 IP（通常就是管理端 SSH 所连的地址）；网关固定监听 443 与 80 */
+  /** 客户端访问网关的公网 IP，缺省监听 443 与 80 */
   host: string;
   cloudcli?: { username: string; password: string };
+  /** 来自服务器预检，只做一致性检查，不切换执行模式。 */
+  expectedExecutionOnly?: boolean;
 }
 
 /**
- * 上传网关程序并以 root 运行安装器。上传按内容校验和核对，可以安全重试；
- * 安装器本身幂等，失败时会自动回滚到上一版。
+ * 上传到单次使用的路径，安装器核验摘要与版本。安装失败后保留现场，恢复前须核对兼容性。
  */
 export async function installGateway(ssh: SshSupervisor, prefix: string, opts: InstallOptions): Promise<{ manifest: GatewayManifest; log: string[] }> {
   const sha256 = createHash('sha256').update(opts.bundle).digest('hex');
-  const upload = '/tmp/claudefans-gateway-upload.mjs';
-  await ssh.exec(`${prefix}sh -c ${quote(`umask 077; cat > ${upload}`)}`, { stdin: opts.bundle, timeoutMs: 120_000, retryOnDisconnect: true });
-  const args = Buffer.from(JSON.stringify({ bundle: upload, sha256, version: opts.version, host: opts.host, cloudcli: opts.cloudcli ?? null })).toString('base64');
+  if (opts.expectedExecutionOnly && opts.cloudcli) throw new GatewayOpError('invalid_config', '独立控制网关不使用共享登录信息');
+  const upload = '/tmp/claudefans-gateway-upload-' + randomBytes(16).toString('hex') + '.mjs';
+  const uploaded = await ssh.exec(`${prefix}sh -c ${quote(`umask 077; set -C; cat > ${upload}`)}`, { stdin: opts.bundle, timeoutMs: 120_000 });
+  if (uploaded.code !== 0) throw new GatewayOpError('upload_failed', '网关程序上传失败，未启动安装。');
+  const args = JSON.stringify({ bundle: upload, sha256, version: opts.version, host: opts.host,
+    expectedExecutionOnly: opts.expectedExecutionOnly, ...(opts.cloudcli && { cloudcli: opts.cloudcli }) });
   // 安装器会等网关向 Let's Encrypt 申请证书（最多约 4 分钟）
-  const result = await ssh.exec(`${prefix}python3 -I - ${args}`, { stdin: installScript, timeoutMs: 360_000 });
+  // 即使在仍需共享登录的旧模式，参数也只经过 SSH 标准输入。首行 JSON 是数据，不拼接进脚本。
+  const loader = 'import sys; install_args = sys.stdin.buffer.readline(); exec(compile(sys.stdin.buffer.read(), "<gateway-installer>", "exec"))';
+  const result = await ssh.exec(`${prefix}python3 -I -c ${quote(loader)}`, { stdin: args + '\n' + installScript, timeoutMs: 360_000 });
   const lines = result.stdout.split('\n').map((l) => l.trimEnd()).filter(Boolean);
   const log = lines.filter((l) => !l.startsWith('CF_RESULT:') && !l.startsWith('CF_ERROR:'));
   const ok = lines.find((l) => l.startsWith('CF_RESULT:'));
-  if (ok) return { manifest: JSON.parse(ok.slice(10)) as GatewayManifest, log };
+  if (ok) {
+    const manifest = checkManifest(JSON.parse(ok.slice(10)) as GatewayManifest);
+    if (manifest.version !== opts.version || (opts.expectedExecutionOnly !== undefined &&
+        manifest.executionOnly !== opts.expectedExecutionOnly)) {
+      throw new GatewayOpError('installation_unconfirmed', '网关安装版本或执行模式回执不符，请重新核对服务状态。');
+    }
+    return { manifest, log };
+  }
   const err = lines.find((l) => l.startsWith('CF_ERROR:'));
   if (err) {
     const e = JSON.parse(err.slice(9)) as { code: string; message: string };
     throw new GatewayOpError(e.code, e.message);
   }
-  throw new GatewayOpError('unexpected', (result.stderr || result.stdout).trim().split('\n').slice(-5).join('\n') || `安装器退出码 ${result.code}`);
+  throw new GatewayOpError('unexpected', `安装器未返回确认结果（退出码 ${result.code}），请重新检查服务器状态`);
 }
 
 /** 解开 `gzip | base64` 传回来的输出。解不开时返回空字符串，由调用方按"没有响应"处理。 */

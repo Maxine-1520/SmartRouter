@@ -15,7 +15,7 @@ interface Row {
 
 /**
  * 检查和更新全体服务器的网关：并行检查，逐台更新（一台失败不影响其他台；
- * 每台的安装器在新版启动失败时自动回滚）。未安装的服务器不会被自动安装。
+ * 遇到待恢复状态或降级风险时跳过）。未安装的服务器不会被自动安装。
  */
 export function CheckAllDialog({ open, servers, onClose }: { open: boolean; servers: ServerView[]; onClose(): void }) {
   const [rows, setRows] = useState<Row[]>([]);
@@ -37,7 +37,7 @@ export function CheckAllDialog({ open, servers, onClose }: { open: boolean; serv
     if (open) check();
   }, [open]);
 
-  const targets = rows.filter((r) => r.status && r.status.cloudcli && (r.status.needsUpdate || (r.status.installed && !r.status.active)));
+  const targets = rows.filter((r) => r.status && !r.status.blocked && (r.status.cloudcli || r.status.executionOnly) && (r.status.needsUpdate || (r.status.installed && !r.status.active)));
 
   const updateAll = async () => {
     setUpdating(true);
@@ -76,7 +76,7 @@ export function CheckAllDialog({ open, servers, onClose }: { open: boolean; serv
         </Space>
       }
     >
-      {bundled && <Typography.Paragraph type="secondary">管理端内置网关版本 {bundled}。只更新已安装（或手动运行待接管）的网关；未安装的请在“全体网关管理”里单独安装。</Typography.Paragraph>}
+      {bundled && <Typography.Paragraph type="secondary">管理端内置网关版本 {bundled}。请先备份并排空任务。安装失败将暂停派发，等待人工核验。全新安装请使用“全体网关管理”。</Typography.Paragraph>}
       <Table<Row>
         size="small"
         rowKey={(r) => r.server.id}
@@ -96,7 +96,9 @@ export function CheckAllDialog({ open, servers, onClose }: { open: boolean; serv
                 <Tag color="processing">更新中</Tag>
               ) : r.result ? (
                 <Typography.Text type={r.result.ok ? 'success' : 'danger'}>{r.result.text}</Typography.Text>
-              ) : r.status?.error ? (
+              ) : r.status?.blocked ? (
+                  <Typography.Text type="warning">{r.status.blocked}</Typography.Text>
+                ) : r.status?.error ? (
                 <Typography.Text type="danger">{r.status.error}</Typography.Text>
               ) : null,
           },

@@ -200,7 +200,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
         extra={
           <Space>
             <Button icon={<ReloadOutlined />} onClick={() => void run(onRefresh)} loading={busy}>刷新</Button>
-            <Button type="primary" onClick={() => setInstalling(true)} disabled={!status.cloudcli && !status.installed}>
+            <Button type="primary" onClick={() => setInstalling(true)} disabled={!!status.blocked || (!status.executionOnly && !status.cloudcli && !status.installed)}>
               {status.installed ? (status.needsUpdate ? '更新网关' : '重新安装') : status.legacy ? '接管为系统服务' : '安装网关'}
             </Button>
           </Space>
@@ -210,12 +210,13 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
           <Descriptions.Item label="状态">{gatewayTag(status)}</Descriptions.Item>
           <Descriptions.Item label="版本">{status.version ?? '—'}（管理端内置 {status.bundledVersion}）</Descriptions.Item>
           <Descriptions.Item label="地址">{status.origin ?? '—'}</Descriptions.Item>
-          <Descriptions.Item label="CloudCLI">{status.cloudcli ? <Tag color="green">运行中</Tag> : <Tag color="red">未运行</Tag>}</Descriptions.Item>
+          <Descriptions.Item label="执行环境">{status.executionOnly ? <Tag color="blue">独立控制</Tag> : status.cloudcli ? <Tag color="green">共享 CloudCLI 运行中</Tag> : <Tag color="red">共享 CloudCLI 未运行</Tag>}</Descriptions.Item>
           {status.tls && <Descriptions.Item label="证书">{tlsTag(status.tls)}</Descriptions.Item>}
           {status.runtime && (
             <Descriptions.Item label="当前"><LoadText load={status.runtime} /></Descriptions.Item>
           )}
         </Descriptions>
+        {status.blocked && !status.error && <Alert type="warning" showIcon message={status.blocked} style={{ marginTop: 8 }} />}
         {status.error && <Alert type="error" showIcon message={status.error} style={{ marginTop: 8 }} />}
         {status.tls?.error && (
           <Alert
@@ -229,7 +230,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
         {status.installed && status.version && olderVersion(status.version, '0.18.0') && (
           <Alert type="warning" showIcon style={{ marginTop: 8 }} message="这台网关是 0.18.0 以前的版本，新版客户端连不上。更新网关后，在下方 Key 列表里重新复制每把 Key，到客户端重新粘贴一次（项目和对话都保留）。" />
         )}
-        {!status.cloudcli && !status.installed && <Alert type="warning" showIcon style={{ marginTop: 8 }} message="这台服务器还没有运行 CloudCLI，请先在部署模块中安装 CloudCLI。" />}
+        {!status.executionOnly && !status.cloudcli && !status.installed && !status.blocked && <Alert type="warning" showIcon style={{ marginTop: 8 }} message="这台服务器还没有运行 CloudCLI，请先在部署模块中安装 CloudCLI。" />}
         {status.legacy && <Alert type="info" showIcon style={{ marginTop: 8 }} message="检测到手动运行的网关。接管后改由系统服务运行，开机自启、崩溃自动重启；已有的 Key 和项目归属全部保留。" />}
       </Card>
 
@@ -483,7 +484,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
         </Card>
       )}
 
-      <InstallDialog open={installing} server={server} status={status} onClose={() => setInstalling(false)} onDone={() => void onRefresh()} />
+      <InstallDialog open={installing} server={server} status={status} onClose={() => setInstalling(false)} onDone={() => void onRefresh().catch(() => undefined)} />
       {issuing && <IssueDialog server={server} directory={directory} onClose={() => setIssuing(false)} onDone={refreshDirectory} />}
       {record && directory.supported && <KeyUserDialog key={record.id} server={server} record={record}
         directory={directory} close={() => setMaintaining(undefined)} refresh={refreshDirectory} />}
@@ -563,21 +564,24 @@ export function InstallDialog({ open, server, status, onClose, onDone }: { open:
   const [result, setResult] = useState<{ ok: boolean; text: string; log?: string[] }>();
   useEffect(() => {
     if (open) setResult(undefined);
-  }, [open]);
+    if (!open || status.executionOnly) { setUsername(''); setPassword(''); setNeedCreds(false); }
+  }, [open, status.executionOnly]);
 
   const start = async () => {
+    if (status.blocked) return;
     setRunning(true);
     setResult(undefined);
     try {
-      const creds = username && password ? { username, password } : undefined;
+      const creds = !status.executionOnly && username && password ? { username, password } : undefined;
       const r = await api.gateway.install(server.id, creds);
       setResult({ ok: true, text: `网关 ${r.version} 已运行：${r.origin}`, log: r.log });
       setNeedCreds(false);
       onDone();
     } catch (e) {
       const text = cleanError(e);
-      if (/CloudCLI 网页账户/.test(text)) setNeedCreds(true);
+      if (!status.executionOnly && /CloudCLI 网页账户/.test(text)) setNeedCreds(true);
       setResult({ ok: false, text });
+      onDone();
     } finally {
       setRunning(false);
     }
@@ -596,20 +600,20 @@ export function InstallDialog({ open, server, status, onClose, onDone }: { open:
         ) : (
           <Space>
             <Button onClick={onClose} disabled={running}>取消</Button>
-            <Button type="primary" loading={running} onClick={() => void start()}>{running ? '正在安装…' : '开始'}</Button>
+            <Button type="primary" loading={running} disabled={!!status.blocked} onClick={() => void start()}>{running ? '正在安装…' : '开始'}</Button>
           </Space>
         )
       }
     >
       <Typography.Paragraph>
-        将在 #{server.index} {server.host} 上安装 SmartRouter 网关 {status.bundledVersion}，作为系统服务运行（开机自启、崩溃自动重启），对外端口 443，
-        另用 80 端口向 Let's Encrypt 免费申请证书（自动续期）。请先在服务商控制台的安全组里放行 TCP 80 和 443。
-        已有的 Key 和项目归属会全部保留；新版本启动失败时自动回滚到上一版。
+        将在 #{server.index} {server.host} 上安装 SmartRouter 网关 {status.bundledVersion}。默认使用 443 和 80 端口，已有端口与证书配置会保留。
+        请先备份并排空任务。安装时会暂停派发。若新版本启动失败，网关将保持停用并保留恢复资料，需核验后手动恢复。
       </Typography.Paragraph>
       <Typography.Paragraph type="secondary">
-        网关需要用 CloudCLI 网页账户代为操作 CloudCLI。部署模块自动创建的账户、用 Safe Code 部署过网关的服务器原来的账户都会自动使用，可以留空。
+        {status.executionOnly ? '服务器已配置独立控制模式。只为已映射且通过核验的 Linux 用户派发，不使用共享 CloudCLI 账户。' :
+          '此网关使用共享 CloudCLI。若已配置网页账户，可留空并沿用现有信息。'}
       </Typography.Paragraph>
-      {(needCreds || !status.installed) && (
+      {!status.executionOnly && (needCreds || !status.installed) && (
         <Space direction="vertical" style={{ width: '100%', marginBottom: 12 }}>
           <Input placeholder="CloudCLI 网页用户名（可选）" value={username} onChange={(e) => setUsername(e.target.value)} />
           <Input.Password placeholder="CloudCLI 网页密码（可选）" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="off" />

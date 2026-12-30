@@ -29,7 +29,7 @@ python3 -ISB vps/gateway/execution_service.py auth \
 | `claude` | `claude auth login` | `claude auth status --text` | 按 [Claude Code 认证说明](https://code.claude.com/docs/en/authentication)在浏览器完成确认。如所装版本要求进入完整会话执行 [`/login`](https://code.claude.com/docs/en/cli-reference)，此入口不支持，保持关闭。 |
 | `agy` | `agy login --no-browser` | `agy login --status` | 按 [Antigravity 登录说明](https://antigravity.google/docs/install/)在自己的浏览器完成确认，必要时只在 CLI 提示中输入短时授权码。如版本缺少[独立命令](https://antigravity.google/docs/cli/reference/)，或依赖本环境不可用的私有密钥环，保持关闭。 |
 
-CloudCLI Codex 在 x86_64 上可将部署参数 `--codex-bin` 设为 `/opt/safe-code/cloudcli/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex`。实际位置以 CloudCLI 的 SDK 依赖为准。部署会核对路径与原生格式，worker 还会校验 SDK 解析出的程序与登记程序为同一文件。仅部署原生 Codex 可用其他可信的独立 `codex`，常规运行支持的 JavaScript 启动器不能用于此登录流程。
+CloudCLI Codex 在 x86_64 上可将部署参数 `--codex-bin` 设为 `/opt/safe-code/cloudcli/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex`。实际位置以 CloudCLI 的 SDK 依赖为准。初次登记只检查安装路径、权限和程序可访问性。执行独立登录或状态检查，以及使用 `--verified-engine codex` 部署时，脚本会检查 SDK 路径和 ELF 文件头。文件头不能证明来源，请先核实发行包。worker 还会核对 SDK 解析出的程序与登记程序为同一文件。仅部署原生 Codex 可用其他可信的独立 `codex`，常规运行支持的 JavaScript 启动器不能用于此登录流程。
 
 ## 完成后
 

@@ -150,6 +150,8 @@ export interface GatewayStatusView {
   /** 未装成系统服务、手动运行的旧实例 */
   legacy: boolean;
   cloudcli: boolean;
+  executionOnly?: boolean;
+  blocked?: string;
   version?: string;
   origin?: string;
   port?: number;

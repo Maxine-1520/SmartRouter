@@ -70,6 +70,7 @@ export class GatewayService {
     const cached = this.manifests.get(id);
     if (cached && Date.now() - cached.at < maxAge) return cached.value;
     const probe = await probeGateway(this.fleet.connection(id).ssh, await this.prefix(id));
+    if (probe.blocked) throw new GatewayOpError('installation_blocked', probe.blocked);
     if (!probe.installed || !probe.manifest) throw new GatewayOpError('not_installed', '这台服务器还没有安装 SmartRouter 网关。');
     this.manifests.set(id, { at: Date.now(), value: probe.manifest });
     return probe.manifest;
@@ -105,12 +106,21 @@ export class GatewayService {
     const view: GatewayStatusView = { serverId: id, bundledVersion: BUNDLED_GATEWAY_VERSION, installed: false, active: false, legacy: false, cloudcli: false, needsUpdate: false };
     try {
       const probe = await probeGateway(this.fleet.connection(id).ssh, await this.prefix(id));
-      Object.assign(view, { installed: probe.installed, active: probe.active, legacy: probe.legacy, cloudcli: probe.cloudcli });
+      Object.assign(view, { installed: probe.installed, active: probe.active, legacy: probe.legacy, cloudcli: probe.cloudcli,
+        executionOnly: probe.executionOnly, blocked: probe.blocked });
+      if (probe.blocked) {
+        this.manifests.delete(id);
+        view.error = probe.blocked;
+        return view;
+      }
       if (probe.manifest) {
         this.manifests.set(id, { at: Date.now(), value: probe.manifest });
         view.version = probe.manifest.version;
         view.origin = probe.manifest.origin;
         view.port = probe.manifest.port;
+        if (olderThan(BUNDLED_GATEWAY_VERSION, probe.manifest.version)) {
+          view.blocked = '已安装版本比本机管理端内置的网关更新，不能直接降级。';
+        }
       }
       view.needsUpdate = probe.legacy || (probe.installed && olderThan(probe.manifest?.version ?? '0', BUNDLED_GATEWAY_VERSION));
       if (probe.installed && probe.active) {
@@ -118,6 +128,11 @@ export class GatewayService {
           this.admin<NonNullable<GatewayStatusView['runtime']> & { tls?: GatewayStatusView['tls'] }>(id, { op: 'status' }, true),
           this.admin<GatewayKeyView[]>(id, { op: 'keys.list' }, true),
         ]);
+        if (probe.executionOnly && !probe.manifest?.executionOnly) {
+          view.active = false;
+          view.error = '已配置独立控制模式，请排空旧任务并重新安装使配置生效。';
+          return view;
+        }
         view.runtime = { active: status.active, queued: status.queued, limits: status.limits, byProvider: status.byProvider, memoryWaiting: status.memoryWaiting, perKey: status.perKey };
         view.tls = status.tls;
         // 本机是否保存了这把 Key 的完整凭证（以前签发的、或在别的电脑上签发的没有）
@@ -142,7 +157,12 @@ export class GatewayService {
       if (!isIPv4(host)) throw new GatewayOpError('host_not_ip', '网关证书按 IP 签发，请用 IP 地址添加这台服务器。');
       const prefix = await this.prefix(id);
       this.manifests.delete(id);
-      const result = await installGateway(ssh, prefix, { bundle, version: BUNDLED_GATEWAY_VERSION, host, cloudcli });
+      const probe = await probeGateway(ssh, prefix);
+      if (probe.blocked || (probe.manifest && olderThan(BUNDLED_GATEWAY_VERSION, probe.manifest.version))) {
+        throw new GatewayOpError('installation_blocked', probe.blocked || '禁止直接降级网关，请先核对兼容性。');
+      }
+      const result = await installGateway(ssh, prefix, { bundle, version: BUNDLED_GATEWAY_VERSION, host, cloudcli,
+        expectedExecutionOnly: probe.executionOnly === true });
       this.manifests.set(id, { at: Date.now(), value: result.manifest });
       return { version: result.manifest.version, origin: result.manifest.origin, log: result.log };
     });
