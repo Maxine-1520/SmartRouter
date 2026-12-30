@@ -231,14 +231,14 @@ let base: string;
 const secretA = 'A'.repeat(43);
 const secretB = 'B'.repeat(43);
 
-async function api(secret: string, method: string, path: string, body?: unknown) {
-  const res = await fetch(base + path, { method, headers: { authorization: 'Bearer ' + secret, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+async function api(secret: string, method: string, path: string, body?: unknown, origin = base) {
+  const res = await fetch(origin + path, { method, headers: { authorization: 'Bearer ' + secret, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   return { status: res.status, body: (await res.json()) as Record<string, any> };
 }
 
-function client(secret: string, mobile: boolean | 'vscode' = false): Promise<{ ws: WebSocket; frames: Frame[]; next(pred: (f: Frame) => boolean, ms?: number): Promise<Frame> }> {
+function client(secret: string, mobile: boolean | 'vscode' = false, origin = base): Promise<{ ws: WebSocket; frames: Frame[]; next(pred: (f: Frame) => boolean, ms?: number): Promise<Frame> }> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(base.replace('https', 'wss') + '/v1/ws' + (mobile === 'vscode' ? '?client=vscode' : mobile ? '?client=mobile' : ''), { headers: { authorization: 'Bearer ' + secret } });
+    const ws = new WebSocket(origin.replace('https', 'wss') + '/v1/ws' + (mobile === 'vscode' ? '?client=vscode' : mobile ? '?client=mobile' : ''), { headers: { authorization: 'Bearer ' + secret } });
     const frames: Frame[] = [];
     const waiters: Array<{ pred: (f: Frame) => boolean; resolve: (f: Frame) => void }> = [];
     ws.on('message', (raw, isBinary) => {
@@ -284,14 +284,20 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     { model:'mock', displayName:'Test', maxContextWindow:400000, defaultReasoningEffort:'high', supportedReasoningEfforts:[{reasoningEffort:'high'},{reasoningEffort:'persistent'}] },
     { id:'hidden', hidden:true },
   ] } });
+  if (m.method === 'account/read') return send({id:m.id,result:{account:null,requiresOpenaiAuth:false}});
+  if (m.method === 'config/read') return send({id:m.id,result:{config:{skills:null}}});
+  if (m.method === 'skills/extraRoots/set') return send({id:m.id,result:{}});
   if (m.method === 'skills/list') {
+    if (path.dirname(home) === process.env.HOME && path.basename(home)==='.codex') {
+      return send({id:m.id,result:{data:[{cwd:m.params.cwds[0],skills:[],errors:[]}]}});
+    }
     const cwd = m.params.cwds[0];
     const root = path.join(cwd, '.agents', 'skills');
     const skills = fs.existsSync(root) ? fs.readdirSync(root).map(name => ({
-      path: path.join(root, name, 'SKILL.md'), name, scope: 'repo', enabled: true, description: 'test'
+      path: path.join(root, name, 'SKILL.md'), name, scope: 'repo', enabled: !process.argv.some(a=>a.startsWith('skills.config=') && a.includes(name)), description: 'test'
     })) : [];
-    skills.push({ path: path.join(home, 'skills', 'other', 'SKILL.md'), name: 'private', scope: 'user', enabled: true, description: 'excluded' });
-    return send({id:m.id, result:{data:[{cwd,skills}]}});
+    skills.push({ path: path.join(home, 'skills', 'other', 'SKILL.md'), name: 'private', scope: 'user', enabled: !process.argv.some(a=>a.startsWith('skills.config=') && a.includes('other')), description: 'excluded' });
+    return send({id:m.id, result:{data:[{cwd,skills,errors:[]}]}});
   }
   if (m.method === 'skills/config/write') return send({id:m.id,result:{effectiveEnabled:m.params.enabled}});
   if (['thread/start','thread/resume','thread/fork'].includes(m.method)) {
@@ -2970,4 +2976,150 @@ describe('artifact transfers', () => {
       expect((await a.get(fresh)).status).toBe(410);
     } finally { resume(); wait.mockRestore(); }
   });
+});
+
+describe('managed identities over the admin socket, HTTPS and WSS', () => {
+  let srv: Gateway, origin: string, dir: string;
+  const sockets: WebSocket[] = [];
+  const call = (secret: string, path: string, body?: unknown) => api(secret, body === undefined ? 'GET' : 'POST', path, body, origin);
+  async function open(secret: string) {
+    const peer = await client(secret, true, origin);
+    sockets.push(peer.ws);
+    const hello = await peer.next(f => f.kind === 'cf_hello');
+    expect(hello.keyId).toBe(digestOf(secret).slice(0, 16));
+    return peer;
+  }
+  function admin(request: object): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(adminSocketPath(srv.config.stateDir));
+      let buffer = '';
+      socket.setEncoding('utf8');
+      socket.once('error', reject);
+      socket.once('connect', () => socket.write(JSON.stringify(request) + '\n'));
+      socket.on('data', data => { buffer += data; });
+      socket.once('end', () => {
+        const reply = JSON.parse(buffer);
+        if (reply.error) reject(Error(reply.error));
+        else resolve(reply.value);
+      });
+    });
+  }
+  async function addUser(name: string) {
+    const result = await admin({ op: 'users.save', name, enabled: true, revision: srv.state.directory.revision });
+    return result.users.find((u: { name: string }) => u.name === name).id as string;
+  }
+  async function issue(userId: string) {
+    const secret = newSecret();
+    const record = await admin({ op: 'keys.issue', userId, digest: digestOf(secret) });
+    expect(record).not.toHaveProperty('digest');
+    expect(record.authId).toBe(digestOf(secret).slice(0,16));
+    const { project } = (await call(secret, '/v1/projects', { name: 'demo' })).body;
+    expect(project.path).toBeTruthy();
+    const { sessionId } = (await call(secret, '/v1/codex/sessions', { projectId: project.projectId })).body;
+    expect(sessionId).toBeTruthy();
+    return { secret, id: record.id as string, sessionId, project };
+  }
+  function send(peer: Awaited<ReturnType<typeof open>>, sessionId: string, content: string) {
+    peer.frames.length = 0;
+    peer.ws.send(JSON.stringify({ type: 'chat.send', sessionId, content, options: {}, clientMessageId: content + '-1' }));
+  }
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'sr-users-'));
+    for (const file of ['cert.pem','key.pem']) copyFileSync(join(gateway.config.stateDir, file), join(dir, file));
+    const home = join(dir, 'isolated-codex');
+    mkdirSync(home);
+    writeFileSync(join(home, 'hooks.json'), '{"hooks":{}}');
+    srv = new Gateway({ ...gateway.config, stateDir: dir, workRoot: join(dir,'projects'), codexHome: home,
+      sshDir: join(dir, 'ssh'), claudeSettingsPath: join(dir, 'claude.json') });
+    srv.state.setLimits({ total: 1, perKey: 1, codexTotal: 1, codexPerKey: 1, queue: 5 });
+    await srv.start();
+    origin = 'https://127.0.0.1:' + srv.port;
+  });
+  afterEach(() => { for (const w of sockets.splice(0)) w.close(); });
+  afterAll(() => {
+    srv?.stop();
+    if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 6 });
+  });
+
+  it('separates new user mapping, old keys and management-only public catalog writes', async () => {
+    const old = srv.state.issue(digestOf(newSecret()));
+    const userId = await addUser('用户甲');
+    expect(srv.state.byId(old.id).userId).toBeUndefined();
+    const bound = await admin({op:'keys.bindUser', id:old.id, userId, revision: srv.state.directory.revision});
+    expect(bound).toMatchObject({userId, policy: {nativeOnly:true,host:false}});
+    await expect(admin({op:'keys.issue', digest:digestOf(newSecret())})).rejects.toThrow(/用户/);
+    const skill = {name:'shared',description:'公共说明',instructions:'示例内容'.repeat(22000)};
+    const published = await admin({op:'skills.publish', revision:0, skill});
+    expect(published.skills).toEqual([skill]);
+    await expect(admin({op:'skills.publish', revision:0, remove:skill.name})).rejects.toThrow(/刷新/);
+    const key = await issue(userId);
+    expect((await call(key.secret, '/v1/users')).status).toBe(404);
+    expect((await call(key.secret, '/v1/skills?projectId=' + key.project.projectId, { ...skill, scope:'admin' })).status).toBe(403);
+    expect((await call(key.secret, '/v1/providers')).body.providers).toEqual([{id:'codex',label:'Codex',ready:true}]);
+    expect((await call(key.secret, '/v1/models?provider=codex&native=1')).body.models.OPTIONS[0].value).toBe('mock');
+    expect((await call(key.secret, '/v1/models?provider=codex')).status).toBe(404);
+    expect((await call(key.secret, '/v1/me')).body).not.toHaveProperty('userId');
+  });
+
+  it('stops both keys including an in-flight native run, queue, file tickets and sockets, leaving the other user live', async () => {
+    const id = await addUser('用户乙');
+    const a = await issue(id), b = await issue(id), c = await issue(await addUser('用户丙'));
+    await admin({op:'keys.update', id:a.id, policy:{...srv.state.byId(a.id).policy, files:true, artifactDownload:true}});
+    writeFileSync(join(a.project.path, 'doc.txt'), '样例');
+    const file = '/v1/projects/' + a.project.projectId + '/artifacts/';
+    const ticket = (await call(a.secret, file + 'resolve', {sessionId:a.sessionId, path:'doc.txt'})).body;
+    expect(ticket.fileId).toBeTruthy();
+    const ap = await open(a.secret), bp = await open(b.secret), cp = await open(c.secret);
+    send(ap,a.sessionId,'hold');
+    await ap.next(f => f.kind === 'cf_codex_access', 8000);
+    send(bp,b.sessionId,'queued');
+    await bp.next(f => f.kind === 'cf_queued');
+    const toggle = (enabled: boolean) => admin({ op:'users.save', userId:id, name:'用户乙', enabled, revision:srv.state.directory.revision });
+    await toggle(false);
+    await vi.waitFor(() => {
+      expect(ap.ws.readyState).toBe(WebSocket.CLOSED);
+      expect(bp.ws.readyState).toBe(WebSocket.CLOSED);
+      expect(srv.native.isRunning(a.sessionId)).toBe(false);
+      expect(srv.admission.isQueued(b.sessionId)).toBe(false);
+    }, { timeout: 6000 });
+    expect((await call(a.secret, '/v1/projects')).status).toBe(401);
+    expect((await call(b.secret, '/v1/me')).status).toBe(401);
+    await expect(client(b.secret,true,origin)).rejects.toThrow('401');
+    expect(cp.ws.readyState).toBe(WebSocket.OPEN);
+    send(cp,c.sessionId,'other');
+    await cp.next(f => f.kind === 'complete', 8000);
+    expect(cp.frames.some(f => f.kind === 'cf_codex_access')).toBe(true);
+    await toggle(true);
+    expect((await call(a.secret,file + ticket.fileId + '/download')).status).toBe(410);
+    expect((await call(b.secret,'/v1/projects')).body.projects.map((p: any) => p.projectId)).toEqual([b.project.projectId]);
+    expect(srv.native.get(b.sessionId)?.threadId).toBeUndefined();
+  }, 30000);
+
+  it('rotates only authentication, retaining user storage, native history, goals, forks and resume', async () => {
+    const userId = await addUser('用户丁');
+    const a = await issue(userId), first = await open(a.secret);
+    send(first,a.sessionId,'first');
+    await first.next(f => f.kind === 'complete', 8000);
+    const thread = srv.native.get(a.sessionId)?.threadId;
+    expect(thread).toBeTruthy();
+    expect(existsSync(join(dir, 'users', userId, 'home', '.codex', thread!))).toBe(true);
+    expect(existsSync(join(srv.config.codexHome!, thread!))).toBe(false);
+    const secret = newSecret();
+    const rotated = await admin({ op:'keys.rotate', id:a.id, digest:digestOf(secret), revision:srv.state.directory.revision });
+    expect(rotated).toMatchObject({id:a.id, userId, authId:digestOf(secret).slice(0,16)});
+    expect(rotated).not.toHaveProperty('digest');
+    await vi.waitFor(() => expect(first.ws.readyState).toBe(WebSocket.CLOSED));
+    expect((await call(a.secret, '/v1/me')).status).toBe(401);
+    expect((await call(secret, '/v1/me')).body.keyId).toBe(rotated.authId);
+    const next = await open(secret);
+    const prefix = '/v1/sessions/' + a.sessionId + '/codex/';
+    expect((await call(secret, prefix+'goal')).body.goal.objective).toBe('测试目标');
+    expect((await call(secret, prefix+'fork', {})).body.sessionId).toBeTruthy();
+    send(next, a.sessionId, 'second');
+    await next.next(f => f.kind === 'complete', 8000);
+    expect(next.frames.some(f => f.kind === 'cf_codex_access')).toBe(true);
+    expect(srv.native.get(a.sessionId)?.threadId).toBe(thread);
+    expect((await call(secret, '/v1/projects')).body.projects[0].path).toBe(a.project.path);
+    expect(JSON.stringify(await admin({op:'keys.list'}))).not.toContain(digestOf(secret));
+  }, 30000);
 });

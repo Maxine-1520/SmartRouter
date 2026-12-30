@@ -99,6 +99,14 @@ export class ScheduledQueue {
     return plan;
   }
 
+  suspend(keyId: string) {
+    for (const plan of this.plans.values()) {
+      if (plan.keyId === keyId && plan.status === 'pending') {
+        this.save({ ...plan, status: 'failed', failureReason: '用户身份或凭据已变化，请核对后重新安排' });
+      }
+    }
+  }
+
   list(keyId: string, sessionId?: string) {
     return [...this.plans.values()].filter((p) => p.keyId === keyId && (!sessionId || sessionId === p.sessionId));
   }
@@ -168,7 +176,7 @@ export class ScheduledQueue {
 
   private current(plan: Plan) {
     const key = this.ctx.state.ownerOfProject(plan.projectPath);
-    if (!key || key.revokedAt || key.id !== plan.keyId || key.createdAt !== plan.keyCreatedAt ||
+    if (!key || key.revokedAt || !this.ctx.state.byDigest(key.digest) || key.id !== plan.keyId || key.createdAt !== plan.keyCreatedAt ||
         policyOf(key).nativeOnly || providerDenied(key, plan.provider) || policyOf(key).host !== plan.hostAllowed ||
         this.ctx.state.folderRevision(key.id, plan.projectPath) !== plan.folderRevision ||
         (plan.hostIdentity && (!key.host || plan.hostIdentity !== hostIdentity(key.host) ||

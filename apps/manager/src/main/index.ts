@@ -4,6 +4,7 @@ import type { AppInfo, CloudCliCredentials, GatewayLimits, KeyPatch, NewServerIn
 import { Fleet } from './fleet';
 import { GatewayService } from './gateways';
 import type { ContextPolicy } from '../shared/context';
+import type { KeyOwner, KeyReview, PublicChange, UserMutation } from '../shared/users';
 import { OpsService, type DeployStep } from './ops';
 import { keepLegacyDataDir, migrateUserData } from './migrate';
 import { FileHostKeyStore, ServerStore, TicketStore } from './store';
@@ -102,7 +103,14 @@ async function start() {
   const gateways = new GatewayService(fleet!, tickets);
   handle('gateway:status', (id: string) => gateways.status(id));
   handle('gateway:install', (id: string, cloudcli?: CloudCliCredentials) => gateways.install(id, cloudcli));
-  handle('gateway:issue', (id: string, note: string, name: string) => gateways.issue(id, note, name));
+  handle('gateway:issue', (id: string, note: string, name: string, userId?: string) => gateways.issue(id, note, name, userId));
+  handle('gateway:users', (id: string) => gateways.users(id));
+  handle('gateway:saveUser', (id: string, user: UserMutation) => gateways.saveUser(id, user));
+  handle('gateway:bindUser', (id: string, owner: KeyOwner) => gateways.bindUser(id, owner));
+  handle('gateway:rotateKey', (id: string, owner: KeyOwner, name: string) => gateways.rotate(id, owner, name));
+  handle('gateway:approveSkills', (id: string, owner: KeyReview, path: string) => gateways.approveSkills(id, owner, path));
+  handle('gateway:publicSkills', (id: string) => gateways.publicSkills(id));
+  handle('gateway:publishSkill', (id: string, change: PublicChange) => gateways.publishSkill(id, change));
   handle('gateway:updateKey', (id: string, keyId: string, patch: KeyPatch) => gateways.updateKey(id, keyId, patch));
   handle('gateway:deleteKey', (id: string, keyId: string) => gateways.deleteKey(id, keyId));
   handle('gateway:resetUsage', (id: string, keyId: string) => gateways.resetUsage(id, keyId));

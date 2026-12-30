@@ -23,10 +23,10 @@ export class CodexChannel implements NativeChannel {
   private counter = 0;
   private ended = false;
 
-  constructor(launcher: string[], cwd: string, home: string | undefined, private readonly handlers: ChannelHandlers) {
+  constructor(launcher: string[], cwd: string, home: string | undefined, private readonly handlers: ChannelHandlers, env?: NodeJS.ProcessEnv) {
     this.child = spawn(launcher[0]!, [...launcher.slice(1), 'app-server'], {
       cwd, windowsHide: true,
-      env: home ? { ...process.env, CODEX_HOME: home } : process.env,
+      env: env ?? (home ? { ...process.env, CODEX_HOME: home } : process.env),
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     const stop = () => this.close();

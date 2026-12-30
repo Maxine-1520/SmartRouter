@@ -109,12 +109,6 @@
   .desktop-tools .ws-open button > span, .desktop-tools .ws-counts { display: none; }
   .desktop-tools .ws-branch > span { max-width: 58px; }
 }
-.project-skills .ant-space-vertical { gap: 16px; }
-.project-skills .ant-modal-body { max-height: 70vh; overflow: auto; }
-.skill-item { display: flex; align-items: center; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 13px; }
-.skill-item > svg { color: var(--text-2); }
-.skill-item > div { flex: 1; overflow-wrap: anywhere; }
-.skill-item p { color: var(--text-2); font-size: 13px; margin: 3px 0 0; }
 .start-sessions { display: grid; margin: 24px auto; width: min(440px, 90%); gap: 4px; }
 .start-sessions button {
   display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 10px 14px;

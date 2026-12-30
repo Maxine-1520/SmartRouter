@@ -13,7 +13,7 @@ import type { NativeCodex } from './native-codex.js';
 import { parseCommand } from './native-commands.js';
 import { AGY_AUTO_COMPACT_TOKENS, type AgyRuntime } from './agy.js';
 import { sessionOptions } from './session-policy.js';
-import { sessionTemplate, nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
+import { authId, sessionTemplate, nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
 type Frame = Record<string, unknown>;
 type Restorable = Pick<Job, 'keyId' | 'sessionId' | 'message'>;
@@ -42,8 +42,8 @@ export interface ChatContext {
   isForking?(sessionId: string): boolean;
   isChanging?(sessionId: string): boolean;
   isBinding?(projectPath: string): boolean;
-  loadNativeModels?(): Promise<unknown>;
-  knownModelLimit?(model: string): number | undefined;
+  loadNativeModels?(key: KeyRecord): Promise<unknown>;
+  knownModelLimit?(model: string, key: KeyRecord): number | undefined;
   /** 当前缓存的额度：客户端连上时先推一次 */
   quota?(): unknown;
   /** 停止单个后台任务后的复查时间（毫秒），测试时缩短 */
@@ -647,7 +647,7 @@ class Bridge implements TunnelPeer {
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {
-      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision });
+      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision });
       this.upstreamReady();
       return;
     }
@@ -672,7 +672,7 @@ class Bridge implements TunnelPeer {
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision, host });
+    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision, host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();
@@ -826,7 +826,7 @@ class Bridge implements TunnelPeer {
       try { controlOnly = ['status', 'pause', 'clear'].includes(parseCommand(frame.content).kind); }
       catch { /* 无效指令不能借用纯控制的豁免，仍按普通请求校验 */ }
     }
-    if (!controlOnly && native && typeof rawOptions.model === 'string' && !providerDenied(this.key, provider)) await ctx.loadNativeModels?.();
+    if (!controlOnly && native && typeof rawOptions.model === 'string' && !providerDenied(this.key, provider)) await ctx.loadNativeModels?.(this.key);
     const currentKey = ctx.state.byDigest(this.key.digest);
     if (!projectPath || !currentKey?.projects.includes(projectPath)) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
     // 旧客户端省略版本时在入队前取快照。原生线程只操作 VPS，不依赖电脑目录。
@@ -854,7 +854,7 @@ class Bridge implements TunnelPeer {
     const resolve = (revision = requested.contextRevision): RunContext => controlOnly
       ? { engine: 'native', model: '', contextRevision: ctx.state.contextRevision, contextManaged: false }
       : resolveRunContext(ctx.state, currentKey.id, engine, { ...requested, contextRevision: revision },
-          native && typeof requested.model === 'string' ? ctx.knownModelLimit?.(requested.model) : undefined);
+          native && typeof requested.model === 'string' ? ctx.knownModelLimit?.(requested.model, currentKey) : undefined);
     let initial: RunContext;
     try { initial = resolve(); }
     catch (error) { return this.rejectContext(frame, error); }

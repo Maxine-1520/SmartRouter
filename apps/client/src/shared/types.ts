@@ -34,6 +34,8 @@ export interface KeyPolicy extends ArtifactPolicy {
   host: boolean;
   files: boolean;
   projectSkills?: boolean;
+  publicSkills?: boolean;
+  personalSkills?: boolean;
   native: boolean;
   /** 受限模式仅开放本 Key 的原生线程。 */
   nativeOnly?: boolean;
@@ -104,6 +106,7 @@ export interface Skill {
   scope: string;
   enabled: boolean;
   canToggle: boolean;
+  conflict?: boolean;
   displayName?: string;
   shortDescription?: string;
   defaultPrompt?: string;
@@ -345,7 +348,7 @@ export interface ClientApi {
     skills?(projectId: string): Promise<Skill[]>;
     skill?(projectId: string, id: string): Promise<{ skill: Skill; content: string }>;
     toggleSkill?(projectId: string, id: string, enabled: boolean): Promise<Skill>;
-    createSkill?(projectId: string, input: { name: string; description: string; instructions: string }): Promise<Skill>;
+    createSkill?(projectId: string, input: { name: string; description: string; instructions: string; scope?: 'repo' | 'user' }): Promise<Skill>;
     me(): Promise<Me>;
     projects(): Promise<Project[]>;
     /** folder：电脑上必填（本机文件夹）；手机不传 */

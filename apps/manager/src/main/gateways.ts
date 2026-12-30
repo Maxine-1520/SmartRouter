@@ -5,6 +5,8 @@ import {
   gatewayAdmin,
   installGateway,
   issueKey,
+  rotateKey,
+  ticketAuthId,
   probeGateway,
   readSessionFacts,
   refreshTicket,
@@ -18,6 +20,8 @@ import type { Fleet } from './fleet';
 import type { TicketStore } from './store';
 import type { ContextPolicy } from '../shared/context';
 import { contextRequest, type ContextRequest } from './context';
+import { checkedOwner, checkedReview, confirmedKey, confirmedSkills, confirmedUsers, requireOwner } from './users';
+import { supportsUsers, toMutation, toChange, USERS_MIN_VERSION, type IssuedKey, type KeyOwner, type KeyReview, type PublicChange, type UserMutation } from '../shared/users';
 
 export const BUNDLED_GATEWAY_VERSION = GATEWAY_VERSION;
 
@@ -117,7 +121,14 @@ export class GatewayService {
         view.runtime = { active: status.active, queued: status.queued, limits: status.limits, byProvider: status.byProvider, memoryWaiting: status.memoryWaiting, perKey: status.perKey };
         view.tls = status.tls;
         // 本机是否保存了这把 Key 的完整凭证（以前签发的、或在别的电脑上签发的没有）
-        view.keys = keys.map((k) => ({ ...k, saved: this.tickets.has(id, k.id) }));
+        view.keys = keys.map(k => {
+        let saved = this.tickets.has(id, k.id);
+        if (saved && k.authId) {
+          try { saved = ticketAuthId(this.tickets.get(id, k.id) ?? '') === k.authId; }
+          catch { saved = false; }
+        }
+        return { ...k, saved };
+      });
       }
     } catch (error) {
       view.error = (error as Error).message;
@@ -137,19 +148,97 @@ export class GatewayService {
     });
   }
 
-  issue(id: string, note: string, name: string) {
+  private saveTicket(id: string, issued: IssuedKey): IssuedKey {
+    try {
+      this.tickets.set(id, issued.id, issued.ticket);
+      return issued;
+    } catch {
+      // 签发或轮换已经在网关成功，必须让管理员有一次手动保存的机会。
+      return { ...issued, saved: false };
+    }
+  }
+
+  issue(id: string, note: string, name: string, owner?: string) {
     return this.serial(id, async () => {
       const { ssh } = this.fleet.connection(id);
       const prefix = await this.prefix(id);
-      const issued = await issueKey(ssh, prefix, await this.manifest(id), note.slice(0, 120), name.slice(0, 40));
-      // 加密保存完整凭证，之后可在 Key 列表里随时再复制
-      this.tickets.set(id, issued.id, issued.ticket);
-      return issued;
+      const manifest = await this.manifest(id);
+      if (supportsUsers(manifest.version)) {
+        const current = confirmedUsers(await gatewayAdmin(ssh, prefix, manifest, { op: 'users.list' }, { idempotent: true }));
+        if (owner !== undefined && !current.users.some(u => u.id === owner && u.enabled)) throw Error('请选择启用中的用户');
+        if (owner === undefined && current.users.length) throw Error('创建用户后，签发 Key 必须指定所属用户');
+      } else if (owner !== undefined) throw Error('请先升级网关到 ' + USERS_MIN_VERSION);
+      const issued = await issueKey(ssh, prefix, manifest, note.slice(0, 120), name.slice(0, 40), owner);
+      return this.saveTicket(id, issued);
+    });
+  }
+
+  /** 写操作一律单次提交，使用打开编辑器时的快照版本。每台服务器复用原管理队列。 */
+  private userAdmin<T>(id: string, run: (
+    send: <R>(body: Record<string, unknown>, read?: boolean) => Promise<R>,
+    manifest: GatewayManifest, prefix: string,
+  ) => Promise<T>) {
+    return this.serial(id, async () => {
+      const manifest = await this.manifest(id);
+      if (!supportsUsers(manifest.version)) throw Error('请先升级网关到 ' + USERS_MIN_VERSION);
+      const prefix = await this.prefix(id);
+      return run((body, read = false) => gatewayAdmin(this.fleet.connection(id).ssh, prefix, manifest, body,
+        { idempotent: read }), manifest, prefix);
+    });
+  }
+
+  users(id: string) {
+    return this.userAdmin(id, async send => confirmedUsers(await send({ op: 'users.list' }, true)));
+  }
+
+  saveUser(id: string, input: UserMutation) {
+    return this.userAdmin(id, async send => {
+      const value = toMutation(input);
+      return confirmedUsers(await send({ op: 'users.save', ...value }), value);
+    });
+  }
+
+  bindUser(id: string, owner: KeyOwner) {
+    return this.userAdmin(id, async send => {
+      const target = checkedOwner(owner);
+      requireOwner(await send({ op: 'keys.list' }, true), target, 'bind');
+      return confirmedKey(await send({ op: 'keys.bindUser', ...target }), target);
+    });
+  }
+
+  rotate(id: string, owner: KeyOwner, name: string) {
+    return this.userAdmin(id, async (send, manifest, prefix) => {
+      const target = checkedOwner(owner);
+      requireOwner(await send({ op: 'keys.list' }, true), target, 'rotate');
+      const issued = await rotateKey(this.fleet.connection(id).ssh, prefix, manifest, target.id, target.userId, target.revision, name.slice(0, 40));
+      return this.saveTicket(id, issued);
+    });
+  }
+
+  approveSkills(id: string, owner: KeyReview, path: string) {
+    return this.userAdmin(id, async send => {
+      const target = checkedReview(owner);
+      requireOwner(await send({ op: 'keys.list' }, true), target, 'review', path);
+      return confirmedKey(await send({ op: 'keys.approveSkills', id: target.id, revision: target.revision, path }), target, path);
+    });
+  }
+
+  publicSkills(id: string) {
+    return this.userAdmin(id, async send => confirmedSkills(await send({ op: 'skills.public' }, true)));
+  }
+
+  publishSkill(id: string, input: PublicChange) {
+    return this.userAdmin(id, async send => {
+      const change = toChange(input);
+      return confirmedSkills(await send({ op: 'skills.publish', ...change }), change);
     });
   }
 
   async updateKey(id: string, keyId: string, patch: KeyPatch) {
-    const updated = await this.direct<GatewayKeyView>(id, { op: 'keys.update', id: keyId, ...patch });
+    if ((patch.policy?.publicSkills || patch.policy?.personalSkills) && (!patch.policy.nativeOnly || patch.policy.restrictReads)) {
+      throw Error('公共和个人技能仅限未限制项目外读取的原生 Key');
+    }
+    const updated = await this.direct<GatewayKeyView>(id, { ...patch, op: 'keys.update', id: keyId });
     // 0.31.0 以前的网关不认识 providers，会直接忽略：不能让界面以为已经改好了
     if (patch.providers && !Array.isArray(updated?.providers)) throw new Error('这台服务器的网关版本过旧，不支持设置 Key 的可用类型，请先更新网关');
     if (patch.policy && (!updated?.policy || Object.entries(patch.policy).some(([k, v]) => updated.policy?.[k as keyof NonNullable<KeyPatch['policy']>] !== v))) {
@@ -174,18 +263,30 @@ export class GatewayService {
    * 并更新本机保存的版本；网关还没升级或连不上时返回原样保存的凭证。
    */
   async savedTicket(id: string, keyId: string): Promise<string | undefined> {
-    const saved = this.tickets.get(id, keyId);
-    if (!saved) return undefined;
-    try {
-      const manifest = await this.manifest(id);
-      const info = await this.admin<GatewayInfo>(id, { op: 'gateway.info' }, true);
-      if (!info.tls) return saved;
-      const fresh = refreshTicket(saved, info.origin ?? manifest.origin ?? null);
-      if (fresh !== saved) this.tickets.set(id, keyId, fresh);
-      return fresh;
-    } catch {
-      return saved;
-    }
+    // 不能在轮换前读出旧票据，等轮换提交后再用旧票据覆盖新记录。
+    return this.serial(id, async () => {
+      const saved = this.tickets.get(id, keyId);
+      if (!saved) return;
+      let manifest: GatewayManifest;
+      try { manifest = await this.manifest(id); }
+      catch { return saved; }
+      const { ssh } = this.fleet.connection(id);
+      const prefix = await this.prefix(id);
+      if (supportsUsers(manifest.version)) {
+        const keys = await gatewayAdmin<GatewayKeyView[]>(ssh, prefix, manifest, { op: 'keys.list' }, { idempotent: true });
+        const key = keys.find(k => k.id === keyId);
+        if (!key || key.revokedAt || (key.authId ?? key.id) !== ticketAuthId(saved)) {
+          throw Error('Key 已撤销或在其他管理端轮换，请刷新后核对');
+        }
+      }
+      try {
+        const info = await gatewayAdmin<GatewayInfo>(ssh, prefix, manifest, { op: 'gateway.info' }, { idempotent: true });
+        if (!info.tls) return saved;
+        const fresh = refreshTicket(saved, info.origin ?? manifest.origin ?? null);
+        if (fresh !== saved) this.tickets.set(id, keyId, fresh);
+        return fresh;
+      } catch { return saved; }
+    });
   }
 
   projects(id: string) {

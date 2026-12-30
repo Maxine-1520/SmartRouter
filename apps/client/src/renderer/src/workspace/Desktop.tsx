@@ -66,7 +66,7 @@ function Desk({ project, conn, sessionId, children, title, onSplitMode }: Props)
       {w.ref &&
         <Button type="text" size="small" className="desk-action" aria-label="项目文件" aria-pressed={w.panel === 'files'} title="项目文件 (Ctrl+Shift+E)" icon={<Files size={15}/>}
           onClick={w.panel === 'files' ? w.closePanel : w.openFiles}><span className="desk-caption">文件</span>{w.pendingEdits ? ' · ' + w.pendingEdits : ''}</Button>}
-      {sessionId && conn.policy?.projectSkills && <ProjectSkills key={context} projectId={project.projectId}/>}
+      {sessionId && <ProjectSkills key={context} projectId={project.projectId} conn={conn}/>}
       {sessionId && window.localPreview && <Button className="desk-action" title="本地网页预览" aria-label="预览" aria-pressed={preview} type="text" size="small" icon={<Globe2 size={15}/>}
         onClick={() => { w.closePanel(); showPreview(!preview); }}><span className="desk-caption">预览</span></Button>}
       <WorkspaceTools/>

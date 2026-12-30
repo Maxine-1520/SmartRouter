@@ -1,6 +1,6 @@
 # 在 SmartRouter 中使用 Codex 研究工作台
 
-研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[工作台集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.9.1`，网关为 `0.53.0`，VS Code 扩展为 `0.4.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
+研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[工作台集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.9.1`，网关为 `0.54.0`，VS Code 扩展为 `0.4.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
 
 ## 先选执行位置
 
@@ -15,7 +15,7 @@
 
 ## 从测试实例开始
 
-1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。确认管理端显示网关 `0.53.0`。VS Code 要求网关提供 Key 策略。
+1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。确认管理端显示网关 `0.54.0`。VS Code 要求网关提供 Key 策略。
 2. 核对 CloudCLI 和 Codex。部署脚本 `vps/agent/agent.py` 固定 CloudCLI 1.37.7，其随附的 Codex 可以单独更新。网关默认查找 `/opt/safe-code/cloudcli/node_modules/@openai/codex/bin/codex.js`，与服务器 PATH 上的其他版本可能不同。用维护模块检查 Codex 版本、模型和当前工作账户的登录状态。离线协议测试使用 0.179.0。版本变化后请再次测试。
 3. 在“全体网关管理”中签发**测试 Key**，在“可用”里开通 Codex，打开“策略”。建议先勾选“仅限原生 Codex”，需要看文件时再启用只读浏览。保留默认工作区限制，关闭 SSH 和提权审批，暂不开启原生完全放行。自己的日常兼容 Key 可以继续使用原设置。
 4. 在 VS Code 扩展菜单选择“从 VSIX 安装”，打开 `apps/vscode/release/smartrouter-workbench.vsix`。在可信工作区打开 SmartRouter 活动栏，点击插头，输入管理端签发的 `cf2.` Key。也可使用本分支的 Windows 客户端。iPhone 网页由新版网关内嵌。Android 原生应用须从同一分支重新打包。
@@ -39,7 +39,23 @@
 - Git 面板可查看当前差异、暂存、提交、切换分支及管理工作树。推送前检查目标分支与远端地址。
 - 终端从已确认目录启动，继承 Windows 当前用户权限，可以操作项目以外的内容。终端命令由使用者自行核对。
 - 预览用于本机运行的网站。先启动本机开发服务，打开预览并输入本地地址。选点后将反馈加入草稿，复核后发送。
-- Codex 项目技能由管理员在 Key 策略中开启。技能保存在 VPS 托管项目的 `.agents/skills` 下。导入只生成可检查的文本草稿。启停会修改服务器工作账户的 Codex 技能配置。仅为可信项目授权。启用了限制读取的 Key 无此入口。
+- 点击“技能”可检查源码和来源，将选中的技能插入草稿。导入只创建可编辑的文本草稿，校对后再保存。启用了限制读取的 Key 无此入口。
+
+<a id="users"></a>
+
+## 用户与 Codex 技能（网关 0.54 起）
+
+在网关中心创建用户，按姓名旁的稳定 ID 核对归属，再为该用户签发 Key。注册首名用户后，新签发必须指定已启用的用户。同一用户名下的 Key 仍各自持有项目。旧 Key 保留原环境，只有没有归属、项目、绑定或定时任务的 Key 才可直接指派。存在数据时先做迁移预检。变更 Linux 账户需准备对应的执行环境，缺失时停止派发。
+
+- **轮换与停用**　轮换后用新票据连接，旧票据和旧文件 ID 立即失效。项目、历史、用户和个人目录使用稳定 ID。管理端会检查本机保存的票据是否仍有效。撤销单把 Key 不会禁用其他 Key。停用用户则断开其全部连接，取消排队、停止运行及传输。重新启用不会自动发送此前取消的消息。
+- **执行范围**　0.54 的映射 Key 仅开放原生 Codex，使用按用户划分的 HOME、CODEX_HOME、临时文件和配置。每个用户需独立登录或配置已获授权的模型。未配置独立 Linux 身份时，这些目录仍在同一系统账户下，只适合互相信任的使用者。拥有完全放行的程序仍能访问该系统账户可见的文件。
+- **公共技能**　管理员在“公共技能”内创建或导入，审核后发布。授权 Key 可读、可用，不能更改共享条目。修改公共内容会停止受影响的运行，使用者需要重新核对后再发。
+- **个人技能**　保存在该用户的 `~/.agents/skills`。拥有个人技能权限的 Key 可在多个项目中查看源码、新建、导入和启停。停用状态按用户持久化。
+- **项目技能**　新建内容保存在当前托管项目的 `.agents/skills`。管理端划入项目后，先审核随项目转入的 SKILL.md、脚本和资源，再逐项确认。未迁移旧 Key 的项目技能仍使用原来工作账户的 Codex 配置。
+
+开启所需范围后，在 Windows 顶栏或手机 Codex 输入区打开“技能”。同名时用 `$report@user`、`$report@repo`、`$report@admin` 分别指向个人、项目和公共技能。也可先选择来源，再点“插入草稿”。未指明来源且同名条目都可用时会提示冲突。仅导入 SKILL.md 的名称、描述和正文，不随之运行脚本或下载资源。
+
+Codex 还可能发现仓库上层、系统账户、系统内置和管理员目录。参见 [Codex 技能来源](https://learn.chatgpt.com/docs/build-skills)与 [App Server 协议](https://learn.chatgpt.com/docs/app-server)。网关先用相同用户环境预检，在执行进程传入禁用列表，调用前复查实际来源。若 CLI 无法核实配置或技能清单，直接停止该轮。停用技能不清除已有对话中的文字，也不能阻止拥有文件权限的程序自行读取文件。
 
 <a id="artifacts"></a>
 
@@ -174,6 +190,8 @@ flowchart LR
 | `codexWorkspaceOnly` | 关 | 强制兼容 Codex 请求 `acceptEdits`，原生 Codex 使用 `never` 审批策略。不会为 Claude、Antigravity 提供同等限制 |
 | `host` | 开 | 允许桌面端登记 SSH 主机。关闭后停止网关回连，既有记录里的目录名和曾授权的主机配置仍可能存在 |
 | `files` | 关 | 允许只读浏览受管 VPS 项目文本，接收原生轮次的临时差异 |
+| `publicSkills` / `personalSkills` | 关 | 已映射用户分别获得公共只读和个人技能权限，限制读取时关闭 |
+| `projectSkills` | 关 | 管理当前托管项目的技能，移交待审核或限制读取时关闭 |
 | `artifactDownload` / `artifactPreview` | 关 | 分别允许下载与预览成果。两者均需 `files` |
 | `artifactCrossProject` | 关 | 允许从同一 Key 下其他项目获取成果。需先开放下载或预览，不能与 `restrictReads` 同用 |
 | `artifactMaxBytes` | 256 MiB | 单文件字节上限，最高 4 GiB。预览最多 16 MiB |
@@ -225,6 +243,10 @@ pnpm build:client
 pnpm --filter @claudefans/client test:workbench
 pnpm --filter @claudefans/client test:preview
 pnpm --filter @claudefans/client test:artifacts
+pnpm --filter @claudefans/client test:skills
+pnpm --filter @claudefans/mobile test:workbench
+pnpm --filter @claudefans/manager test:users
+pnpm --filter @claudefans/manager test:users-ui
 pnpm --filter @claudefans/mobile test:artifacts
 pnpm --filter @claudefans/mobile build:web
 ```

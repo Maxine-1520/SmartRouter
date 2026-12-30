@@ -40,6 +40,7 @@ function adminCall(stateDir: string, request: unknown): Promise<unknown> {
     let data = '';
     socket.setTimeout(30_000, () => socket.destroy(new Error('管理通道超时')));
     socket.on('connect', () => socket.write(JSON.stringify(request) + '\n'));
+    socket.setEncoding('utf8');
     socket.on('data', (chunk) => (data += chunk));
     socket.on('end', () => {
       try {
@@ -97,7 +98,7 @@ async function main() {
     const origin = option('--origin');
     if (!origin || !/^https:\/\/[^/\s]+$/.test(origin)) throw new Error('缺少 --origin https://ip');
     const secret = newSecret();
-    const reply = (await adminCall(config.stateDir, { op: 'keys.issue', digest: digestOf(secret), note: option('--note') ?? '' })) as { value?: { id: string }; error?: string };
+    const reply = (await adminCall(config.stateDir, { op: 'keys.issue', digest: digestOf(secret), note: option('--note') ?? '', userId: option('--user') })) as { value?: { id: string }; error?: string };
     if (reply.error) throw new Error(reply.error);
     const out = option('--out');
     const ticket = makeTicket(origin, secret, option('--name') ?? '');

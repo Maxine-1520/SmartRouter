@@ -12,7 +12,11 @@ import { guidanceFor, projectInput, serverGuidance } from './hostssh.js';
 import { managedRoot } from './project-files.js';
 import { sessionTemplate, nativeFullAllowed, policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
+import type { UserEnvironment } from './user-environment.js';
+import { prepareNativeSkills, skillLaunchArgs } from './skills.js';
+
 interface Config {
+  environment?(key: KeyRecord): UserEnvironment | undefined;
   stateDir: string;
   workRoot: string;
   state: GatewayState;
@@ -26,6 +30,7 @@ interface Run {
   session: NativeSession;
   key: KeyRecord;
   rpc?: NativeChannel;
+  skills?: Awaited<ReturnType<typeof prepareNativeSkills>>;
   approvals?: NativeApprovals;
   started: boolean;
   restrictReads: boolean;
@@ -132,15 +137,22 @@ export class NativeCodex extends NativeHistory {
     }
     const root = await managedRoot(this.cfg.workRoot, run.key.id, s.projectPath);
     this.requireLive(run);
-    const launcher = codexLauncher(this.cfg.codexBin);
+    const environment = this.cfg.environment?.(run.key);
+    if (run.key.userId && !environment) throw new NativeInputError('用户执行环境未就绪，请管理员核对映射。');
+    const base = codexLauncher(this.cfg.codexBin);
+    const launcher = base && await skillLaunchArgs(base, run.key, root, environment, this.cfg.codexHome);
+    this.requireLive(run);
     if (!launcher && !this.cfg.open) throw new NativeInputError('找不到 Codex 可执行文件。');
     const handlers: ChannelHandlers = {
       event: (method, params, id) => this.event(run, method, params, id),
       closed: () => this.finish(run, 'Codex 连接已中断。请查看历史，确认结果后再重试。'),
     };
-    const rpc = run.rpc = this.cfg.open?.(root, handlers) ?? new CodexChannel(launcher!, root, this.cfg.codexHome, handlers);
+    const rpc = run.rpc = this.cfg.open?.(root, handlers) ?? new CodexChannel(launcher!, root, environment?.codexHome ?? this.cfg.codexHome, handlers, environment?.env);
     run.approvals = new NativeApprovals(rpc, root, (frame) => this.emit(run, frame, false));
     await rpc.request('initialize', { clientInfo: { name: 'smartrouter_gateway', version: '1' }, capabilities: { experimentalApi: true } });
+    this.requireLive(run);
+    const skills = run.skills = await prepareNativeSkills(
+      (method, params) => rpc.request(method, params as Frame), run.key, root, environment, display);
     this.requireLive(run);
     const model = typeof options.model === 'string' ? options.model : undefined;
     const effort = typeof options.effort === 'string' ? options.effort : undefined;
@@ -177,7 +189,8 @@ export class NativeCodex extends NativeHistory {
     }
     this.requireLive(run);
     const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads, run.fullAccess);
-    const context = hasCodexContext(options) ? { config: {
+    const context = hasCodexContext(options) || Object.keys(skills.config).length ? { config: {
+      ...skills.config,
       ...('config' in request ? request.config : {}),
       ...(options.modelContextWindow !== undefined && { model_context_window: options.modelContextWindow }),
       ...(options.modelAutoCompactTokenLimit !== undefined && { model_auto_compact_token_limit: options.modelAutoCompactTokenLimit }),
@@ -195,6 +208,8 @@ export class NativeCodex extends NativeHistory {
     if (!checked || typeof thread?.id !== 'string' || !thread.id || (original && thread.id !== original) ||
         thread.cwd !== root) throw new NativeInputError(sandboxError);
     const { access, approval: policy } = checked;
+    await skills.verify();
+    this.requireLive(run);
     const threadId = s.threadId = thread.id;
     s.access = access;
     s.approval = policy;
@@ -230,7 +245,7 @@ export class NativeCodex extends NativeHistory {
       }
       const collaborationMode = run.model ? { mode: command.kind === 'plan' ? 'plan' : 'default',
         settings: { model: run.model, reasoning_effort: effort ?? result.reasoningEffort ?? null, developer_instructions: null } } : undefined;
-      response = await rpc.request('turn/start', { threadId, input: modelInput(projectInput(text, run.key.projectPrompts?.[s.projectPath]), options), model, effort, collaborationMode });
+      response = await rpc.request('turn/start', { threadId, input: [...modelInput(projectInput(text, run.key.projectPrompts?.[s.projectPath]), options), ...skills.input], model, effort, collaborationMode });
     }
     const turnId = (response.turn as Frame | undefined)?.id;
     if (!this.live(run)) return;
@@ -355,7 +370,9 @@ export class NativeCodex extends NativeHistory {
     if (!this.live(run) || !run.rpc || !run.turnId || run.canceling || run.compact || !this.authorized(run)) return false;
     const expectedTurnId = run.turnId;
     try {
-      const { turnId } = await run.rpc.request('turn/steer', { threadId: run.session.threadId, expectedTurnId, input: modelInput(text, {}) });
+      const selected = await run.skills?.steer(text);
+      if (!this.live(run) || run.canceling || !this.authorized(run) || run.turnId !== expectedTurnId) return false;
+      const { turnId } = await run.rpc.request('turn/steer', { threadId: run.session.threadId, expectedTurnId, input: [...modelInput(text, {}), ...(selected ?? [])] });
       if (turnId !== expectedTurnId || !this.authorized(run)) return false;
       this.record(run.session, { kind: 'text', role: 'user', id: 'ij-' + clientMessageId, clientMessageId, interject: true, content: text });
       return true;

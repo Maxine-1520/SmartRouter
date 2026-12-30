@@ -139,26 +139,83 @@ export function makeTicket(origin: string, secret: string, name: string): string
   return 'cf2.' + Buffer.from(JSON.stringify({ u: origin, k: secret, n: name })).toString('base64url');
 }
 
+/** 只有支持用户归属的运行中网关才可签发或轮换用户 Key，防止旧版静默忽略 userId。 */
+function requireUsers(version: string) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (!match || !(Number(match[1]) > 0 || Number(match[2]) >= 54)) {
+    throw new GatewayOpError('gateway_outdated', '用户 Key 需要网关 0.54.0 或更高版本');
+  }
+}
+
+const accountKey = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{16}$/.test(value);
+const keyDigest = (secret: string) => createHash('sha256').update(secret).digest('hex');
+
+/** 本机保存的票据是否仍对应网关当前凭据，轮换不改变稳定 Key ID。 */
+export function ticketAuthId(ticket: string): string | undefined {
+  const m = /^cf[12]\.(.+)$/s.exec(ticket.trim());
+  if (!m) return;
+  try {
+    const { k } = JSON.parse(Buffer.from(m[1]!, 'base64url').toString('utf8'));
+    if (typeof k === 'string' && /^[A-Za-z0-9_-]{43}$/.test(k)) return keyDigest(k).slice(0, 16);
+  } catch { /* 非当前格式 */ }
+}
+
+async function ticketOrigin(ssh: SshSupervisor, prefix: string, manifest: GatewayManifest, mapped: boolean) {
+  if (mapped) requireUsers(manifest.version);
+  const info = await gatewayAdmin<GatewayInfo>(ssh, prefix, manifest, { op: 'gateway.info' }, { idempotent: true });
+  if (mapped) requireUsers(info.version);
+  if (!info.tls) throw new GatewayOpError('gateway_outdated', '这台网关版本过旧（0.18.0 以前），新版客户端连不上。请先点"更新网关"，再签发 Key。');
+  const origin = info.origin ?? manifest.origin;
+  if (!origin) throw new GatewayOpError('origin_missing', '网关没有配置公网地址，请重新安装网关。');
+  return origin;
+}
+
+type IssuedRecord = { id: string; userId?: string; authId?: string };
+
 /**
  * 签发 Key：秘密只在本机生成，服务器只登记摘要；按摘要登记是幂等的，
  * 网络中断时用同一摘要重试即可，不会出现"服务器上有 Key、本机却没拿到"的情况。
  */
-export async function issueKey(ssh: SshSupervisor, prefix: string, manifest: GatewayManifest, note: string, name: string): Promise<{ id: string; ticket: string }> {
-  const info = await gatewayAdmin<GatewayInfo>(ssh, prefix, manifest, { op: 'gateway.info' }, { idempotent: true });
-  if (!info.tls) throw new GatewayOpError('gateway_outdated', '这台网关版本过旧（0.18.0 以前），新版客户端连不上。请先点"更新网关"，再签发 Key。');
-  const origin = info.origin ?? manifest.origin;
-  if (!origin) throw new GatewayOpError('origin_missing', '网关没有配置公网地址，请重新安装网关。');
+export async function issueKey(ssh: SshSupervisor, prefix: string, manifest: GatewayManifest, note: string, name: string, userId?: string): Promise<{ id: string; ticket: string }> {
+  if (userId !== undefined && !accountKey(userId)) throw Error('用户 ID 无效');
+  const origin = await ticketOrigin(ssh, prefix, manifest, userId !== undefined);
   const secret = randomBytes(32).toString('base64url');
-  const digest = createHash('sha256').update(secret).digest('hex');
-  let record: { id: string } | undefined;
+  const digest = keyDigest(secret);
+  let record: IssuedRecord | undefined;
   for (let attempt = 0; attempt < 3 && !record; attempt++) {
     try {
-      record = await gatewayAdmin<{ id: string }>(ssh, prefix, manifest, { op: 'keys.issue', digest, note }, { idempotent: true });
+      record = await gatewayAdmin<IssuedRecord>(ssh, prefix, manifest, {
+        op: 'keys.issue', digest, note, ...(userId !== undefined && { userId }),
+      }, { idempotent: true });
     } catch (error) {
       if (!(error instanceof SshError) || attempt === 2) throw error;
     }
   }
-  return { id: record!.id, ticket: makeTicket(origin, secret, name) };
+  if (!record || (userId !== undefined &&
+      (record.userId !== userId || !accountKey(record.id) || record.authId !== digest.slice(0, 16)))) {
+    throw Error('网关未确认相同的 Key 凭据和用户归属，请刷新后核对');
+  }
+  return { id: record.id, ticket: makeTicket(origin, secret, name) };
+}
+
+/** 轮换只提交一次。若应答中断，通过认证 ID 确认是否已落地，不重复使票据失效。 */
+export async function rotateKey(ssh: SshSupervisor, prefix: string, manifest: GatewayManifest,
+  id: string, userId: string, revision: number, name: string): Promise<{ id: string; ticket: string }> {
+  if (!accountKey(id) || !accountKey(userId) || !Number.isSafeInteger(revision) || revision < 0) throw Error('轮换目标或用户版本无效');
+  const origin = await ticketOrigin(ssh, prefix, manifest, true);
+  const secret = randomBytes(32).toString('base64url');
+  const digest = keyDigest(secret);
+  const matches = (record?: IssuedRecord) => record?.id === id && record.userId === userId && record.authId === digest.slice(0, 16);
+  let record: IssuedRecord | undefined;
+  try {
+    record = await gatewayAdmin<IssuedRecord>(ssh, prefix, manifest, { op: 'keys.rotate', id, digest, revision });
+  } catch (error) {
+    if (!(error instanceof SshError) && !(error instanceof GatewayOpError && error.code === 'admin_unreachable')) throw error;
+    const keys = await gatewayAdmin<IssuedRecord[]>(ssh, prefix, manifest, { op: 'keys.list' }, { idempotent: true });
+    record = keys.find(matches);
+  }
+  if (!matches(record)) throw Error('未确认新票据，请刷新 Key 状态后核对');
+  return { id, ticket: makeTicket(origin, secret, name) };
 }
 
 /**

@@ -18,6 +18,7 @@ import type {
   RunningReply,
   ScheduledMessage,
   SearchResult,
+  Skill,
   SessionSummary,
   UsageSummary,
 } from '@shared/types';
@@ -284,6 +285,12 @@ export const api: ClientApi = {
   },
   api: {
     me: () => http<Me>('GET', '/v1/me'),
+    skills: async p => (await http<{ skills: Skill[] }>('GET', '/v1/skills?projectId=' + enc(p), undefined, 45000)).skills,
+    skill: (p, id) => http('GET', '/v1/skills/' + enc(id) + '?projectId=' + enc(p), undefined, 45000),
+    createSkill: async (p, input) =>
+      (await http<{skill: Skill}>('POST', '/v1/skills?projectId=' + enc(p), input, 45000)).skill,
+    toggleSkill: async (p, id, enabled) =>
+      (await http<{skill: Skill}>('PUT', '/v1/skills/' + enc(id) + '?projectId=' + enc(p), {enabled}, 45000)).skill,
     projects: async () => (await http<{ projects: Project[] }>('GET', '/v1/projects')).projects,
     createProject: async (name, folder) => (await http<{ project: Project }>('POST', '/v1/projects', folder ? { name, folder } : { name })).project,
     setPrompt: (id, before, after) => http('PUT', '/v1/projects/' + enc(id) + '/prompt', { before, after }),

@@ -1,4 +1,4 @@
-import { ClaudeFilled, CopyOutlined, GeminiFilled, OpenAIOutlined, ReloadOutlined } from '@ant-design/icons';
+import { ClaudeFilled, GeminiFilled, OpenAIOutlined, ReloadOutlined } from '@ant-design/icons';
 import {
   Alert,
   App as AntApp,
@@ -26,6 +26,9 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch, KeyPolicy, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
 import { ArtifactFields } from './ArtifactFields';
+import type { IssuedKey } from '@shared/users';
+import { UsersCard, useGatewayUsers, userOptions, type Directory } from './UsersCard';
+import { KeyUserDialog, SkillPermissions, TicketView } from './KeyUserDialog';
 import { ago } from '../format';
 import { LoadText } from './LoadText';
 import { ContextPolicyCard } from './ContextPolicyCard';
@@ -121,6 +124,12 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
   const { message } = AntApp.useApp();
   const [installing, setInstalling] = useState(false);
   const [issuing, setIssuing] = useState(false);
+  const [maintaining, setMaintaining] = useState<string>();
+  const directory = useGatewayUsers(server.id, status?.installed && status.active ? status.version : undefined);
+  const refreshDirectory = () => {
+    void directory.reload();
+    void onRefresh().catch(e => message.error(cleanError(e)));
+  };
   const [projects, setProjects] = useState<CloudProjectView[]>();
   const [busy, setBusy] = useState(false);
   /** Key ID 太长，不放进表格（挤不下会错位），点"Key ID"按钮在弹窗里列出 */
@@ -133,6 +142,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
       await fn();
       if (ok) message.success(ok);
       await onRefresh();
+      void directory.reload();
     } catch (e) {
       message.error(cleanError(e));
     } finally {
@@ -156,6 +166,16 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
   if (!status) return <Spin style={{ margin: 40 }} />;
   const usable = status.installed && status.active;
   const keys = status.keys ?? [];
+  const record = keys.find(k => k.id === maintaining);
+  const policyKey = keys.find(k => k.id === editing?.id);
+  const userFor = (key: GatewayKeyView) => directory.value?.users.find(u => u.id === key.userId);
+  const enabledKey = (key: GatewayKeyView) => !key.revokedAt && (!key.userId || userFor(key)?.enabled === true);
+  const keyState = (key: GatewayKeyView) => {
+    if (key.revokedAt) return <Tag color="red">已撤销</Tag>;
+    if (!key.userId) return <Tag color="green">有效</Tag>;
+    const owner = userFor(key);
+    return owner?.enabled ? <Tag color="green">有效</Tag> : <Tag>{owner ? '用户停用' : '待核对'}</Tag>;
+  };
   const keyNote = (id: string | null) => (id ? (keys.find((k) => k.id === id)?.note || id) : '');
   const fullSupported = !!status.version && !olderVersion(status.version, '0.42.0');
   const providersSupported = Boolean(status.version) && !olderVersion(status.version!, '0.31.0');
@@ -204,15 +224,17 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
         {status.legacy && <Alert type="info" showIcon style={{ marginTop: 8 }} message="检测到手动运行的网关。接管后改由系统服务运行，开机自启、崩溃自动重启；已有的 Key 和项目归属全部保留。" />}
       </Card>
 
+      {usable && <UsersCard server={server} keys={keys} directory={directory} refresh={() => void onRefresh().catch(() => undefined)} />}
+
       {usable && <ContextPolicyCard server={server} keys={keys} version={status.version} />}
 
       {usable && status.runtime && <LimitsCard limits={status.runtime.limits} onSave={(limits) => run(() => api.gateway.setLimits(server.id, limits), '限额已保存')} />}
 
       {usable && (
-        <Card size="small" title={`Key（${keys.filter((k) => !k.revokedAt).length} 把有效）`} extra={
+        <Card size="small" title={`Key（${keys.filter(enabledKey).length} 把有效）`} extra={
             <Space>
               <Button onClick={() => setKeyIdsOpen(true)} disabled={!keys.length}>Key ID</Button>
-              <Button type="primary" onClick={() => setIssuing(true)}>签发 Key</Button>
+              <Button type="primary" disabled={directory.supported && !directory.ready} onClick={() => setIssuing(true)}>签发 Key</Button>
             </Space>
           }
         >
@@ -220,11 +242,20 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
             size="small"
             rowKey="id"
             dataSource={keys}
+            scroll={{ x: directory.supported ? 970 : 860 }}
             pagination={false}
             locale={{ emptyText: '还没有 Key' }}
             columns={[
-              { title: '备注', dataIndex: 'note', render: (v: string, k) => <NoteEditor value={v} onSave={(note) => onUpdateKey(k.id, { note })} /> },
-              { title: '状态', render: (_, k) => (k.revokedAt ? <Tag color="red">已撤销</Tag> : <Tag color="green">有效</Tag>) },
+              { title: directory.supported ? '备注 / 归属用户' : '备注', dataIndex: 'note', width: directory.supported ? 178 : 130,
+                render: (v: string, k) => <div className="usr-key">
+                  <NoteEditor value={v} onSave={(note) => onUpdateKey(k.id, { note })} />
+                  {directory.supported && <Button size="small" type="link" disabled={busy || !directory.ready}
+                    aria-label={'Key 归属 ' + k.id} onClick={() => setMaintaining(k.id)}>
+                    {k.userId ? (userFor(k)?.name ?? k.userId) + ' · 管理' : k.projects.length ? '未绑定 · 详情' : '绑定用户'}
+                  </Button>}
+                  {directory.supported && !!k.skillReview?.length && <Tag color="orange">技能待审 {k.skillReview.length}</Tag>}
+                </div> },
+              { title: '状态', render: (_, k) => keyState(k) },
               {
                 title: '可用',
                 render: (_, k) => (
@@ -247,9 +278,9 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                     <Button size="small" disabled={busy || !status.version || olderVersion(status.version, '0.43.0')} onClick={() => setGuide({id:k.id,key:k,scope:'',text:k.guidanceTemplate ?? ''})}>提示词</Button>
                     {k.policy && <Button size="small" disabled={busy} onClick={() => setEditing({ id: k.id, policy: k.policy! })}>策略</Button>}
                     {k.saved ? (
-                      <Button size="small" disabled={Boolean(k.revokedAt)} onClick={() => void run(() => api.gateway.copyKey(server.id, k.id), '已复制，可以粘贴到客户端')}>复制 Key</Button>
+                      <Button size="small" disabled={!enabledKey(k)} onClick={() => void run(() => api.gateway.copyKey(server.id, k.id), '已复制，可以粘贴到客户端')}>复制 Key</Button>
                     ) : (
-                      <Tooltip title="这把 Key 是以前（或在别的电脑上）签发的，本机没有保存，需要时请重新签发">
+                      <Tooltip title={k.userId ? '本机未保存当前票据，可能已在其他电脑上轮换。需要时可进入用户归属管理重新轮换。' : '这把 Key 是以前（或在别的电脑上）签发的，本机没有保存，需要时请重新签发'}>
                         <Tag>未保存</Tag>
                       </Tooltip>
                     )}
@@ -296,16 +327,19 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
             {editing && <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               <Alert type="warning" showIcon message="同一 Linux 账号只能用于互相信任的成员。工作区写入限制不隔离文件读取。"
                 description="更改本机控制将断开该 Key 的连接。收紧权限前请先停止运行、取消已有定时消息，并单独核对 Claude 和 Antigravity 开关。" />
-              <Checkbox checked={!!editing.policy.nativeOnly} onChange={(e) => setEditing({ id: editing.id,
+              <Checkbox checked={!!editing.policy.nativeOnly} disabled={!!policyKey?.userId} onChange={(e) => setEditing({ id: editing.id,
                 policy: e.target.checked
                   ? { ...editing.policy, nativeOnly: true, host: false, native: true, nativeFullAccess: undefined, codexWorkspaceOnly: true }
-                  : { ...editing.policy, nativeOnly: false, restrictReads: undefined, nativeFullAccess: undefined, codexWorkspaceOnly: true },
+                  : { ...editing.policy, nativeOnly: false, restrictReads: undefined, nativeFullAccess: undefined, publicSkills: undefined, personalSkills: undefined, codexWorkspaceOnly: true },
               })}>仅限原生 Codex，隐藏兼容会话与服务器额度</Checkbox>
               {editing.policy.nativeOnly && <Alert type="info" showIcon
                 message="仅显示本 Key 创建的托管项目和原生对话。请另外确保已开通 Codex。"
-                description="切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。" />}
+                description={policyKey?.userId ? '此 Key 已绑定用户，需保持原生模式，本机回连保持关闭。' :
+                  '切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。'} />}
               {editing.policy.nativeOnly && <Checkbox disabled={!!editing.policy.nativeFullAccess} checked={!!editing.policy.restrictReads}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined, artifactCrossProject: e.target.checked ? undefined : editing.policy.artifactCrossProject,
+                  publicSkills: e.target.checked ? undefined : editing.policy.publicSkills,
+                  personalSkills: e.target.checked ? undefined : editing.policy.personalSkills,
                   projectSkills: e.target.checked ? undefined : editing.policy.projectSkills } })}>
                 限制命令读取项目外文件（实验性）
               </Checkbox>}
@@ -321,6 +355,8 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                   ...(field === 'files' && !e.target.checked ? { artifactDownload: undefined, artifactPreview: undefined, artifactCrossProject: undefined } : {}),
                   ...(field === 'native' && !e.target.checked ? { nativeFullAccess: undefined } : {}) } })}>{label}</Checkbox>)}
               <ArtifactFields supported={!!status.version && !olderVersion(status.version, '0.53.0')}
+                policy={editing.policy} update={policy => setEditing({ id: editing.id, policy })} />
+              <SkillPermissions supported={directory.supported} record={policyKey}
                 policy={editing.policy} update={policy => setEditing({ id: editing.id, policy })} />
               <Checkbox checked={!!editing.policy.projectSkills} disabled={!!editing.policy.restrictReads || !status.version || olderVersion(status.version, '0.49.0')}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, projectSkills: e.target.checked || undefined } })}>
@@ -351,7 +387,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
               columns={[
                 { title: '备注', dataIndex: 'note', render: (v: string) => v || <Typography.Text type="secondary">（无备注）</Typography.Text> },
                 { title: 'Key ID', dataIndex: 'id', render: (v: string) => <Typography.Text code copyable={{ tooltips: ['复制', '已复制'] }}>{v}</Typography.Text> },
-                { title: '状态', width: 72, render: (_, k) => (k.revokedAt ? <Tag color="red">已撤销</Tag> : <Tag color="green">有效</Tag>) },
+                { title: '状态', width: 108, render: (_, k) => keyState(k) },
               ]}
             />
           </Modal>
@@ -404,7 +440,9 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
       )}
 
       <InstallDialog open={installing} server={server} status={status} onClose={() => setInstalling(false)} onDone={() => void onRefresh()} />
-      <IssueDialog open={issuing} server={server} onClose={() => setIssuing(false)} onDone={() => void onRefresh()} />
+      {issuing && <IssueDialog server={server} directory={directory} onClose={() => setIssuing(false)} onDone={refreshDirectory} />}
+      {record && directory.supported && <KeyUserDialog key={record.id} server={server} record={record}
+        directory={directory} close={() => setMaintaining(undefined)} refresh={refreshDirectory} />}
     </Space>
   );
 }
@@ -544,82 +582,49 @@ export function InstallDialog({ open, server, status, onClose, onDone }: { open:
   );
 }
 
-/** Key 里的网关地址（iPhone 网页版就在这个地址）。 */
-function ticketOrigin(ticket: string): string | undefined {
-  try {
-    const b64 = ticket.slice(4).replace(/-/g, '+').replace(/_/g, '/');
-    const json = new TextDecoder().decode(Uint8Array.from(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0)));
-    const u = (JSON.parse(json) as { u?: unknown }).u;
-    return typeof u === 'string' ? u : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function IssueDialog({ open, server, onClose, onDone }: { open: boolean; server: ServerView; onClose(): void; onDone(): void }) {
+function IssueDialog({ server, directory, onClose, onDone }: { server: ServerView; directory: Directory; onClose(): void; onDone(): void }) {
   const { message } = AntApp.useApp();
   const [note, setNote] = useState('');
-  const [name, setName] = useState('');
+  const [name, setName] = useState('#' + server.index + ' ' + server.host);
+  const [owner, choose] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [issued, setIssued] = useState<{ id: string; ticket: string }>();
-  useEffect(() => {
-    if (open) {
-      setIssued(undefined);
-      setNote('');
-      setName(`#${server.index} ${server.host}`);
-    }
-  }, [open]);
-
+  const [issued, setIssued] = useState<IssuedKey>();
+  const options = userOptions(directory.value);
+  const required = directory.supported && !!options.length;
+  const disabled = busy || (directory.supported && !directory.ready) ||
+    (required && !options.some(u => u.value === owner && !u.disabled));
   const issue = async () => {
+    if (disabled) return;
     setBusy(true);
     try {
-      setIssued(await api.gateway.issue(server.id, note.trim(), name.trim()));
+      setIssued(await api.gateway.issue(server.id, note.trim(), name.trim(), required ? owner : undefined));
       onDone();
     } catch (e) {
       message.error(cleanError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(issued!.ticket);
-      message.success('已复制');
-    } catch {
-      message.error('复制失败，请手动全选复制');
-    }
+      void directory.reload();
+    } finally { setBusy(false); }
   };
 
   return (
-    <Modal
-      open={open}
-      title={issued ? 'Key 已签发' : '签发 Key'}
-      onCancel={onClose}
-      maskClosable={false}
-      footer={issued ? <Button type="primary" onClick={onClose}>我已保存，关闭</Button> : <Space><Button onClick={onClose}>取消</Button><Button type="primary" loading={busy} onClick={() => void issue()}>签发</Button></Space>}
-    >
-      {issued ? (
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Alert type="info" showIcon message="完整 Key 已加密保存在这台电脑的管理端里，之后可以在 Key 列表里随时再复制；服务器只保存它的摘要。" />
-          <Input.TextArea value={issued.ticket} readOnly autoSize={{ minRows: 4, maxRows: 8 }} onFocus={(e) => e.target.select()} />
-          <Space>
-            <Button icon={<CopyOutlined />} type="primary" onClick={() => void copy()}>复制 Key</Button>
-            <Typography.Text type="secondary">Key ID：{issued.id}</Typography.Text>
-          </Space>
-          <Typography.Text type="secondary">电脑、安卓：在 SmartRouter 客户端点左下角“Key”，粘贴后“验证并保存”。</Typography.Text>
-          {ticketOrigin(issued.ticket) && (
-            <Typography.Text type="secondary">
-              iPhone：用 Safari 打开 <Typography.Text copyable>{ticketOrigin(issued.ticket)}</Typography.Text>，添加到主屏幕，再在主屏幕的 SmartRouter 里粘贴 Key。
-            </Typography.Text>
-          )}
-        </Space>
-      ) : (
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Input placeholder="备注，例如：我的笔记本" value={note} maxLength={120} onChange={(e) => setNote(e.target.value)} />
-          <Input placeholder="在客户端显示的服务器名称" value={name} maxLength={40} onChange={(e) => setName(e.target.value)} />
-        </Space>
-      )}
+    <Modal open centered title={issued ? 'Key 已签发' : '签发 Key'} onCancel={onClose}
+      mask={{ closable: false }} keyboard={!busy && !issued} closable={!busy && !issued}
+      footer={issued ? <Button type="primary" onClick={onClose}>我已保存，关闭</Button> : <Space>
+        <Button onClick={onClose} disabled={busy}>取消</Button>
+        <Button type="primary" disabled={disabled} loading={busy} onClick={() => void issue()}>签发</Button>
+      </Space>}>
+      {issued ? <TicketView issued={issued} /> : <div className="usr-body">
+        {directory.supported && (directory.error
+          ? <Alert type="error" title={directory.error} action={<Button onClick={() => void directory.reload()}>重新读取</Button>} />
+          : required ? <>
+            <Select aria-label="签发给用户" placeholder="请选择所属用户" options={options} showSearch={{ optionFilterProp: 'label' }}
+              disabled={busy} value={owner} onChange={choose} />
+            <div className="usr-note">{options.some(u => !u.disabled)
+              ? '新 Key 初始仅开放原生 Codex，本机回连和技能权限关闭。'
+              : '没有已启用的用户，请先到用户管理中启用或创建用户。'}</div>
+          </> : <Alert type="info" showIcon title="还没有用户，此次仍按旧方式签发。若要使用个人或公共技能，请先创建用户。" />)}
+        <Input placeholder="备注，例如：我的笔记本" value={note} disabled={busy} maxLength={120} onChange={e => setNote(e.target.value)} />
+        <Input placeholder="在客户端显示的服务器名称" value={name} disabled={busy} maxLength={40} onChange={e => setName(e.target.value)} />
+      </div>}
     </Modal>
   );
 }

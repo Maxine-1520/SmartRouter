@@ -1,6 +1,7 @@
 /** 主进程与界面之间传递的数据结构。只含可序列化的纯数据，不含密码。 */
 
 import type { ContextPolicy } from './context';
+import type { GatewayUsers, IssuedKey, KeyOwner, KeyReview, PublicChange, PublicSkills, UserMutation } from './users';
 
 export type SshStateView = 'idle' | 'connecting' | 'ready' | 'reconnecting' | 'blocked';
 
@@ -91,6 +92,9 @@ export interface AgyQuotaGroup {
 export type GatewayLoadByProvider = Record<'claude' | 'codex', { active: number; queued: number }> & { agy?: { active: number; queued: number } };
 
 export interface GatewayKeyView {
+  userId?: string;
+  authId?: string;
+  skillReview?: string[];
   guidanceTemplate?: string;
   sessionTemplates?: Record<string,string>;
   id: string;
@@ -115,6 +119,8 @@ export interface KeyPolicy extends ArtifactPolicy {
   host: boolean;
   files: boolean;
   projectSkills?: boolean;
+  publicSkills?: boolean;
+  personalSkills?: boolean;
   native: boolean;
   /** 受限模式仅开放本 Key 的原生线程。 */
   nativeOnly?: boolean;
@@ -293,7 +299,14 @@ export interface ManagerApi {
   gateway: {
     status(id: string): Promise<GatewayStatusView>;
     install(id: string, cloudcli?: CloudCliCredentials): Promise<{ version: string; origin: string; log: string[] }>;
-    issue(id: string, note: string, name: string): Promise<{ id: string; ticket: string }>;
+    issue(id: string, note: string, name: string, userId?: string): Promise<IssuedKey>;
+    users(id: string): Promise<GatewayUsers>;
+    saveUser(id: string, user: UserMutation): Promise<GatewayUsers>;
+    bindUser(id: string, owner: KeyOwner): Promise<GatewayKeyView>;
+    rotateKey(id: string, owner: KeyOwner, name: string): Promise<IssuedKey>;
+    approveSkills(id: string, owner: KeyReview, path: string): Promise<GatewayKeyView>;
+    publicSkills(id: string): Promise<PublicSkills>;
+    publishSkill(id: string, change: PublicChange): Promise<PublicSkills>;
     /** 返回改后的这把 Key */
     updateKey(id: string, keyId: string, patch: KeyPatch): Promise<GatewayKeyView>;
     deleteKey(id: string, keyId: string): Promise<unknown>;

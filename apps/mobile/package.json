@@ -8,6 +8,7 @@
   "type": "module",
   "scripts": {
     "build:web": "vite build",
+    "test:workbench": "node scripts/workbench-smoke.cjs",
     "test:artifact-io": "node scripts/test-artifact-io.mjs",
     "test:artifacts": "pnpm --filter @claudefans/client exec vitest run --root ../mobile/test --globals",
     "typecheck": "tsc -p tsconfig.json --noEmit",

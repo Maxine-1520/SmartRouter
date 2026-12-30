@@ -5,7 +5,9 @@ import type { Frame, KeyPolicy, SendOptions } from './types';
 export function validKeyPolicy(input: unknown): input is KeyPolicy {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
   const p = input as Partial<KeyPolicy>;
-  return (p.projectSkills === undefined || typeof p.projectSkills === 'boolean') &&
+  return [p.projectSkills, p.personalSkills, p.publicSkills].every(v => v === undefined || typeof v === 'boolean') &&
+    (!(p.personalSkills || p.publicSkills) || (p.nativeOnly === true && !p.restrictReads)) &&
+    (!p.restrictReads || !p.projectSkills) &&
     typeof p.host === 'boolean' && typeof p.files === 'boolean' && typeof p.native === 'boolean' &&
     typeof p.codexWorkspaceOnly === 'boolean' && (p.nativeOnly === undefined || typeof p.nativeOnly === 'boolean') &&
     (p.nativeFullAccess === undefined || typeof p.nativeFullAccess === 'boolean') &&
@@ -36,7 +38,8 @@ export class ConnectionPolicy {
 /** 权限或执行位置变化时，旧消息必须经用户重新确认。纯文件预览开关不改变执行方式。 */
 export function executionChanged(previous: KeyPolicy | undefined, next: KeyPolicy | undefined): boolean {
   if (!previous || !next) return false;
-  return previous.host !== next.host || previous.native !== next.native ||
+  return !!previous.publicSkills !== !!next.publicSkills || !!previous.personalSkills !== !!next.personalSkills ||
+    !!previous.projectSkills !== !!next.projectSkills || previous.host !== next.host || previous.native !== next.native ||
     previous.codexWorkspaceOnly !== next.codexWorkspaceOnly ||
     !!previous.nativeFullAccess !== !!next.nativeFullAccess ||
     !!previous.nativeOnly !== !!next.nativeOnly || !!previous.restrictReads !== !!next.restrictReads;

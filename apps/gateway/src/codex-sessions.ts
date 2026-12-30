@@ -9,7 +9,11 @@ import { managedRoot } from './project-files.js';
 import { accessRequest, verifiedAccess } from './native-access.js';
 import { policyOf, providerDenied, type GatewayState, type KeyRecord } from './state.js';
 
+import type { UserEnvironment } from './user-environment.js';
+import { prepareNativeSkills, skillLaunchArgs } from './skills.js';
+
 interface Context {
+  environment?(key: KeyRecord): UserEnvironment | undefined;
   cloud: CloudCli;
   ownership: Ownership;
   state: GatewayState;
@@ -149,7 +153,9 @@ export class CodexSessions {
     const { cloud, config } = this.ctx;
     const launcher = codexLauncher(config.codexBin);
     if (!launcher) throw new UpstreamError(501, '网关找不到 Codex 程序，无法读取目标', 'CODEX_UNAVAILABLE');
-    const home = config.codexHome ?? join(homedir(), '.codex');
+    const localOwner = this.ctx.native.get(id)?.keyId;
+    const env = localOwner ? this.ctx.environment?.(this.ctx.state.byId(localOwner)) : undefined;
+    const home = env?.codexHome ?? config.codexHome ?? join(homedir(), '.codex');
     try {
       const local = this.ctx.native.get(id);
       if (local && !local.threadId) return { ready: false, goal: null };
@@ -171,7 +177,7 @@ export class CodexSessions {
           }
           return call(method, params);
         }, threadId, project, change, beforeWrite);
-      }, change ? 25_000 : 12_000, !!change);
+      }, change ? 25_000 : 12_000, !!change, env?.env);
     } catch (err) {
       if (err instanceof NotFound) throw err;
       if (change) {
@@ -196,16 +202,23 @@ export class CodexSessions {
       const restricted = () => !!policyOf(this.ctx.state.byId(source.keyId)).restrictReads;
       const restrictReads = restricted();
       try {
-        const next = await withCodexAppServer(launcher, config.codexHome ?? join(homedir(), '.codex'), !!config.codexHome, async (call) => {
+        const key = this.ctx.state.byId(source.keyId);
+        const env = this.ctx.environment?.(key);
+        const args = await skillLaunchArgs(launcher, key, root, env, config.codexHome);
+        verify();
+        const next = await withCodexAppServer(args, env?.codexHome ?? config.codexHome ?? join(homedir(), '.codex'), !!config.codexHome, async (call) => {
+          const skills = await prepareNativeSkills(call, key, root, env, '');
           await checkThread(call, threadId, root);
           verify();
           if (restricted() !== restrictReads) throw new NotFound('项目');
           const request = accessRequest(root, true, true, restrictReads);
-          const result = await call('thread/fork', { ...request, threadId, excludeTurns: true, deferGoalContinuation: true }) as { thread?: { id?: string; cwd?: string } };
+          const config = { ...skills.config, ...('config' in request ? request.config : {}) };
+          const result = await call('thread/fork', { ...request, ...(Object.keys(config).length && { config }), threadId, excludeTurns: true, deferGoalContinuation: true }) as { thread?: { id?: string; cwd?: string } };
           const nextId = result?.thread?.id;
           if (!nextId || nextId === threadId || result.thread?.cwd !== root || !verifiedAccess(request, result)) throw new Error('invalid fork');
+          await skills.verify();
           return nextId;
-        }, 16_000, true);
+        }, 16_000, true, env?.env);
         verify();
         if (restricted() !== restrictReads) throw new NotFound('项目');
         return { sessionId: native.create(source.keyId, project, { source, threadId: next }).id };

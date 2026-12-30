@@ -26,12 +26,12 @@ export class CodexRpcError extends Error {
  * 启动一次 Codex app-server（JSON-RPC，一行一条），完成握手后交给 work 调用，结束后关掉。
  * timeoutMs 内没完成就放弃。setHome 为 true 时用 home 作 CODEX_HOME（测试用），否则用 Codex 默认目录。
  */
-export function withCodexAppServer<T>(launcher: string[], home: string, setHome: boolean, work: (call: CodexCall) => Promise<T>, timeoutMs = 20_000, experimentalApi = false): Promise<T> {
+export function withCodexAppServer<T>(launcher: string[], home: string, setHome: boolean, work: (call: CodexCall) => Promise<T>, timeoutMs = 20_000, experimentalApi = false, env?: NodeJS.ProcessEnv): Promise<T> {
   return new Promise((resolve, reject) => {
     const child = spawn(launcher[0]!, [...launcher.slice(1), 'app-server'], {
       // Codex 从没运行过时 ~/.codex 还不存在
-      cwd: existsSync(home) ? home : homedir(),
-      env: setHome ? { ...process.env, CODEX_HOME: home } : process.env,
+      cwd: env || existsSync(home) ? home : homedir(),
+      env: env ?? (setHome ? { ...process.env, CODEX_HOME: home } : process.env),
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     const waiting = new Map<number, (message: { result?: unknown; error?: { message?: string } }) => void>();

@@ -10,6 +10,8 @@
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
+    "test:users": "pnpm --filter @claudefans/core exec vitest run --root ../../apps/manager/test --globals",
+    "test:users-ui": "node scripts/users-smoke.cjs",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "dist": "electron-vite build && electron-builder --win"
   },

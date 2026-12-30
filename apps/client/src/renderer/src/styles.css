@@ -528,3 +528,15 @@ body {
 .artifact-view pre { margin: 0; padding: 10px; background: var(--code); white-space: pre-wrap; max-height: 55dvh; overflow: auto; }
 .artifact-view img { max-width: 100%; max-height: 55dvh; justify-self: center; }
 .artifact-view iframe { width: 100%; height: 56dvh; border: 1px solid var(--border); }
+
+.project-skills .ant-space-vertical { gap: 16px; }
+.project-skills .ant-modal-body { max-height: min(74vh, calc(100dvh - 136px)); overflow: auto; }
+.skill-item { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 13px; }
+.skill-item .skill-info { flex: 1 1 230px; min-width: 0; overflow-wrap: anywhere; }
+.skill-item .skill-info strong { margin-right: 8px; }
+.skill-item p { color: var(--text-2); font-size: 13px; margin: 5px 0 0; }
+@media (max-width: 540px) {
+  .project-skills .ant-modal-content { padding: 16px; }
+  .project-skills .ant-modal-body { max-height: calc(100dvh - 118px); }
+  .skill-item { padding: 11px; justify-content: flex-end; }
+}

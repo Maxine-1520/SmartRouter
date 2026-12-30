@@ -24,16 +24,17 @@ import { HostSsh } from './hostssh.js';
 import { Tunnels } from './tunnel.js';
 import { CodexUsageIndex, encodeProjectDir, UsageIndex, summarize, type UsageRecord } from './usage.js';
 import { QuotaProbe, readCodexQuota, type QuotaView } from './quota.js';
-import { codexLauncher } from './codex-rpc.js';
+import { codexLauncher, withCodexAppServer } from './codex-rpc.js';
 import { NativeModelList } from './native-models.js';
+import { UserEnvironments } from './user-environment.js';
 import { CodexSkills } from './skills.js';
 import { NativeCodex } from './native-codex.js';
 import { inspectFile, managedRoot } from './project-files.js';
 import { Artifacts } from './artifacts.js';
 import { CodexSessions } from './codex-sessions.js';
-import { Ownership, NotFound, type CloudProject } from './ownership.js';
+import { Ownership, NotFound, managedProjectPath, type CloudProject } from './ownership.js';
 import { AgyRuntime, type AgyOptions } from './agy.js';
-import { GatewayState, USD_CNY, digestOf, policyOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
+import { GatewayState, authId, USD_CNY, digestOf, policyOf, providerDenied, providersOf, validFolder, type KeyRecord } from './state.js';
 
 import { adminSocketPath, Certificates, RETRY_MS, type TlsStatus } from './cert.js';
 import type { AcmeOptions, IssuedCert } from './acme.js';
@@ -287,12 +288,25 @@ export class Gateway {
   private readonly nativeModels = new NativeModelList();
   private readonly modelLimits = new Map<string, number>();
 
-  private async loadNativeModels() {
-    const list = await this.nativeModels.list(this.config.codexBin, this.config.codexHome);
+  readonly environments: UserEnvironments;
+  private readonly userModels = new Map<string, { models: NativeModelList; limits: Map<string, number> }>();
+  private readonly userUsage = new Map<string, CodexUsageIndex>();
+
+  private catalog(key?: KeyRecord) {
+    if (!key?.userId) return { models: this.nativeModels, limits: this.modelLimits };
+    const entries = this.userModels.get(key.userId) ?? { models: new NativeModelList(), limits: new Map<string, number>() };
+    this.userModels.set(key.userId, entries);
+    return entries;
+  }
+
+  private async loadNativeModels(key?: KeyRecord) {
+    const environment = key && this.environments.forKey(key);
+    const { models, limits } = this.catalog(key);
+    const list = await models.list(this.config.codexBin, environment?.codexHome ?? this.config.codexHome, environment?.env);
     // 仅信任网关直接读取的模型元数据。短时读取失败不抹掉已经知道的上限。
     for (const model of list) {
       if (typeof model.modelLimit === 'number' && Number.isSafeInteger(model.modelLimit) && model.modelLimit > 0) {
-        this.modelLimits.set(model.value.toLowerCase(), model.modelLimit);
+        limits.set(model.value.toLowerCase(), model.modelLimit);
       }
     }
     return list;
@@ -386,7 +400,9 @@ export class Gateway {
 
   constructor(readonly config: GatewayConfig) {
     this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id));
-    this.skills = new CodexSkills(this.state, config.codexHome, config.codexBin);
+    this.environments = new UserEnvironments(this.state, config.stateDir);
+    const environment = (key: KeyRecord) => this.environments.forKey(key);
+    this.skills = new CodexSkills(this.state, config.codexHome, config.codexBin, environment);
     this.quota = new QuotaProbe({
       onUpdate: (view) => this.hub?.broadcast({ kind: 'cf_quota', quota: view }),
       workdir: join(config.stateDir, 'usage-probe'),
@@ -406,7 +422,7 @@ export class Gateway {
     this.historyImages = new HistoryImages(join(config.stateDir, 'history-images'));
     this.cloud = new CloudCli(config.cloudcli);
     this.native = new NativeCodex({
-      state: this.state, stateDir: config.stateDir, workRoot: config.workRoot, codexBin: config.codexBin, codexHome: config.codexHome,
+      state: this.state, environment, stateDir: config.stateDir, workRoot: config.workRoot, codexBin: config.codexBin, codexHome: config.codexHome,
       emit: (id, keyId, frame) => this.hub?.localFrame(id, keyId, frame),
     });
     this.ownership = new Ownership(this.cloud, this.state, config.workRoot, (sessionId) => {
@@ -418,7 +434,7 @@ export class Gateway {
     this.artifacts = new Artifacts(this);
     this.admission = new Admission(() => this.state.limits, config.memory ?? systemMemory);
     this.codexSessions = new CodexSessions({
-      cloud: this.cloud, ownership: this.ownership, state: this.state, config, native: this.native,
+      cloud: this.cloud, ownership: this.ownership, state: this.state, config, native: this.native, environment,
       busy: (id) => this.busy(id) || this.admission.isQueued(id),
     });
     this.hostSsh = new HostSsh(config.sshDir);
@@ -445,7 +461,7 @@ export class Gateway {
       steps: config.stopSteps,
     });
     this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
-      loadNativeModels: () => this.loadNativeModels(), knownModelLimit: (model) => this.modelLimits.get(model.toLowerCase()) });
+      loadNativeModels: (key) => this.loadNativeModels(key), knownModelLimit: (model, key) => this.catalog(key).limits.get(model.toLowerCase()) });
     this.schedules = new ScheduledQueue(config.stateDir, this, log);
     this.folders = new ProjectFolders(this);
   }
@@ -469,7 +485,13 @@ export class Gateway {
 
   /** 这把 Key 计入用量的记录（Claude、Codex 或 Antigravity）：只算已用额度归零之后的 */
   keyUsage(key: KeyRecord, provider: 'claude' | 'codex' | 'agy' = 'claude'): UsageRecord[] {
-    const records = (provider === 'codex' ? this.codexUsage : provider === 'agy' ? this.agy : this.usage).records(key.projects);
+    let codex = this.codexUsage;
+    if (key.userId) {
+      if (provider !== 'codex') return [];
+      codex = this.userUsage.get(key.userId) ?? new CodexUsageIndex(join(this.config.stateDir, 'users', key.userId, 'home', '.codex', 'sessions'));
+      this.userUsage.set(key.userId, codex);
+    }
+    const records = (provider === 'codex' ? codex : provider === 'agy' ? this.agy : this.usage).records(key.projects);
     return key.usageResetAt ? records.filter((r) => r.ts >= key.usageResetAt!) : records;
   }
 
@@ -627,7 +649,7 @@ export class Gateway {
     const key = this.authenticate(req);
     if (!key) return fail(res, 401, 'KEY_INVALID', 'Key 无效或已撤销');
     this.state.touch(key.id);
-    if (method === 'GET') {
+    if (method === 'GET' || key.userId) {
       const pending = this.reads.get(key.id) ?? new Set<ServerResponse>();
       this.reads.set(key.id, pending);
       pending.add(res);
@@ -642,7 +664,7 @@ export class Gateway {
 
     if (method === 'GET' && path === '/v1/me') {
       const snap = this.admission.snapshot();
-      return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), artifacts: true, contextRevision: this.state.contextRevision, limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
+      return json(res, 200, { keyId: authId(key), note: key.note, providers: providersOf(key), policy: policyOf(key), artifacts: true, contextRevision: this.state.contextRevision, limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
     }
     if (method === 'GET' && path === '/v1/context') {
       const engine = url.searchParams.get('engine');
@@ -656,9 +678,9 @@ export class Gateway {
       };
       check();
       const model = modelName(engine, url.searchParams.get('model') ?? undefined);
-      if (model && engine === 'native') await this.loadNativeModels();
+      if (model && engine === 'native') await this.loadNativeModels(key);
       check();
-      const known = engine === 'native' && model ? this.modelLimits.get(model.toLowerCase()) : undefined;
+      const known = engine === 'native' && model ? this.catalog(key).limits.get(model.toLowerCase()) : undefined;
       return json(res, 200, effectiveFor(this.state, key.id, engine, model, known));
     }
     const mobile = ['mobile', 'vscode'].includes(String(req.headers['x-smartrouter-client'] ?? ''));
@@ -685,8 +707,9 @@ export class Gateway {
       return { ...p, sessions: [...shown, ...extra].sort(byActivity).slice(0, size), sessionMeta: { total, hasMore: total > size } };
     };
     if (['GET', 'PUT', 'POST'].includes(method) && (m = path.match(/^\/v1\/skills(?:\/([a-f0-9]{64}))?$/))) {
-      if (!policyOf(key).projectSkills || policyOf(key).restrictReads || providerDenied(key, 'codex')) {
-        throw new UpstreamError(403, '请联系管理员开启 Codex 项目技能', 'SKILLS_DISABLED');
+      const policy = policyOf(key);
+      if (!(policy.projectSkills || policy.personalSkills || policy.publicSkills) || policy.restrictReads || providerDenied(key, 'codex')) {
+        throw new UpstreamError(403, '请联系管理员开启相应的 Codex 技能权限', 'SKILLS_DISABLED');
       }
       const body = method === 'GET' ? {} : await readBody(req, 512 * 1024);
       const project = await own.project(key, url.searchParams.get('projectId') ?? '');
@@ -1094,15 +1117,26 @@ export class Gateway {
       const provider = url.searchParams.get('provider') === 'codex' ? 'codex' : 'claude';
       if (provider === 'codex' && url.searchParams.get('native') === '1') {
         if (!policyOf(key).native || providerDenied(key, provider)) throw new NotFound('模型');
-        const list = await this.loadNativeModels();
-        if (list.length) return json(res, 200, { provider, models: { OPTIONS: list } });
+        const list = await this.loadNativeModels(key);
+        if (key.userId || list.length) return json(res, 200, { provider, models: { OPTIONS: list } });
       }
+      if (key.userId) throw new NotFound('模型');
       return json(res, 200, await this.cloud.data('GET', `/api/providers/${provider}/models`));
     }
     if (method === 'GET' && path === '/v1/providers') {
       // 新建对话时可选的类型：先看管理端是否给这把 Key 开通；Claude 开通即可用，Codex 还要服务器上装好并已登录
       const claudeDenied = providerDenied(key, 'claude');
       const codexDenied = providerDenied(key, 'codex');
+      if (key.userId) {
+        const environment = this.environments.forKey(key)!;
+        const bin = codexLauncher(this.config.codexBin);
+        const ready = !codexDenied && !!bin && await withCodexAppServer(bin, environment.codexHome, true, async call => {
+          const result = await call('account/read', { refreshToken: false }) as { account?: unknown; requiresOpenaiAuth?: boolean };
+          return !!result.account || result.requiresOpenaiAuth === false;
+        }, 8000, true, environment.env).catch(() => false);
+        return json(res, 200, { providers: [{ id: 'codex', label: 'Codex', ready,
+          reason: codexDenied ?? (!ready ? '请管理员检查此用户的 Codex 安装和独立登录' : undefined) }] });
+      }
       const codex = codexDenied ? null : await this.cloud.data<{ installed?: boolean; authenticated?: boolean }>('GET', '/api/providers/codex/auth/status').catch(() => null);
       // Antigravity（0.35.0 起）：只告诉认识它的客户端（带 agy=1），旧客户端不认识这个类型，会把它当成 Claude 新建
       const agyDenied = providerDenied(key, 'agy');
@@ -1129,11 +1163,21 @@ export class Gateway {
     return fail(res, 404, 'NOT_FOUND', '接口不存在');
   }
 
+  /** 先持久化新身份，再停止旧票据及旧环境的所有操作，重启用户也不重投旧任务。 */
+  private retireAccess(key: KeyRecord) {
+    this.invalidateReads(key.id);
+    this.artifacts.invalidate(key.id);
+    if (key.userId) this.userModels.delete(key.userId);
+    this.native.enforce(key.id);
+    this.hub.policyChanged({ ...key, revokedAt: Date.now() }, true, true);
+    this.schedules.suspend(key.id);
+  }
+
   /** 管理通道：仅本机 Unix 套接字（权限 0600），由管理端经 SSH 调用。 */
   manage(request: Record<string, unknown>): unknown {
     const value = this.manageRaw(request);
     // 管理通道不回传 Key 摘要
-    const strip = (v: unknown): unknown => (v && typeof v === 'object' && 'digest' in v ? (({ digest: _d, ...rest }) => rest)(v as KeyRecord) : v);
+    const strip = (v: unknown): unknown => (v && typeof v === 'object' && 'digest' in v ? (({ digest, ...rest }) => ({ ...rest, ...(rest.userId && { authId: digest.slice(0, 16) }) }))(v as KeyRecord) : v);
     return Array.isArray(value) ? value.map(strip) : strip(value);
   }
 
@@ -1146,10 +1190,45 @@ export class Gateway {
       case 'gateway.info':
         // 管理端在本地生成 Key 秘密，凭证所需的地址由这里提供（证书由 Let's Encrypt 保证，Key 里不再携带）
         return { version: GATEWAY_VERSION, origin: this.config.publicOrigin ?? null, listen: this.config.listen, tls: this.tlsStatus() };
+      case 'users.list':
+        return this.state.directory;
+      case 'users.save': {
+        const before = this.state.keys().filter(k => k.userId && k.userId === request.userId).map(k => this.state.byId(k.id));
+        const users = this.state.saveUser(request);
+        for (const previous of before) if (this.state.byId(previous.id) !== previous) this.retireAccess(previous);
+        return users;
+      }
+      case 'skills.public':
+        return this.environments.catalog.list();
+      case 'skills.publish': {
+        const updated = this.environments.catalog.publish(request);
+        for (const k of this.state.keys()) {
+          if (!k.revokedAt && policyOf(k).publicSkills) this.hub.policyChanged(k, true, true);
+        }
+        return updated;
+      }
+      case 'keys.bindUser': {
+        const previous = this.state.byId(id);
+        if (this.schedules.list(id).length) throw Error('请先核对该 Key 的定时任务并执行迁移预检');
+        const key = this.state.bindUser(id, request.userId, request.revision);
+        this.retireAccess(previous);
+        return key;
+      }
+      case 'keys.rotate': {
+        const previous = this.state.byId(id);
+        const key = this.state.rotate(id, request.digest, request.revision);
+        if (key.digest !== previous.digest) this.retireAccess(previous);
+        return key;
+      }
+      case 'keys.approveSkills': {
+        const key = this.state.approveSkills(id, request.path, request.revision);
+        this.hub.policyChanged(key, true, true);
+        return key;
+      }
       case 'keys.list':
         return this.state.keys();
       case 'keys.issue':
-        return this.state.issue(String(request.digest ?? ''), String(request.note ?? ''));
+        return this.state.issue(String(request.digest ?? ''), String(request.note ?? ''), request.userId);
       case 'keys.update': {
         const before = policyOf(this.state.byId(id));
         const key = this.state.update(id, { note: typeof request.note === 'string' ? request.note : undefined, revoked: typeof request.revoked === 'boolean' ? request.revoked : undefined, providers: request.providers, policy: request.policy, guidanceTemplate: request.guidanceTemplate, guidanceSession: request.guidanceSession });
@@ -1158,8 +1237,10 @@ export class Gateway {
           this.invalidateReads(id);
           const after = policyOf(key);
           const changeReads = !!before.restrictReads !== !!after.restrictReads;
-          this.hub.policyChanged(key, changeReads || before.host !== after.host || !!before.nativeOnly !== !!after.nativeOnly,
-            changeReads || (!before.nativeOnly && !!after.nativeOnly));
+          const changeSkills = !!before.personalSkills !== !!after.personalSkills || !!before.publicSkills !== !!after.publicSkills ||
+            !!before.projectSkills !== !!after.projectSkills;
+          this.hub.policyChanged(key, changeReads || changeSkills || before.host !== after.host || !!before.nativeOnly !== !!after.nativeOnly,
+            changeReads || changeSkills || (!before.nativeOnly && !!after.nativeOnly));
         }
         return key;
       }
@@ -1194,7 +1275,11 @@ export class Gateway {
       }
       case 'keys.assignProject': {
         this.ownership.invalidate();
-        const key = this.state.assignProject(id, String(request.path ?? ''));
+        const path = String(request.path ?? '');
+        if (this.state.byId(id).userId && !managedProjectPath(this.config.workRoot, id, path)) {
+          throw Error('已绑定用户的项目必须在目标 Key 的托管目录，请先迁移并核对所有权');
+        }
+        const key = this.state.assignProject(id, path, true);
         this.hub.notifyAll(id, { kind: 'cf_projects_changed' });
         return key;
       }
@@ -1313,11 +1398,15 @@ export class Gateway {
     this.admin = createNetServer((conn) => {
       conn.setTimeout(30_000, () => conn.destroy());
       let buffer = '';
+      conn.setEncoding('utf8');
+      let received = false;
       conn.on('data', async (chunk) => {
-        buffer += chunk.toString('utf8');
-        if (buffer.length > 64 * 1024) return conn.destroy();
+        if (received) return;
+        buffer += chunk;
+        if (buffer.length > 1024 * 1024) return conn.destroy();
         const newline = buffer.indexOf('\n');
         if (newline < 0) return;
+        received = true;
         const line = buffer.slice(0, newline);
         let reply: unknown;
         try {

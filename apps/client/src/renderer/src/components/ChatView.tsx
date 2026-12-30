@@ -5,6 +5,7 @@ import { formatTime, queueText, type ChatItem, type UserAttachment } from '@shar
 import type { AppSettings, Attachment, ConnState, ModelOption, Project, Provider, SendOptions } from '@shared/types';
 import type { ChatSession } from '@shared/chat-sessions';
 import { CopyMenu } from '../rich/CopyMenu';
+import { ProjectSkills } from '../workspace/ProjectSkills';
 import { ArtifactDialog, clickedArtifact, type ArtifactLink } from './ArtifactDialog';
 import { AttachmentThumb, rememberThumb } from './AttachmentThumb';
 import { MessageContent, StreamingMarkdown } from '../rich/MessageContent';
@@ -683,6 +684,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
                   </IconTip>
                 )}
               </>}
+              {mobile && project && codex && <ProjectSkills key={sessionId} projectId={project.projectId} conn={conn}/>}
               {/* Antigravity 对话由网关直接驱动，暂不支持定时消息 */}
               {!agy && !native && (
                 <SchedulePicker

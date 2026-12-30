@@ -24,11 +24,11 @@ export async function nativeModels(call: CodexCall) {
 /** 一台网关共用一个 Codex 安装。并发打开对话时只启动一个短时查询进程。 */
 export class NativeModelList {
   private cache?: { expires: number; pending: ReturnType<typeof nativeModels> };
-  list(bin?: string | false, home?: string) {
+  list(bin?: string | false, home?: string, env?: NodeJS.ProcessEnv) {
     if (this.cache && this.cache.expires > Date.now()) return this.cache.pending;
     const launcher = codexLauncher(bin);
     if (!launcher) return Promise.resolve([]);
-    const pending = withCodexAppServer(launcher, home ?? join(homedir(), '.codex'), !!home, nativeModels, 8000, true)
+    const pending = withCodexAppServer(launcher, home ?? join(homedir(), '.codex'), !!home, nativeModels, 8000, true, env)
       .catch(() => []);
     this.cache = { expires: Date.now() + 60_000, pending };
     return pending;
