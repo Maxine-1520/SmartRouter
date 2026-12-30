@@ -2,7 +2,7 @@
 
 本页面向负责目标 Linux 服务器的管理员。脚本 [execution_service.py](../vps/gateway/execution_service.py) 为每个 SmartRouter 用户准备独立 Linux 账号和执行服务。同一用户的多把 Key 共享 UID、HOME 和用户限额。项目仍按 Key 校验归属，但同一 UID 的命令具备相同的系统文件权限。需要互相隔离的两人应分配两个用户。
 
-当前结果来自隔离的 Linux 进程与离线模型测试。没有在目标服务器创建真实账号或验证模型登录。上线前必须完成下方双用户验收。
+当前结果来自隔离的 Linux 进程和[断网虚拟机](SYSTEMD-LAB.md)。已用真实 CLI、私有数据库和本地固定响应检查执行链路。没有在目标服务器创建真实账号或验证模型登录。上线前必须完成下方双用户验收。
 
 ## 准备工作
 
@@ -65,12 +65,23 @@ python3 -ISB vps/gateway/execution_service.py \
 
 | 引擎 | 独立运行方式 | 本次验证 | 上线前仍需确认 |
 | --- | --- | --- | --- |
-| 原生 Codex | 以用户自己的 `CODEX_HOME` 运行 [App Server](https://learn.chatgpt.com/docs/app-server)，按 [Codex 登录说明](https://learn.chatgpt.com/docs/auth)选择个人获准的登录方式 | 实际 Linux CLI 连接隔离的固定响应模型，覆盖工具、技能、重连和权限收紧 | 本人账号与工作区授权、真实上下文和用量。参阅 [OpenAI 账号使用要求](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) |
-| CloudCLI Codex | 私有 CloudCLI + 同用户 SDK 与安装包。兼容引擎需单独核准 | 真实 Linux CLI、SDK、SQLite 和固定响应模型，含重启后的定时投递 | 独立登录、兼容会话实际模型和计费，强制上下文策略仍保持拒绝 |
-| Claude Code | 私有 CloudCLI 使用管理员指定的 Claude 程序，账号须符合 [Claude Code 登录要求](https://code.claude.com/docs/en/authentication) | 离线协议、程序选择和用量探测夹具 | 实际独立登录、适用的组织许可、模型、额度和停止行为 |
+| 原生 Codex | 以用户自己的 `CODEX_HOME` 运行 [App Server](https://learn.chatgpt.com/docs/app-server)，按 [Codex 登录说明](https://learn.chatgpt.com/docs/auth)选择个人获准的登录方式 | 原生 CLI 连接固定响应模型，覆盖工具、技能、重连、权限收紧、实际窗口和压缩。另在真实 systemd 中检查工作区与完全放行、配额和超限恢复 | 本人账号与工作区授权、真实上下文和用量。参阅 [OpenAI 账号使用要求](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) |
+| CloudCLI Codex | 私有 CloudCLI + 同用户 SDK 与安装包。兼容引擎需单独核准 | 真实 Linux CLI、SDK、SQLite 和固定响应模型，覆盖窗口、压缩、定时投递、旧线程迁移与重连 | 独立登录、实际模型与计费、所装 SDK 版本和运行中的上下文能力 |
+| Claude Code | 私有 CloudCLI 使用管理员指定的 Claude 程序，账号须符合 [Claude Code 登录要求](https://code.claude.com/docs/en/authentication) | 实际 Linux CLI 和 SDK 访问本地固定响应，验证同 UID 两把 Key 的不同自动压缩窗口、工具读取和即时历史。用量查询使用测试数据 | 实际独立登录、适用的组织许可、模型、额度和停止行为 |
 | Antigravity | 独立 UID 下的 `agy` 及私有登录材料，见 [CLI 登录](https://antigravity.google/docs/install/) | 模拟 ACP 和策略限制 | 受限系统服务里的凭据存储、登录、额度和实际会话。依赖不可用的共享密钥环时保持关闭 |
 
 CloudCLI 兼容 Codex 通过自己的 `@openai/codex-sdk` 定位 Linux 可执行文件。`--codex-bin` 必须与其实际选择的文件一致，包含平台包里的 `codex-package.json`、`bin/codex` 和配套资源。仅替换 PATH 或指向另一份 `codex.js` 无法通过核验。原生与兼容同时启用时应使用同一文件。
+
+### 网关 0.56.0 的兼容引擎上下文
+
+管理端按引擎和模型管理默认值、上限及授权，详见[工作台手册](CODEX.md)。下面两项能力只在核验通过的独立执行服务中声明。安装器对控制网关的 Node 版本检查不能保证这两项可用。需具备 [Node 同步模块钩子](https://nodejs.org/api/module.html#moduleregisterhooksoptions)，实测 Node 24.11.1。核验常量见 [cloud-context.ts](../apps/gateway/src/cloud-context.ts)。
+
+| 兼容路径 | 已验证的组合 | 行为 |
+| --- | --- | --- |
+| `codexContext` | CloudCLI 1.37.7、`@openai/codex-sdk` 0.156.1、Codex 0.179.0、Linux x64 | 核对调用模块和 SDK 文件摘要、CLI 平台清单及程序位置。每一轮用新的 SDK 实例传入 [Codex 配置](https://learn.chatgpt.com/docs/config-file/config-reference)中的 `model_context_window` 和 `model_auto_compact_token_limit`。配置和模型实际回报的可用量分开显示 |
+| `claudeCompact` | CloudCLI 1.37.7、`@anthropic-ai/claude-agent-sdk` 0.3.358、配套 Linux x64 Claude Code 2.1.358 | 核对调用模块、SDK 和 CLI 文件摘要。只给本轮子进程设置 [`CLAUDE_CODE_AUTO_COMPACT_WINDOW`](https://code.claude.com/docs/en/env-vars)，至少 100,000。作用范围为[自动压缩窗口](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)，模型的硬窗口保持不可配置 |
+
+用户服务启动时在私有 CloudCLI 进程中核对调用点，所有变更仅在该进程装载模块时生效。客户端不能提交内部配置对象。网关在入队、实际派发、恢复和定时执行前复核模型、策略版本及权限。不同 Key 的请求独立构造参数，不交替重写用户设置文件。共享服务与未核验组合不声明这些能力。实际参数无法落实时拒绝该轮强制配置。升级组件后先检查服务和策略预览，重新执行以下离线验证，再评估线上启用。
 
 ## 离线 Linux 复验
 
@@ -88,7 +99,9 @@ sudo env TMPDIR="$PWD/.cf-local/tmp" unshare --mount --net --ipc --pid --fork --
   python3 -ISB apps/gateway/scripts/linux-execution.py
 ```
 
-3. 核对进程退出码为零，最后打印模型请求数、独立数据库与文件属主检查。运行期间无外部网络，工具调用由测试模型固定生成。WSL 实测使用 Node 24.11.1、Codex 0.179.0 Linux x64、CloudCLI 1.37.7 及其 Codex SDK 0.156.1。Linux CLI 与数据库为真实程序，远程提供方登录和模型响应未参与本轮。
+3. 核对进程退出码为零，最后打印模型请求数、独立数据库与文件属主检查。运行期间无外部网络，工具调用由测试模型固定生成。WSL 实测使用 Node 24.11.1、Codex 0.179.0 Linux x64、CloudCLI 1.37.7 及其 Codex SDK 0.156.1。另核对 Claude Agent SDK 0.3.358 与 Claude Code 2.1.358 的自动压缩记录、独立配置和工具执行。Linux CLI 与数据库为真实程序，远程提供方登录和模型响应未参与本轮。
+
+4. 按[断网虚拟机手册](SYSTEMD-LAB.md)验证两名用户的真实 socket 激活、挂载目录、共享组、CPU 节流、ext4 硬配额、内存超限与重连。旧工作根用清空且只读的 `/home` 加一处私有项目挂载，并屏蔽 `/root` 与 `/run/user`。systemd 249 的 `ProtectHome=tmpfs` 会让父目录权限检查读到 1777。使用 [`TemporaryFileSystem` 和 `BindPaths`](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) 显式指定 0755，普通工作根继续使用 `ProtectHome=yes`。只做 `--verify` 不能代替实际请求。
 
 ## 目标 Linux 双用户验收
 
