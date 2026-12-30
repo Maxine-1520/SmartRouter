@@ -1,3 +1,4 @@
+import type { GatewayConfig } from './server.js';
 import { basename, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import WebSocket from 'ws';
@@ -13,6 +14,7 @@ import { GATEWAY_VERSION } from './version.js';
 import { randomUUID } from 'node:crypto';
 
 interface Controller {
+  rollback?: GatewayConfig['rollback'];
   state: GatewayState;
   admission: Admission;
   catalog(): PublicSkills;
@@ -82,7 +84,7 @@ class WorkerLink {
     this.online = false;
     const sending = this.pending.then(async () => {
       if (this.closed || !this.peer) throw unavailable();
-      const reply = await this.peer.call(initial ? 'start' : 'grant', { grant, lease: this.lease, version: GATEWAY_VERSION },
+      const reply = await this.peer.call(initial ? 'start' : 'grant', { grant, lease: this.lease, version: GATEWAY_VERSION, rollback: this.ctx.rollback },
         initial ? 60_000 : 15_000);
       if (reply !== grant.fingerprint) throw unavailable();
       if (this.pending === sending && !this.closed) this.online = true;

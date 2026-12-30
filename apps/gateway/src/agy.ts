@@ -294,6 +294,7 @@ interface AgyContext {
 export interface AgyOptions {
   contextRevision?(): number;
   stateDir: string;
+  historyIndex?: boolean;
   /** agy 可执行文件；false 表示服务器上不用 agy。默认自动查找 */
   bin?: string | false;
   /** 替代真实进程（测试用） */
@@ -533,7 +534,7 @@ export class AgyRuntime {
 
   /** 一页历史（与 CloudCLI 一样从最新往前数：offset=0 是最新的 limit 条）。 */
   async history(sessionId: string, limit: number | undefined, offset: number): Promise<{ messages: Frame[]; total: number; hasMore: boolean; tokenUsage?: { used: number; total: number; reportedWindow?: number } }> {
-    let page = limit ? await this.pages.page(this.historyPath(sessionId), limit, offset) : undefined;
+    let page = limit && this.opts.historyIndex !== false ? await this.pages.page(this.historyPath(sessionId), limit, offset) : undefined;
     if (!page) {
       // 兼容未指定 limit 的全量请求，以及关闭索引或索引失效时的旧分页。
       const all = await this.readHistory(sessionId);

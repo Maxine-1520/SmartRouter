@@ -6,7 +6,7 @@ import { WorkerAdmission } from './execution-admission.js';
 import { CONTROL_BYTES, ControlPeer } from './execution-control.js';
 import { checkIdentity, readProfile, unavailable, verifyMapping, workerFingerprint, type Grant } from './execution-profile.js';
 import { startPrivateCloud } from './execution-cloud.js';
-import { Gateway } from './server.js';
+import { Gateway, type GatewayConfig } from './server.js';
 import { authId, DEFAULT_LIMITS, type KeyRecord } from './state.js';
 import { userEnvironment } from './user-environment.js';
 import { GATEWAY_VERSION } from './version.js';
@@ -44,7 +44,9 @@ export async function runWorker(configPath: string) {
   };
 
   const apply = async (method: 'start' | 'grant', payload: unknown) => {
-    const { grant, lease: token, version } = payload as { grant: Grant; lease: string; version: string };
+    const { grant, lease: token, version, rollback } = payload as {
+      grant: Grant; lease: string; version: string; rollback?: GatewayConfig['rollback'];
+    };
     if (!peer || stopping || starting || (method === 'start') === !!gateway ||
         typeof token !== 'string' || !/^[a-f0-9-]{36}$/.test(token) || (lease && lease !== token) ||
         version !== GATEWAY_VERSION || grant.fingerprint !== workerFingerprint(profile)) throw unavailable();
@@ -56,7 +58,7 @@ export async function runWorker(configPath: string) {
       admission = new WorkerAdmission(() => gateway?.state.limits ?? DEFAULT_LIMITS,
         frame => peer!.call('admission', frame));
       gateway = new Gateway({
-        tls: 'static', listen: { host: '127.0.0.1', port: 0 }, stateDir,
+        rollback, tls: 'static', listen: { host: '127.0.0.1', port: 0 }, stateDir,
         workRoot: join(profile.root,'projects'), cloudcli: cloud.options,
         codexBin: profile.engines.some(e => e === 'native' || e === 'codex') ? profile.codexBin : false,
         codexHome: environment.codexHome, agy: { bin: profile.engines.includes('agy') ? profile.agyBin : false },

@@ -18,6 +18,7 @@ import { prepareNativeSkills, skillLaunchArgs } from './skills.js';
 interface Config {
   environment?(key: KeyRecord): UserEnvironment | undefined;
   stateDir: string;
+  historyIndex?: boolean;
   workRoot: string;
   state: GatewayState;
   codexHome?: string;
@@ -60,7 +61,7 @@ const sandboxError = 'Codex 返回的工作目录、沙箱或审批策略与请�
 export class NativeCodex extends NativeHistory {
   private readonly runs = new Map<string, Run>();
 
-  constructor(private readonly cfg: Config) { super(cfg.stateDir); }
+  constructor(private readonly cfg: Config) { super(cfg.stateDir, cfg.historyIndex); }
 
   available() { return Boolean(this.cfg.open || codexLauncher(this.cfg.codexBin)); }
   isRunning(id: string) { return this.runs.has(id); }

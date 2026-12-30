@@ -58,6 +58,10 @@ export interface GatewayConfig {
   cloudcli?: CloudCliOptions;
   /** 仅控制与鉴权。禁用旧执行、登录、探测、定时任务和共享工作账户。 */
   executionOnly?: boolean;
+  /** 专用测试实例只向匹配的当前认证 ID 声明一次性项目。 */
+  liveTest?: { instanceId: string; authId: string; projectId: string };
+  /** 载入时生效，默认不回退。向各 UID 的首次授权附带同一份配置。 */
+  rollback?: { historyIndex?: false; artifactTransfer?: false };
   /** 客户端访问网关用的公网地址，例如 https://203.0.113.10；签发 Key 时写入凭证，证书也按其中的 IP 申请 */
   publicOrigin?: string;
   /**
@@ -414,6 +418,17 @@ export class Gateway {
   readonly pool?: ExecutionPool;
 
   constructor(readonly config: GatewayConfig, private readonly execution?: ExecutionRuntime) {
+    const { liveTest, rollback } = config;
+    if (liveTest !== undefined && (!liveTest || typeof liveTest.instanceId !== 'string' ||
+        !/^[a-f0-9]{32}$/.test(liveTest.instanceId) || typeof liveTest.authId !== 'string' ||
+        !/^[a-f0-9]{16}$/.test(liveTest.authId) || typeof liveTest.projectId !== 'string' ||
+        !/^[\w-]{1,2048}$/.test(liveTest.projectId) || Object.keys(liveTest).length !== 3)) {
+      throw Error('liveTest 需要专用实例、测试 Key 的认证 ID 和一次性项目 ID');
+    }
+    if (rollback !== undefined && (!rollback || typeof rollback !== 'object' || Array.isArray(rollback) ||
+        Object.entries(rollback).some(([k,v]) => !['historyIndex','artifactTransfer'].includes(k) || v !== false))) {
+      throw Error('rollback 只接受 historyIndex 或 artifactTransfer 设为 false');
+    }
     if (config.executionOnly !== undefined && typeof config.executionOnly !== 'boolean') throw Error('executionOnly 需要布尔值');
     if (!config.executionOnly && !config.cloudcli) throw Error('共享执行环境缺少 CloudCLI 配置');
     this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id));
@@ -436,7 +451,7 @@ export class Gateway {
       },
       agy: !engines || engines.includes('agy') ? () => this.agy.quota() : undefined,
     });
-    this.agy = new AgyRuntime({ stateDir: config.stateDir, ...config.agy, contextRevision: () => this.state.contextRevision, emit: (sessionId, keyId, frame) => this.hub?.localFrame(sessionId, keyId, frame), log });
+    this.agy = new AgyRuntime({ stateDir: config.stateDir, historyIndex: rollback?.historyIndex, ...config.agy, contextRevision: () => this.state.contextRevision, emit: (sessionId, keyId, frame) => this.hub?.localFrame(sessionId, keyId, frame), log });
     if ((config.tls ?? 'acme') === 'acme') {
       if (!config.publicOrigin) throw new Error('配置缺少 publicOrigin，无法申请证书');
       this.certs = new Certificates(config.stateDir, new URL(config.publicOrigin).hostname, { directory: config.acmeDirectory, log, obtain: config.acmeObtain });
@@ -445,7 +460,7 @@ export class Gateway {
     this.historyImages = new HistoryImages(join(config.stateDir, 'history-images'));
     this.cloud = new CloudCli(config.executionOnly ? undefined : config.cloudcli);
     this.native = new NativeCodex({
-      state: this.state, environment, stateDir: config.stateDir, workRoot: config.workRoot, codexBin: config.codexBin, codexHome: config.codexHome,
+      state: this.state, environment, historyIndex: rollback?.historyIndex, stateDir: config.stateDir, workRoot: config.workRoot, codexBin: config.codexBin, codexHome: config.codexHome,
       emit: (id, keyId, frame) => this.hub?.localFrame(id, keyId, frame),
     });
     this.ownership = new Ownership(this.cloud, this.state, config.workRoot, (sessionId) => {
@@ -457,7 +472,7 @@ export class Gateway {
     this.artifacts = new Artifacts(this);
     this.admission = execution?.admission ?? new Admission(() => this.state.limits, config.memory ?? systemMemory, id => this.state.userLimit(id));
     if (!execution) this.pool = new ExecutionPool({
-      state: this.state, admission: this.admission, catalog: () => this.environments.catalog.list(),
+      state: this.state, admission: this.admission, catalog: () => this.environments.catalog.list(), rollback,
     });
     this.codexSessions = new CodexSessions({
       cloud: this.cloud, ownership: this.ownership, state: this.state, config, native: this.native, environment,
@@ -486,7 +501,7 @@ export class Gateway {
       sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
+    this.hub = new ChatHub({ artifactTransfer: rollback?.artifactTransfer, cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
       loadNativeModels: (key) => this.loadNativeModels(key), knownModelLimit: (model, key) => this.catalog(key).limits.get(model.toLowerCase()) });
     this.schedules = new ScheduledQueue(config.stateDir, this, log);
     this.folders = new ProjectFolders(this);
@@ -688,6 +703,9 @@ export class Gateway {
         if (!pending.size && this.reads.get(key.id) === pending) this.reads.delete(key.id);
       });
     }
+    if (this.config.rollback?.artifactTransfer === false && path.includes('/artifacts/')) {
+      return fail(res, 403, 'ARTIFACT_DISABLED', '管理员已暂停成果传输');
+    }
     const user = this.pool?.userFor(key);
     if (user && !(method === 'GET' && path === '/v1/me')) {
       return this.pool!.http(key, user, req, res);
@@ -699,7 +717,11 @@ export class Gateway {
     if (method === 'GET' && path === '/v1/me') {
       const view = user ? await this.pool!.effective(key, user) : key;
       const snap = this.admission.snapshot();
-      return json(res, 200, { keyId: authId(key), note: key.note, providers: providersOf(view), policy: policyOf(view), artifacts: true, contextRevision: this.state.contextRevision, limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
+      const test = this.config.liveTest;
+      const liveTest = test && test.authId === authId(key) && !policyOf(view).host
+        ? { instanceId: test.instanceId, projectId: test.projectId } : undefined;
+      return json(res, 200, { keyId: authId(key), note: key.note, providers: providersOf(view), policy: policyOf(view),
+        liveTest, artifacts: this.config.rollback?.artifactTransfer !== false, contextRevision: this.state.contextRevision, limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
     }
     if (method === 'GET' && path === '/v1/context') {
       const engine = url.searchParams.get('engine');
@@ -1232,7 +1254,7 @@ export class Gateway {
     const id = String(request.id ?? '');
     switch (op) {
       case 'status':
-        return { version: GATEWAY_VERSION, ...this.admission.snapshot(), perKey: this.perKeyRuntime(), quota: this.quota.peek() ?? null, keys: this.state.keys().length, listen: this.config.listen, tls: this.tlsStatus() };
+        return { version: GATEWAY_VERSION, executionOnly: !!this.config.executionOnly, rollback: this.config.rollback, ...this.admission.snapshot(), perKey: this.perKeyRuntime(), quota: this.quota.peek() ?? null, keys: this.state.keys().length, listen: this.config.listen, tls: this.tlsStatus() };
       case 'gateway.info':
         // 管理端在本地生成 Key 秘密，凭证所需的地址由这里提供（证书由 Let's Encrypt 保证，Key 里不再携带）
         return { version: GATEWAY_VERSION, origin: this.config.publicOrigin ?? null, listen: this.config.listen, tls: this.tlsStatus() };

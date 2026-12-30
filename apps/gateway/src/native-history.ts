@@ -27,7 +27,7 @@ export class NativeHistory {
   private readonly dir: string;
   private readonly sessions: Record<string, NativeSession>;
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, private readonly historyIndex = true) {
     this.dir = join(stateDir, 'native-codex');
     this.index = join(this.dir, 'sessions.json');
     this.sessions = existsSync(this.index) ? JSON.parse(readFileSync(this.index, 'utf8')) : {};
@@ -95,7 +95,7 @@ export class NativeHistory {
   }
 
   async history(s: NativeSession, limit: number, offset: number) {
-    const page = await this.pages.page(this.path(s.id), limit, offset);
+    const page = this.historyIndex && await this.pages.page(this.path(s.id), limit, offset);
     if (page) {
       // 分支的文件复制自源会话，响应必须使用分支 ID。
       const messages = page.messages.map((frame) => ({ ...frame, sessionId: s.id }) as NativeFrame);

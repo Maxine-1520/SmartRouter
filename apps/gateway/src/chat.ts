@@ -36,6 +36,7 @@ export interface ChatContext {
   log(message: string): void;
   /** 客户端全部掉线后，等多久仍未重连就停止这把 Key 的任务（毫秒）。默认 45 秒 */
   offlineStopMs?: number;
+  artifactTransfer?: boolean;
   interjections: Interjections;
   stopGuard: StopGuard;
   /** 会话是否还在工作（含这一轮结束后仍在运行的后台任务）；不提供时只看网关自己发起的运行 */
@@ -640,7 +641,7 @@ class Bridge implements TunnelPeer {
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {
-      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision });
+      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: ctx.artifactTransfer !== false, contextRevision: ctx.state.contextRevision });
       this.upstreamReady();
       return;
     }
@@ -665,7 +666,7 @@ class Bridge implements TunnelPeer {
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision, host });
+    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: ctx.artifactTransfer !== false, contextRevision: ctx.state.contextRevision, host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();
