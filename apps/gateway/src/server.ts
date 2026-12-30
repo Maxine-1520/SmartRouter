@@ -395,8 +395,17 @@ export class Gateway {
       if (error.code !== 'ENOENT') throw error;
       return undefined;
     });
-    const folder = await stat(dir);
-    if (!folder) return upstream?.();
+    // 登记路径、创建文件和写入首条回复可以发生在一次 HTTP 请求内。
+    // 仅对整段历史暂为空的响应复查，始终只请求一次上游消息页。
+    let response: Promise<HistoryPage> | undefined;
+    const load = () => response ??= upstream?.();
+    const empty = async () => {
+      const page = await load();
+      return page && page.total === 0 && !page.hasMore && Array.isArray(page.messages) && !page.messages.length;
+    };
+    let folder = await stat(dir);
+    if (!folder && await empty()) folder = await stat(dir);
+    if (!folder) return load();
     const invalid = () => new UpstreamError(503, '无法读取当前会话记录，请稍后重试', 'HISTORY_UNAVAILABLE');
     if (!folder.isDirectory()) throw invalid();
     const min = this.config.bigTranscriptBytes ?? BIG_TRANSCRIPT_BYTES;
@@ -412,7 +421,8 @@ export class Gateway {
         throw error;
       }
     };
-    const providerSessionId = await current();
+    let providerSessionId = await current();
+    if (providerSessionId === undefined && await empty()) providerSessionId = await current();
     if (providerSessionId === null) {
       // 旧版没有 provider-id 接口。不能确认目标线程时，只在未发现超大或异常记录时转给上游。
       for await (const entry of await opendir(dir)) {
@@ -421,17 +431,15 @@ export class Gateway {
         if (file && (!file.isFile() || file.nlink !== 1 || file.size >= min)) throw invalid();
       }
     }
-    if (!providerSessionId) return upstream?.();
+    if (!providerSessionId) return load();
     const file = join(dir, providerSessionId + '.jsonl');
-    const info = await stat(file);
-    if (!info) return upstream?.();
-    if (!info.isFile() || info.nlink !== 1) throw invalid();
-    if (info.size < min) {
-      const page = await upstream?.();
-      // 仅在上游判定整段历史为空时补读。空的更早一页、编辑后切换的线程都不能借用原记录。
-      if (!page || page.total !== 0 || page.hasMore || !Array.isArray(page.messages) || page.messages.length ||
-          !info.size) return page;
-      if (await current() !== providerSessionId) throw invalid();
+    let info = await stat(file);
+    if (info && (!info.isFile() || info.nlink !== 1)) throw invalid();
+    if (!info || info.size < min) {
+      if (!await empty()) return response;
+      if (!info?.size) info = await stat(file);
+      if (!info?.size) return response;
+      if (!info.isFile() || info.nlink !== 1 || await current() !== providerSessionId) throw invalid();
     }
     try {
       // 历史中的模型标识只用于估算圆环，不能作为模型实报或受管窗口。

@@ -2155,6 +2155,34 @@ describe('gateway', () => {
     expect(again.messages[0]!.images[0]!.name).toBe('图片');
   });
 
+  it.each(['absent', 'zero', 'pending'])('rechecks a %s transcript after an empty first upstream response', async stage => {
+    const dir = join(claudeProjectsDir, encodeProjectDir(sessions.get(sessionA)!));
+    const provider = 'prov-' + sessionA;
+    const file = join(dir, provider + '.jsonl');
+    mkdirSync(dir, { recursive: true });
+    if (stage === 'zero') writeFileSync(file, '');
+    if (stage === 'pending') noThread.add(sessionA);
+    awaitingIndex.add(sessionA);
+    historyAsked.length = 0;
+    onHistoryRead = () => {
+      noThread.delete(sessionA);
+      writeFileSync(file, JSON.stringify({
+        type: 'assistant', sessionId: provider, uuid: 'arrived', timestamp: '2026-10-10T01:02:03Z',
+        message: { role: 'assistant', content: 'late history' },
+      }) + '\n');
+    };
+    try {
+      const res = await api(secretA, 'GET', '/v1/sessions/' + sessionA + '/messages?limit=1');
+      expect(res.body.messages).toMatchObject([{ content:'late history', sessionId:sessionA }]);
+      expect(historyAsked).toEqual([sessionA]);
+    } finally {
+      noThread.delete(sessionA);
+      awaitingIndex.delete(sessionA);
+      onHistoryRead = undefined;
+      rmSync(file, { force: true });
+    }
+  });
+
   it('reads only the current Claude transcript while CloudCLI is waiting to index the first response', async () => {
     const dir = join(claudeProjectsDir, encodeProjectDir(sessions.get(sessionA)!));
     const provider = 'prov-' + sessionA;
