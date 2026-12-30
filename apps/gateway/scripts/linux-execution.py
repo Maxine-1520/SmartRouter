@@ -1,0 +1,262 @@
+"""Offline Linux process test, run only as PID 1 in a fresh private network/mount/PID namespace.
+
+Linux tools in .cf-local/toolchains/sr-linux are prepared separately. No useradd, systemd changes,
+external requests, real server configuration, or persistent credentials. All guest files live in tmpfs.
+"""
+import ctypes
+import importlib.util
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+TOOLS = ROOT / '.cf-local/toolchains/sr-linux'
+TEMP = ROOT / '.cf-local/tmp'
+GATEWAY = ROOT / 'apps/gateway/dist/claudefans-gateway.mjs'
+TEST = Path(__file__).with_name('linux-execution.cjs')
+NODE = '/opt/node'
+BUNDLE = '/opt/gateway.mjs'
+CENTRAL = 58000
+SHARED = 58003
+USERS = {'a' * 16: 58001, 'b' * 16: 58002}
+SERVICE = ROOT / 'vps/gateway/execution_service.py'
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def file(path, body, uid=0, mode=0o644):
+    path = Path(path)
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(body, encoding='utf-8')
+    os.chown(path, uid, uid)
+    path.chmod(mode)
+
+
+def install(guest):
+    # Only system binaries, not real HOME, /etc, writable disks or real credential files.
+    for name in ('lib', 'lib64', 'bin', 'sbin'):
+        (guest / name).symlink_to('usr/' + name)
+    for name in ('usr/bin', 'usr/lib', 'usr/lib64', 'usr/share', 'usr/libexec', 'usr/sbin'):
+        origin = Path('/') / name
+        if not origin.is_dir():
+            continue
+        dest = guest / name
+        dest.mkdir(parents=True, exist_ok=True)
+        run('mount', '--bind', origin, dest)
+        run('mount', '-o', 'remount,bind,ro,nosuid,nodev', dest)
+    (guest / 'dev').mkdir()
+    for name in ('null', 'urandom', 'random', 'zero', 'tty', 'full'):
+        dest = guest / 'dev' / name
+        dest.touch()
+        run('mount', '--bind', '/dev/' + name, dest)
+    (guest / 'dev/fd').symlink_to('/proc/self/fd')
+    for fd, name in enumerate(('stdin', 'stdout', 'stderr')):
+        (guest / 'dev' / name).symlink_to('/proc/self/fd/' + str(fd))
+    for name in ('dev/pts', 'dev/shm', 'proc', 'opt/cloud', 'run/smartrouter', 'etc/smartrouter/workers', 'tmp',
+                 'etc/smartrouter/guards', 'srv/smartrouter/users', 'control/state', 'control/projects'):
+        (guest / name).mkdir(parents=True)
+    run('mount', '-t', 'devpts', '-o', 'newinstance,ptmxmode=0666,mode=0620', 'devpts', guest / 'dev/pts')
+    (guest / 'dev/ptmx').symlink_to('pts/ptmx')
+    (guest / 'tmp').chmod(0o1777)
+    run('mount', '-t', 'proc', '-o', 'nosuid,nodev,noexec,hidepid=2', 'proc', guest / 'proc')
+    run('tar', '-xf', TOOLS / 'linux-cloud.tar', '--no-same-owner', '--no-same-permissions', '-C', guest / 'opt/cloud')
+    for src, dst in [(GATEWAY, 'gateway.mjs'), (TOOLS / 'node/bin/node', 'node'),
+                     (TOOLS / 'bin/codex', 'codex'), (TOOLS / 'bin/rg', 'rg'), (TOOLS / 'bin/bwrap', 'bwrap'), (TEST, 'test.cjs')]:
+        shutil.copyfile(src, guest / 'opt' / dst)
+        (guest / 'opt' / dst).chmod(0o755)
+    # Supply the Linux optional package using the same pinned CLI and resources as the native adapter.
+    platform = guest / 'opt/cloud/node_modules/@openai/codex-linux-x64'
+    platform.mkdir(exist_ok=True)
+    run('tar','-xzf',TOOLS / 'codex.tgz','-C',platform,'--strip-components=1','package/package.json',
+        'package/vendor/x86_64-unknown-linux-musl/codex-package.json')
+    vendor = platform / 'vendor/x86_64-unknown-linux-musl'
+    for src, dst in [('codex','bin/codex'),('bwrap','codex-resources/bwrap'),('rg','codex-path/rg')]:
+        (vendor / dst).parent.mkdir(parents=True,exist_ok=True)
+        os.link(guest / 'opt' / src, vendor / dst)
+    file(guest / 'etc/hosts', '127.0.0.1 localhost\n')
+    file(guest / 'etc/nsswitch.conf', 'passwd: files\ngroup: files\nhosts: files\n')
+    file(guest / 'etc/ssl/openssl.cnf', '')
+    file(guest / 'etc/os-release', 'ID=ubuntu\nVERSION_ID="22.04"\n')
+    users = [('control', CENTRAL, '/control')] + [('sr_' + name[0], uid, '/srv/smartrouter/users/' + name + '/home') for name, uid in USERS.items()]
+    file(guest / 'etc/passwd', 'root:x:0:0::/root:/bin/false\n' +
+         ''.join(f'{name}:x:{uid}:{uid}::{home}:/usr/sbin/nologin\n' for name, uid, home in users))
+    file(guest / 'etc/group', 'root:x:0:\n' + f'sr-shared:x:{SHARED}:sr_a,sr_b\n' +
+         ''.join(f'{name}:x:{uid}:\n' for name, uid, _ in users))
+    for path in ('control', 'control/state', 'control/projects'):
+        os.chown(guest / path, CENTRAL, CENTRAL)
+        (guest / path).chmod(0o700)
+    run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost',
+        '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost', '-days', '1', '-keyout', guest / 'control/state/key.pem',
+        '-out', guest / 'control/state/cert.pem', stderr=subprocess.DEVNULL)
+    for name in ('cert.pem','key.pem'):
+        os.chown(guest / 'control/state' / name, CENTRAL, CENTRAL)
+    for name in USERS:
+        run('mount','-t','tmpfs','-o','nosuid,nodev,mode=0700,size=128m','tmpfs',
+            make_mount(guest / 'srv/smartrouter/users' / name))
+
+
+def make_mount(path):
+    path.mkdir()
+    return path
+
+
+def restrict(uid):
+    def drop():
+        if uid in USERS.values():
+            user = next(name for name, owner in USERS.items() if owner == uid)
+            libc = ctypes.CDLL(None, use_errno=True)
+            tmp = ('/srv/smartrouter/users/' + user + '/tmp').encode()
+            if libc.unshare(0x00020000) or libc.mount(tmp, b'/tmp', None, 4096, None):
+                raise OSError(ctypes.get_errno(), 'private /tmp failed')
+        os.setgroups([SHARED] if uid in USERS.values() else [])
+        os.setgid(uid)
+        os.setuid(uid)
+        if ctypes.CDLL(None).prctl(38, 1, 0, 0, 0):
+            raise RuntimeError('PR_SET_NO_NEW_PRIVS unavailable')
+        os.umask(0o077)
+    return drop
+
+
+def provision(dep):
+    sockets, profiles = {}, {}
+    accounts = []
+    for name, uid in USERS.items():
+        root = Path('/srv/smartrouter/users') / name
+        os.chown(root,uid,uid)
+        os.setxattr(root, 'system.posix_acl_default', dep.default_acl(0))
+        sock = socket.socket(socket.AF_UNIX)
+        path = f'/run/smartrouter/{name}.sock'
+        sock.bind(path)
+        os.chown(path, CENTRAL, CENTRAL)
+        os.chmod(path, 0o600)
+        sock.listen(128)
+        sockets[sock] = uid
+        user = 'sr_' + name[0]
+        cfg = dict(version=1, userId=name, account=user, uid=uid, gid=uid, sharedGid=SHARED, root=str(root),
+                   socket=path, engines=['native', 'codex'], limits={},
+                   codexBin='/opt/cloud/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex',
+                   cloudcliEntry='/opt/cloud/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
+        profiles[uid] = f'/etc/smartrouter/workers/{name}.json'
+        file(profiles[uid], json.dumps(cfg))
+        dep.directories(cfg, True)
+        home = root / 'home'
+        file(home / 'owner', user, uid, 0o600)
+        file(home / '.codex/config.toml',
+             'model = "gpt-5.4"\nmodel_provider = "local_fixture"\ncheck_for_update_on_startup = false\n'
+             '[model_providers.local_fixture]\nname = "local_fixture"\nbase_url = "http://127.0.0.1:28802/v1"\n'
+             'wire_api = "responses"\nrequires_openai_auth = false\n', uid, 0o600)
+        os.chown(home / '.codex',uid,uid)
+        (home / '.codex').chmod(0o700)
+        accounts.append(dict(id=name, name=user, account=user, enabled=True, createdAt=100, limits={'concurrency':1}))
+    file('/control/state/state.json', json.dumps(dict(version=1, keys=[], directory={'users':accounts,'revision':1},
+         limits={'total':2,'perKey':2,'memoryPercent':0,'queue':9})), CENTRAL, 0o600)
+    file('/control/owner', 'admin-test-only', CENTRAL, 0o600)
+    file('/control/config.json',json.dumps(dict(tls='static',listen={'host':'127.0.0.1','port':28801},
+         stateDir='/control/state', workRoot='/control/projects', codexBin=False, agy={'bin':False},
+         executionOnly=True)),CENTRAL,0o600)
+    return sockets, profiles
+
+
+def supervise(dep):
+    sockets, profiles = provision(dep)
+    active = {}
+    env = dict(PATH='/opt:/usr/bin:/bin', HOME='/control', LANG='C.UTF-8', TMPDIR='/control')
+    client = subprocess.Popen([NODE,'/opt/test.cjs'], cwd='/control', preexec_fn=restrict(CENTRAL), env=env)
+    stop = time.monotonic() + 240
+    while client.poll() is None:
+        if time.monotonic() > stop:
+            raise TimeoutError('Linux test timeout')
+        for sock, proc in list(active.items()):
+            if proc.poll() is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                del active[sock]
+        ready, _, _ = select.select([s for s in sockets if s not in active], [], [], 0.05)
+        for sock in ready:
+            uid = sockets[sock]
+            fd = sock.fileno()
+            script = 'import os;os.dup2(' + str(fd) + ',3,inheritable=True);os.set_inheritable(3,True);os.execv("/opt/node",' + repr(
+                [NODE, BUNDLE,'worker','--config',profiles[uid]]) + ')'
+            active[sock] = subprocess.Popen(['/usr/bin/python3','-ISB','-c',script], pass_fds=(fd,),
+                preexec_fn=restrict(uid), start_new_session=True, env=dict(PATH=env['PATH'],LANG=env['LANG']))
+    if client.returncode:
+        raise RuntimeError('gateway scenarios failed')
+    # Wait for service shutdown before inspecting transient tool directories.
+    for proc in active.values():
+        proc.wait(timeout=10)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for user, uid in USERS.items():
+        base = Path('/srv/smartrouter/users') / user
+        assert (base / 'state/cloud.db').stat().st_uid == uid
+        assert (base / 'state/cloud-identity.json').stat().st_uid == uid
+        assert not (base / 'state/admin.sock').exists()
+        state = json.loads((base / 'state/state.json').read_text())
+        assert all(k['userId'] == user and k['digest'].endswith('0' * 48) for k in state['keys'])
+        # The CLI creates symlinks to its root-owned binaries. Check owners of the links themselves.
+        foreign = [str(file.relative_to(base)) for file in base.rglob('*') if file.lstat().st_uid != uid]
+        assert not foreign, foreign[:8]
+    print('PASS private CloudCLI databases, UID file ownership, no admin endpoint or credential digests',flush=True)
+
+
+def main():
+    if (os.getuid() != 0 or os.getpid() != 1 or
+            Path(os.environ.get('TMPDIR','')).resolve() != TEMP.resolve()):
+        raise SystemExit('Only run through the documented isolated namespace command')
+    run('ip','link','set','lo','up')
+    if subprocess.check_output(['ip','route','show','default']).strip():
+        raise SystemExit('Offline network required')
+    spec = importlib.util.spec_from_file_location('execution_service',SERVICE)
+    dep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dep)
+    guest = Path(tempfile.mkdtemp(dir=TEMP,prefix='sr-worker-'))
+    try:
+        run('mount','-t','tmpfs','-o','nosuid,mode=0755,size=3g','tmpfs',guest)
+        try:
+            install(guest)
+            child = os.fork()
+            if not child:
+                # User namespaces used by the CLI sandbox require a true mount root.
+                # Change only this child's private mount namespace, never the host.
+                try:
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    if os.uname().machine != 'x86_64' or libc.unshare(0x00020000):
+                        raise RuntimeError('private mount namespace unavailable')
+                    os.chdir(guest)
+                    os.mkdir('.previous')
+                    if libc.syscall(155, b'.', b'.previous'):
+                        raise OSError(ctypes.get_errno(), 'pivot_root failed')
+                    os.chdir('/')
+                    if libc.umount2(b'/.previous',2):
+                        raise OSError(ctypes.get_errno(), 'old root still mounted')
+                    os.rmdir('/.previous')
+                    supervise(dep)
+                except BaseException:
+                    import traceback
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            if os.waitpid(child,0)[1] != 0:
+                raise SystemExit(1)
+        finally:
+            run('umount','-l',guest)
+    finally:
+        guest.rmdir()
+
+
+if __name__ == '__main__':
+    main()
