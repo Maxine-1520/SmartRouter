@@ -18,8 +18,9 @@ export function checkEffective(e: EffectiveContext, engine: ContextEngine, model
   if (!e || e.engine !== engine || e.model !== model || e.revision !== revision ||
       ![e.canWindow, e.canCompact, e.managed, e.windowSupported, e.compactSupported].every(validFlag) ||
       ![e.maxWindow, e.modelLimit, e.defaultWindow, e.defaultCompact].every(validNumber) ||
-      (e.canWindow && (!e.windowSupported || engine !== 'native')) ||
-      (e.canCompact && (!e.compactSupported || !['native', 'agy'].includes(engine))) ||
+      (engine === 'codex' && (e.windowSupported !== e.compactSupported || (!e.managed && (e.canWindow || e.canCompact)))) ||
+      (e.canWindow && (!e.windowSupported || !['native', 'codex'].includes(engine))) ||
+      (e.canCompact && (!e.compactSupported || !['native', 'codex', 'agy'].includes(engine))) ||
       ![e.reason, e.windowSource, e.compactSource].every(x => x === undefined || typeof x === 'string')) {
     throw Error('上下文策略与当前模型或版本不符，请刷新后重试');
   }

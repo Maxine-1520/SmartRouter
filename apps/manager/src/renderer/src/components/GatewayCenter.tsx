@@ -236,7 +236,8 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
 
       {usable && <UsersCard server={server} keys={keys} directory={directory} refresh={() => void onRefresh().catch(() => undefined)} />}
 
-      {usable && <ContextPolicyCard server={server} keys={keys} version={status.version} />}
+      {usable && <ContextPolicyCard server={server} keys={keys} version={status.version}
+        users={directory.execution && directory.ready ? directory.value?.users : undefined} />}
 
       {usable && status.runtime && <LimitsCard limits={status.runtime.limits} onSave={(limits) => run(() => api.gateway.setLimits(server.id, limits), '限额已保存')} />}
 

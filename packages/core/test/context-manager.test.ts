@@ -34,6 +34,25 @@ describe('管理端上下文策略通道', () => {
     await expect(contextRequest(version, { op: 'context.get' }, async () => ({ success: true }))).rejects.toThrow();
   });
 
+  it('旧兼容 Codex 冲突组合可以查看和修订，不能原样再次下发', async () => {
+    const old: ContextPolicy = { ...emptyContextPolicy(), revision: 3, server: [
+      { engine:'codex', model:'*', defaultWindow:100000, defaultCompact:95000 },
+    ] };
+    const send = vi.fn(async () => old);
+    const read = await contextRequest(version, { op: 'context.get' }, send);
+    const draft = editPolicy(read);
+    expect(compilePolicy(draft, 'stored')).toEqual(old);
+    expect(() => compilePolicy(draft)).toThrow(/90%/);
+    await expect(contextRequest(version, { op: 'context.update', policy: read }, send)).rejects.toThrow(/90%/);
+    expect(send).toHaveBeenCalledTimes(1);
+    draft.server[0]!.defaultCompact = '90000';
+    expect(compilePolicy(draft).server[0]?.defaultCompact).toBe(90000);
+    for (const invalid of [{ ...old, server: [{ ...old.server[0], engine: 'native' }] },
+        { ...old, server: [{ ...old.server[0], maxWindow: 99999 }] }]) {
+      await expect(contextRequest(version, { op: 'context.get' }, async () => invalid)).rejects.toThrow();
+    }
+  });
+
   it('只发送原版本，写入不可自动重试，并要求网关确认内容和下一版本', async () => {
     const policy = sample(), op = 'context.update';
     const updated = { ...sample(), revision: 8 };
@@ -111,6 +130,18 @@ describe('管理端上下文编辑与预览', () => {
     expect(previewContext({ ...policy, enabled: false }, a, 'native', 'model-1')).toMatchObject({
       managed: false, caps: [], canCompact: true, canWindow: true, windowAuthority: '兼容设置',
     });
+  });
+
+  it('只有已核验的独立服务按 CloudCLI Codex 授权预览，默认只读', () => {
+    const policy = compilePolicy({ ...emptyContextPolicy(), server: [
+      { engine: 'codex', model: '*', maxWindow: '150000', defaultWindow: '128000', defaultCompact: '90000' },
+    ], keys: { [a]: [{ engine:'codex', model:'*', allowWindow:true }] } });
+    expect(previewContext(policy, a, 'codex', 'one').reason).toContain('不支持');
+    expect(previewContext(policy, a, 'codex', 'one', true)).toMatchObject({
+      windowSupported:true, compactSupported:true, canWindow:true, canCompact:false, compactMax:115200,
+    });
+    expect(previewContext(policy, b, 'codex', 'one', true)).toMatchObject({ canWindow:false, canCompact:false });
+    expect(previewContext(emptyContextPolicy(), a, 'codex', 'one', true)).toMatchObject({ managed:false, canWindow:false, canCompact:false });
   });
 
   it('覆盖未选中的 Key 和引擎，警示不支持强制的字段与限定模型范围', () => {

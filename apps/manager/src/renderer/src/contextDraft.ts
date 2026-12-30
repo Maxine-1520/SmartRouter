@@ -65,14 +65,14 @@ function compile(rows: RuleDraft[], layer: string) {
   });
 }
 
-export function compilePolicy(draft: ContextDraft): ContextPolicy {
+export function compilePolicy(draft: ContextDraft, mode: 'write' | 'stored' = 'write'): ContextPolicy {
   const keys = Object.fromEntries(Object.entries(draft.keys).filter(([, rows]) => rows.length).map(([id, rows]) => [id, compile(rows, 'Key ' + id)]));
-  return validateContextPolicy({ enabled: draft.enabled, revision: draft.revision, server: compile(draft.server, '服务器'), keys });
+  return validateContextPolicy({ enabled: draft.enabled, revision: draft.revision, server: compile(draft.server, '服务器'), keys }, mode);
 }
 
-export function previewContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model: string) {
+export function previewContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model: string, cloudCodexContext = false) {
   const name = model.trim() === '*' ? '' : model.trim();
-  const result = effectiveContext(policy, keyId, engine, name);
+  const result = effectiveContext(policy, keyId, engine, name, undefined, cloudCodexContext);
   const matches = (rows: ContextRule[]) => rows.filter(r => policy.enabled && r.engine === engine &&
     (r.model === '*' || r.model.toLowerCase() === name.toLowerCase()));
   const caps: Array<{ source: string; value: number }> = [];
@@ -90,7 +90,7 @@ export function previewContext(policy: ContextPolicy, keyId: string, engine: Con
   };
   return {
     ...result, caps, windowAuthority: authority('allowWindow'), compactAuthority: authority('allowCompact'),
-    compactMax: engine === 'native' && result.defaultWindow ? Number(BigInt(result.defaultWindow) * 9n / 10n) : undefined,
+    compactMax: result.windowSupported && result.defaultWindow ? Number(BigInt(result.defaultWindow) * 9n / 10n) : undefined,
   };
 }
 

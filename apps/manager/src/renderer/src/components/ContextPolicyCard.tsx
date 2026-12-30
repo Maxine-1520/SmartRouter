@@ -1,6 +1,7 @@
 import { DeleteOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Alert, App, AutoComplete, Button, Card, Empty, Input, Modal, Popconfirm, Segmented, Select, Space, Spin, Switch, Tag, Typography } from 'antd';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { GatewayUser } from '@shared/users';
 import type { GatewayKeyView, ServerView } from '@shared/types';
 import { CONTEXT_MIN_VERSION, supportsContext, type ContextEngine, type ContextPolicy } from '@shared/context';
 import { compilePolicy, editPolicy, engines, fields, policyImpact, positiveAmount, previewContext, updateLayer, type RuleDraft } from '../contextDraft';
@@ -21,7 +22,7 @@ function keyChoices(keys: GatewayKeyView[], policy: ContextPolicy) {
   return choices;
 }
 
-export function ContextPolicyCard({ server, keys, version }: { server: Server; keys: GatewayKeyView[]; version?: string }) {
+export function ContextPolicyCard({ server, keys, version, users }: { server: Server; keys: GatewayKeyView[]; version?: string; users?: GatewayUser[] }) {
   const supported = supportsContext(version);
   const [policy, setPolicy] = useState<ContextPolicy>();
   const [scope, setScope] = useState<Scope>();
@@ -69,16 +70,18 @@ export function ContextPolicyCard({ server, keys, version }: { server: Server; k
               <Button disabled={loading || !(keys.length || count)} onClick={() => setScope('key')}>Key 权限</Button>
             </Space>
           </div>
-          {scope && <Editor server={server} keys={keys} initial={policy} initialScope={scope}
+          {scope && <Editor server={server} keys={keys} users={users} initial={policy} initialScope={scope}
             onClose={() => setScope(undefined)} onReloaded={setPolicy} onSaved={value => { setScope(undefined); setPolicy(value); }} />}
         </>}
     </Card>
   );
 }
 
-function RuleForm({ row, personal, update, remove }: {
+function RuleForm({ row, personal, cloudContext, update, remove }: {
+  cloudContext: boolean;
   row: RuleDraft; personal: boolean; update(patch: Partial<RuleDraft>): void; remove(): void;
 }) {
+  const codex = row.engine === 'native' || row.engine === 'codex';
   const exact = row.model.trim() !== '*' && !!row.model.trim();
   const amount = (field: keyof typeof fields, hint = '留空继承') => {
     const value = row[field] ?? '';
@@ -107,12 +110,15 @@ function RuleForm({ row, personal, update, remove }: {
       {amount('defaultWindow')}
       {amount('defaultCompact')}
       {!personal && (exact || row.modelLimit) && amount('modelLimit', '仅填写已核实的上限')}
-      {personal && permission('allowWindow', '调整窗口', row.engine === 'native')}
-      {personal && permission('allowCompact', '调整自动压缩阈值', row.engine === 'native' || row.engine === 'agy')}
+      {personal && permission('allowWindow', '调整窗口', codex)}
+      {personal && permission('allowCompact', '调整自动压缩阈值', codex || row.engine === 'agy')}
     </div>
     <div className="ctx-note">数值使用正整数，留空即继承上层或引擎设置。* 匹配全部模型。同一层仅列具体模型时，未列出的模型会被拒绝。各上限取最小值。</div>
-    {row.engine === 'native'
-      ? <div className="ctx-note">原生 Codex 的自动压缩阈值不得超过窗口的 90%。已知模型上限仅可为服务器的具体模型填写。</div>
+    {row.engine === 'codex' && <Alert type={cloudContext ? 'info' : 'warning'} showIcon title={cloudContext
+      ? '选中 Key 的独立执行服务已核验 CloudCLI Codex。其他 Key 请单独确认。'
+      : '未核验的 CloudCLI Codex 不支持该限制。强制规则将阻止执行，需网关 0.56.0 及匹配的独立执行服务。'} />}
+    {codex
+      ? <div className="ctx-note">Codex 的自动压缩阈值不得超过窗口的 90%。已知模型上限仅可为服务器的具体模型填写。</div>
       : <Alert type="warning" showIcon title={row.engine === 'agy'
         ? 'Antigravity 只支持压缩阈值。若强制窗口限制，网关将拒绝执行。'
         : engines[row.engine] + ' 不支持该限制。强制设置窗口或压缩阈值时，网关将拒绝执行。'} />}
@@ -141,8 +147,8 @@ function PreviewValues({ result }: { result: Preview }) {
   </>;
 }
 
-function Editor({ server, keys, initial, initialScope, onClose, onReloaded, onSaved }: {
-  server: Server; keys: GatewayKeyView[]; initial: ContextPolicy; initialScope: Scope;
+function Editor({ server, keys, users, initial, initialScope, onClose, onReloaded, onSaved }: {
+  server: Server; keys: GatewayKeyView[]; users?: GatewayUser[]; initial: ContextPolicy; initialScope: Scope;
   onClose(): void; onReloaded(policy: ContextPolicy): void; onSaved(policy: ContextPolicy): void;
 }) {
   const { modal, message } = App.useApp();
@@ -160,14 +166,17 @@ function Editor({ server, keys, initial, initialScope, onClose, onReloaded, onSa
   const [pending, setPending] = useState<'save' | 'read'>();
   const [error, setError] = useState('');
   const busy = !!pending;
-  const savedValue = useMemo(() => JSON.stringify(compilePolicy(editPolicy(baseline))), [baseline]);
+  const savedValue = useMemo(() => JSON.stringify(compilePolicy(editPolicy(baseline), 'stored')), [baseline]);
   const selectedKey = keys.find(k => k.id === keyId);
   const validation = useMemo(() => {
     try { return { value: compilePolicy(draft) }; }
     catch (e) { return { error: clean(e) }; }
   }, [draft]);
   const dirty = !validation.value || JSON.stringify(validation.value) !== savedValue;
-  const preview = validation.value && previewContext(validation.value, keyId, engine, model);
+  const owner = users?.find(u => u.id === selectedKey?.userId);
+  const cloudContext = !!(owner?.enabled && owner.account && owner.execution?.state === 'online' &&
+    owner.execution.engines?.includes('codex') && owner.execution.codexContext);
+  const preview = validation.value && previewContext(validation.value, keyId, engine, model, cloudContext);
   const suggested = [...new Set([...draft.server, ...(draft.keys[keyId] ?? [])]
     .filter(r => r.engine === engine && r.model.trim() && r.model.trim() !== '*').map(r => r.model.trim()))];
   const choose = (i: number, next?: RuleDraft) => {
@@ -234,7 +243,8 @@ function Editor({ server, keys, initial, initialScope, onClose, onReloaded, onSa
     if (!value || !dirty || busy) return;
     const { blocked, restricted } = policyImpact(value);
     const warnings = [
-      blocked.length && blocked.join('、') + ' 不支持该限制，命中强制规则的请求将被拒绝。',
+      blocked.length && blocked.map(label => label === engines.codex ? '未核验的 ' + label : label).join('、') +
+        ' 不支持该限制，命中强制规则的请求将被拒绝。',
       restricted.length && restricted.join('、') + ' 存在仅列具体模型的规则，其他模型可能无法使用。',
       !value.enabled && baseline.enabled && '策略关闭后，保存的规则将暂停生效，原生 Codex 恢复旧版自定义权限。',
     ].filter(Boolean);
@@ -288,7 +298,7 @@ function Editor({ server, keys, initial, initialScope, onClose, onReloaded, onSa
               </div>
             </aside>
             <div className="ctx-form">
-              {row ? <RuleForm row={row} personal={personal} update={update} remove={remove} />
+              {row ? <RuleForm row={row} personal={personal} cloudContext={cloudContext} update={update} remove={remove} />
                 : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={personal ? '当前继承服务器规则。新增规则可单独设置上限和调整权限。' : '暂无服务器规则。新增规则可限制一个引擎或具体模型。'} />}
             </div>
           </div>

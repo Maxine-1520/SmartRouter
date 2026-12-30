@@ -27,8 +27,13 @@ function fixture() {
     ], keys: {} } };
     ipcMain.handle('fleet:list', () => fleet);
     ipcMain.handle('app:info', () => ({ version: 'test' }));
-    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.51.0' : '0.53.0',
-      active: true, installed: true, cloudcli: true, bundledVersion: '0.53.0', keys }));
+    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.51.0' : '0.56.0',
+      active: true, installed: true, cloudcli: true, bundledVersion: '0.56.0', keys }));
+    keys[1].userId='c'.repeat(16);
+    ipcMain.handle('gateway:users', () => ({ revision:1,users:[{
+      id:keys[1].userId,account:'sr_fixture',name:'Bob',enabled:true,limits:{},createdAt:1,
+      execution:{state:'online',engines:['native','codex'],codexContext:true,uid:701}
+    }] }));
     ipcMain.handle('gateway:usage', () => ({ days: 7, keys: [], unpricedModels: [], rate: 7, totals: {
       input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0, costUsd: 0, costCny: 0,
     } }));
@@ -151,6 +156,15 @@ async function main() {
     await open('服务器规则');
     await select(page.locator('.ctx-grid label').filter({ hasText: '引擎' }).locator('.ant-select'), /^CloudCLI Codex$/);
     await page.getByText(/CloudCLI Codex 不支持该限制/).waitFor();
+    await select(page.locator('.ctx-key'), /Bob/);
+    await page.getByText(/独立执行服务已核验 CloudCLI Codex/).waitFor();
+    await field('预览模型 ID').fill('model-1');
+    await field('预览模型 ID').press('Escape');
+    assert.match(await preview.innerText(), /只读 · 未单独授权/);
+    assert.doesNotMatch(await preview.innerText(), /不支持/);
+    await select(page.locator('.ctx-key'), /Alice/);
+    await page.getByText(/CloudCLI Codex 不支持该限制/).waitFor();
+    console.log('PASS per-Key CloudCLI Codex capability changes with the verified execution service');
     await save.click();
     await page.locator('.ant-modal-confirm-title').filter({ hasText: '确认更改上下文限制？' }).waitFor();
     await button('返回检查').click();

@@ -9,7 +9,7 @@ export async function contextRequest(
   send: (body: Record<string, unknown>, idempotent: boolean) => Promise<unknown>,
 ): Promise<ContextPolicy> {
   if (!supportsContext(version)) throw new Error('请先将网关更新到 ' + CONTEXT_MIN_VERSION + ' 或更高版本');
-  if (request.op === 'context.get') return validateContextPolicy(await send({ op: 'context.get' }, true));
+  if (request.op === 'context.get') return validateContextPolicy(await send({ op: 'context.get' }, true), 'stored');
 
   const policy = validateContextPolicy(request.policy);
   if (!Number.isSafeInteger(policy.revision + 1)) throw new Error('上下文策略版本异常，请重新读取');

@@ -33,7 +33,7 @@ export function CodexControls({ model, native, effort, fixed, context, onChange,
   const next = { modelContextWindow: parseTokens(size), modelAutoCompactTokenLimit: parseTokens(limit) };
   const error = e ? contextError(e, next) : context.problem ?? '正在核对上下文策略…';
   const window = next.modelContextWindow || e?.defaultWindow || e?.modelLimit;
-  const cap = native && window && Number.isSafeInteger(window) && window > 0 ? Number(BigInt(window) * 9n / 10n) : undefined;
+  const cap = codex && e?.windowSupported && window && Number.isSafeInteger(window) && window > 0 ? Number(BigInt(window) * 9n / 10n) : undefined;
   const show = () => {
     setLevel(fixed ?? fallback);
     setPersist(effort === 'persistent' && canPersist);

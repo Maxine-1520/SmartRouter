@@ -18,6 +18,15 @@ describe('工作台上下文偏好', () => {
       expect(() => checkEffective({ ...effective, ...patch }, 'native', 'm', 23)).toThrow('不符');
     }
   });
+  it('兼容 Codex 要求网关确认适配和策略授权，按实际窗口清理压缩阈值', () => {
+    const cloud = { ...effective, engine: 'codex' as const };
+    expect(checkEffective(cloud, 'codex', 'm', 23)).toBe(cloud);
+    for (const patch of [{ managed: false }, { windowSupported: false }, { compactSupported: false }]) {
+      expect(() => checkEffective({ ...cloud, ...patch }, 'codex', 'm', 23)).toThrow('不符');
+    }
+    expect(cleanOverrides(cloud, JSON.stringify({ modelContextWindow: 100000, modelAutoCompactTokenLimit: 90001 })))
+      .toEqual({ changed: true, value: { modelContextWindow: 100000 } });
+  });
   it('只清理失效字段，继承值和更高权限的其他键不会被写回', () => {
     const saved = JSON.stringify({ modelContextWindow: 150000, modelAutoCompactTokenLimit: 100000, contextRevision: 9, nativeFullAccess: true });
     expect(cleanOverrides(effective, saved)).toEqual({ changed: false, value: { modelContextWindow: 150000, modelAutoCompactTokenLimit: 100000 } });

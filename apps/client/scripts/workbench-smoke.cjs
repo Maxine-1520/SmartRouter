@@ -402,6 +402,24 @@ async function main() {
       assert.equal(await size.inputValue(),'');
       await apply();
       assert.equal((await sent()).length,2);
+      await policy(25,'other',{canCompact:false,defaultCompact:80000});
+      await page.locator('.session-row').filter({hasText:'Codex sample'}).first().click();
+      await page.waitForFunction(()=>document.querySelector('.compose-model')?.textContent.includes('Fixture'));
+      await open(25);
+      assert.ok(await limit.isDisabled());
+      await size.fill('100000');
+      await page.getByText(/上限 90,000（窗口的 90%）/).waitFor();
+      await apply();
+      await prompt.fill('CloudCLI 独立上下文');
+      await button('发送').click();
+      await page.waitForFunction(()=>!document.querySelector('.composer textarea').value);
+      const compat=(await sent())[2];
+      assert.equal(compat.sessionId,'codex-test');
+      assert.equal(compat.options.contextRevision,25);
+      assert.equal(compat.options.modelContextWindow,100000);
+      assert.equal(compat.options.modelAutoCompactTokenLimit,undefined);
+      assert.equal(compat.options.srContext,undefined);
+      console.log('PASS private CloudCLI Codex partial grant, 90 percent boundary and explicit overrides only');
       console.log('PASS managed context bounds, active snapshot, partial and read-only grants, invalidation, rejected draft, Key and reset');
     };
     if(process.argv.includes('--skills-only')) {
