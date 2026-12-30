@@ -100,9 +100,10 @@ function settings(layers: Layer[], knownLimit?: number) {
   };
 }
 
-function conflict(engine: ContextEngine, s: ReturnType<typeof settings>) {
+function conflict(engine: ContextEngine, s: ReturnType<typeof settings>, mode: 'write' | 'stored' = 'write') {
   if (s.maxWindow && s.defaultWindow && s.defaultWindow > s.maxWindow) return '默认窗口超过有效上限 ' + s.maxWindow;
-  if (engine === 'native' && s.defaultCompact && (s.defaultWindow || s.modelLimit)) {
+  // 旧网关只保存兼容 Codex 数值而不执行。允许读出历史组合供管理员修订，派发和新写入仍严格校验。
+  if ((engine === 'native' || (engine === 'codex' && mode !== 'stored')) && s.defaultCompact && (s.defaultWindow || s.modelLimit)) {
     return codexContextError({ model: 'check', modelContextWindow: s.defaultWindow ?? s.modelLimit, modelAutoCompactTokenLimit: s.defaultCompact });
   }
 }
@@ -112,7 +113,7 @@ function indexRules(rows: ContextRule[], engine: ContextEngine) {
 }
 
 /** 写入和读盘共用。按每个实际可选模型检查跨层冲突，禁用策略也不能存入有歧义的默认值。 */
-export function validateContextPolicy(input: unknown): ContextPolicy {
+export function validateContextPolicy(input: unknown, mode: 'write' | 'stored' = 'write'): ContextPolicy {
   const p = record(input, ['revision', 'enabled', 'server', 'keys']);
   if (typeof p.revision !== 'number' || !Number.isSafeInteger(p.revision) || p.revision < 0 ||
       typeof p.enabled !== 'boolean') throw Error('上下文策略版本或启用状态无效');
@@ -132,7 +133,7 @@ export function validateContextPolicy(input: unknown): ContextPolicy {
         if ((common.size && !common.has('*') && !common.has(name)) ||
             (personal.size && !personal.has('*') && !personal.has(name))) continue;
         const s = settings([personal.get(name), personal.get('*'), common.get(name), common.get('*')]);
-        const error = conflict(engine, s);
+        const error = conflict(engine, s, mode);
         if (error) throw Error([id, engine, name, error].join(' · '));
       }
     }
@@ -140,7 +141,7 @@ export function validateContextPolicy(input: unknown): ContextPolicy {
   return { enabled: p.enabled, revision: p.revision, keys, server };
 }
 
-export function effectiveContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model = '', knownLimit?: number): EffectiveContext {
+export function effectiveContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model = '', knownLimit?: number, cloudCodexContext = false): EffectiveContext {
   const name = model.toLowerCase();
   const server = indexRules(policy.enabled ? policy.server : [], engine);
   const key = indexRules((policy.enabled && Object.hasOwn(policy.keys, keyId)) ? policy.keys[keyId]! : [], engine);
@@ -148,7 +149,7 @@ export function effectiveContext(policy: ContextPolicy, keyId: string, engine: C
     Object.values(policy.keys).some(rules => rules.some(r => r.engine === engine)));
   const layers = [key.get(name), key.get('*'), server.get(name), server.get('*')];
   const s = settings(layers, knownLimit);
-  const windowSupported = engine === 'native';
+  const windowSupported = engine === 'native' || (engine === 'codex' && cloudCodexContext);
   const compactSupported = windowSupported || engine === 'agy';
   const allowed = (field: 'allowWindow' | 'allowCompact') => managed
     ? (layers[0]?.[field] ?? layers[1]?.[field] ?? false) : engine === 'native';
@@ -182,7 +183,7 @@ export function resolveContext(e: EffectiveContext, raw: Requested): CodexContex
   const window = w ?? e.defaultWindow;
   const limit = c ?? e.defaultCompact;
   if (window && e.maxWindow && window > e.maxWindow) throw Error('上下文窗口允许范围为 1 至 ' + e.maxWindow);
-  if (e.engine === 'native') {
+  if (e.engine === 'native' || (e.engine === 'codex' && e.windowSupported)) {
     const error = codexContextError({ model: e.model, modelContextWindow: window ?? (limit ? e.modelLimit : undefined), modelAutoCompactTokenLimit: limit });
     if (error) throw Error(error);
   }

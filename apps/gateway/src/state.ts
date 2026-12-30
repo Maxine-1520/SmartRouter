@@ -260,7 +260,7 @@ export class GatewayState {
   private readonly path: string;
   private data: StateFile;
 
-  constructor(stateDir: string, private readonly accessChanged?: (keyId: string) => void) {
+  constructor(stateDir: string, private readonly accessChanged?: (keyId: string) => void, readonly cloudCodexContext = false) {
     if (existsSync(join(stateDir, '.migration.json'))) throw Error('迁移尚未完成，请先核对离线迁移记录');
     this.path = join(stateDir, 'state.json');
     this.data = existsSync(this.path)
@@ -277,7 +277,7 @@ export class GatewayState {
           key.skillReview.some(p => typeof p !== 'string' || !key.projects.includes(p)))) throw Error('项目技能审核记录无效');
     }
     if (this.data.migration !== undefined) this.validateMigration(this.data.migration);
-    if (this.data.contextPolicy !== undefined) this.data.contextPolicy = this.checkContextPolicy(this.data.contextPolicy);
+    if (this.data.contextPolicy !== undefined) this.data.contextPolicy = this.checkContextPolicy(this.data.contextPolicy, 'stored');
     // 0.27.0 以前只有一组并发数（Claude、Codex 合算）：升级后 Codex 先沿用同样的数值；0.35.0 新增的 Antigravity 也一样
     const stored: Partial<Limits> = this.data.limits ?? {};
     const { total, perKey } = stored;
@@ -370,7 +370,7 @@ export class GatewayState {
       }
       return next;
     });
-    const data: StateFile = { version: 1, directory, keys, limits, contextPolicy: validateContextPolicy(contextPolicy), contexts: this.data.contexts };
+    const data: StateFile = { version: 1, directory, keys, limits, contextPolicy: validateContextPolicy(contextPolicy, 'stored'), contexts: this.data.contexts };
     atomicWrite(this.path, JSON.stringify(data, null, 2));
     // 保留身份和权限均未变化的 Key 引用，避免编辑其他 Key 时中断本轮。
     data.keys = data.keys.map(next => {
@@ -468,8 +468,8 @@ export class GatewayState {
     return this.data.contextPolicy?.revision ?? 0;
   }
 
-  private checkContextPolicy(input: unknown) {
-    const policy = validateContextPolicy(input);
+  private checkContextPolicy(input: unknown, mode: 'write' | 'stored' = 'write') {
+    const policy = validateContextPolicy(input, mode);
     for (const id of Object.keys(policy.keys)) {
       if (!this.data.keys.some((key) => key.id === id)) throw new Error('上下文策略引用了不存在的 Key：' + id);
     }
@@ -611,7 +611,7 @@ export class GatewayState {
       const policy = this.contextPolicy;
       delete policy.keys[id];
       policy.revision++;
-      data.contextPolicy = this.checkContextPolicy(policy);
+      data.contextPolicy = this.checkContextPolicy(policy, 'stored');
     }
     atomicWrite(this.path, JSON.stringify(data, null, 2));
     this.data = data;

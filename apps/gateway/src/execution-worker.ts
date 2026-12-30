@@ -64,7 +64,7 @@ export async function runWorker(configPath: string) {
         codexHome: environment.codexHome, agy: { bin: profile.engines.includes('agy') ? profile.agyBin : false },
         assetsDir: join(home,'.cloudcli','assets'), sshDir: join(home,'.ssh','claudefans-hosts'),
       }, {
-        profile, admission,
+        profile, admission, cloudCodexContext: cloud.codexContext,
         register: async (key,path) => {
           const ok = await peer!.call('created', { id: key.id, auth: authId(key), leaf: basename(path) });
           if (ok !== true || stopping) throw unavailable();
@@ -74,7 +74,7 @@ export async function runWorker(configPath: string) {
     gateway.applyGrant(grant, method === 'start');
     lease = token;
     starting = false;
-    return grant.fingerprint;
+    return cloud?.codexContext ? { fingerprint: grant.fingerprint, codexContext: true } : grant.fingerprint;
   };
 
   const control = (method: string, payload: unknown) => {

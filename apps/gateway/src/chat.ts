@@ -1,5 +1,5 @@
 import { hasCodexContext } from '../../../packages/core/src/codexContext.js';
-import { ContextViolation, resolveRunContext, type RunContext } from './run-context.js';
+import { applyCloudContext, ContextViolation, requestedContext, resolveRunContext, type RunContext } from './run-context.js';
 import WebSocket from 'ws';
 import { monitorClient } from './heartbeat.js';
 import type { UploadStore } from './uploads.js';
@@ -500,7 +500,8 @@ export class ChatHub {
         let event: Frame;
         try { event = JSON.parse(String(raw)); } catch { return; }
         if (event?.sessionId !== frame.sessionId) return;
-        if (event.kind === 'protocol_error') {
+        if (event.kind === 'protocol_error' || event.kind === 'error' ||
+            (event.kind === 'complete' && (event.aborted || event.error || (event.exitCode != null && event.exitCode !== 0)))) {
           return finish(new UpstreamError(409, '上游拒绝了本次派发，请检查会话状态后重新安排', 'SCHEDULE_REJECTED'));
         }
         if (event.kind === 'complete' || (typeof event.seq === 'number' && event.kind !== 'chat_subscribed' && event.kind !== 'session_upserted')) finish();
@@ -820,7 +821,8 @@ class Bridge implements TunnelPeer {
       try { controlOnly = ['status', 'pause', 'clear'].includes(parseCommand(frame.content).kind); }
       catch { /* 无效指令不能借用纯控制的豁免，仍按普通请求校验 */ }
     }
-    if (!controlOnly && native && typeof rawOptions.model === 'string' && !providerDenied(this.key, provider)) await ctx.loadNativeModels?.(this.key);
+    const hasCatalog = native || (provider === 'codex' && ctx.state.cloudCodexContext);
+    if (!controlOnly && hasCatalog && typeof rawOptions.model === 'string' && !providerDenied(this.key, provider)) await ctx.loadNativeModels?.(this.key);
     const currentKey = ctx.state.byDigest(this.key.digest);
     if (!projectPath || !currentKey?.projects.includes(projectPath)) return this.reject(frame, 'SESSION_NOT_OWNED', '会话不存在或不属于此 Key');
     // 旧客户端省略版本时在入队前取快照。原生线程只操作 VPS，不依赖电脑目录。
@@ -848,7 +850,7 @@ class Bridge implements TunnelPeer {
     const resolve = (revision = requested.contextRevision): RunContext => controlOnly
       ? { engine: 'native', model: '', contextRevision: ctx.state.contextRevision, contextManaged: false }
       : resolveRunContext(ctx.state, currentKey.id, engine, { ...requested, contextRevision: revision },
-          native && typeof requested.model === 'string' ? ctx.knownModelLimit?.(requested.model, currentKey) : undefined);
+          hasCatalog && typeof requested.model === 'string' ? ctx.knownModelLimit?.(requested.model, currentKey) : undefined);
     let initial: RunContext;
     try { initial = resolve(); }
     catch (error) { return this.rejectContext(frame, error); }
@@ -1020,12 +1022,12 @@ class Bridge implements TunnelPeer {
           return this.rejectContext(frame, error);
         }
         if (waited) this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_dispatched', sessionId, clientMessageId });
-        outbound.options = sessionOptions(current, provider, options, ctx.uploads);
+        outbound.options = applyCloudContext(ctx.state, sessionOptions(current, provider, options, ctx.uploads), context);
         if (!native) {
           const { images: _i, files: _f, attachments: _a, ...remembered } = options;
           this.hub.lastOptions.set(sessionId, { keyId, options: {
             ...remembered, folderRevision, contextRevision: context.contextRevision,
-            ...(rawOptions.modelAutoCompactTokenLimit !== undefined && { modelAutoCompactTokenLimit: rawOptions.modelAutoCompactTokenLimit }),
+            ...requestedContext(rawOptions, context),
           } });
         }
         // 真正发出后才记下"已注入"，被拒或排队取消的消息不影响下一条

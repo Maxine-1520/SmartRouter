@@ -30,7 +30,7 @@ export function modelName(engine: ContextEngine, value: unknown) {
 }
 
 export function effectiveFor(state: GatewayState, keyId: string, engine: ContextEngine, model: unknown, knownLimit?: number) {
-  return effectiveContext(state.contextPolicy, keyId, engine, modelName(engine, model), knownLimit);
+  return effectiveContext(state.contextPolicy, keyId, engine, modelName(engine, model), knownLimit, state.cloudCodexContext);
 }
 
 /** 每次都从原始请求解析。策略注入的默认值不能在复核时被当成用户主动覆盖。 */
@@ -52,4 +52,25 @@ export function resolveRunContext(
     const range = effective.maxWindow ? '（窗口上限 ' + effective.maxWindow + '）' : '';
     throw new ContextViolation((error as Error).message + range, effective);
   }
+}
+
+/** 只保留用户确实提交并通过校验的覆盖值。重发与定时派发时重新解析服务器默认值。 */
+export function requestedContext(raw: unknown, context: RunContext): Frame {
+  const values = (raw ?? {}) as Frame;
+  return {
+    ...(values.modelContextWindow !== undefined && { modelContextWindow: context.modelContextWindow }),
+    ...(values.modelAutoCompactTokenLimit !== undefined && { modelAutoCompactTokenLimit: context.modelAutoCompactTokenLimit }),
+  };
+}
+
+/** 只在最后一次策略复核之后生成，sessionOptions 已移除所有未识别字段。 */
+export function applyCloudContext(state: GatewayState, options: Frame, context: RunContext): Frame {
+  if (context.engine !== 'codex' || !state.cloudCodexContext) return options;
+  const srContext = {
+    // null 表示明确继承 CLI 设置。传输中缺失任何一项都应拒绝执行。
+    model: context.contextManaged && context.model ? context.model : null,
+    window: context.modelContextWindow ?? null,
+    compact: context.modelAutoCompactTokenLimit ?? null,
+  };
+  return { ...options, srContext };
 }

@@ -35,6 +35,7 @@ class WorkerLink {
   private pending: Promise<void>;
   private grant: Grant;
   online = false;
+  codexContext = false;
 
   constructor(readonly profile: ExecutionProfile, private readonly ctx: Controller, private readonly retired: () => void) {
     const { state, admission } = ctx;
@@ -87,8 +88,14 @@ class WorkerLink {
       if (this.closed || !this.peer) throw unavailable();
       const reply = await this.peer.call(initial ? 'start' : 'grant', { grant, lease: this.lease, version: GATEWAY_VERSION, rollback: this.ctx.rollback },
         initial ? 60_000 : 15_000);
-      if (reply !== grant.fingerprint) throw unavailable();
-      if (this.pending === sending && !this.closed) this.online = true;
+      const codexContext = !!reply && typeof reply === 'object' && 'fingerprint' in reply &&
+        reply.fingerprint === grant.fingerprint && 'codexContext' in reply && reply.codexContext === true &&
+        this.profile.engines.includes('codex');
+      if (!codexContext && reply !== grant.fingerprint) throw unavailable();
+      if (this.pending === sending && !this.closed) {
+        this.codexContext = codexContext;
+        this.online = true;
+      }
     });
     this.pending = sending;
     void sending.catch(() => this.close());
@@ -174,7 +181,10 @@ export class ExecutionPool {
     if (!user.account) return { state: 'shared' };
     try {
       const profile = this.profile(user);
-      return { state: this.links.get(user.id)?.online ? 'online' : 'offline', engines: [...profile.engines], uid: profile.uid };
+      const link = this.links.get(user.id);
+      const online = link?.online && workerFingerprint(link.profile) === workerFingerprint(profile);
+      return { state: online ? 'online' : 'offline', engines: [...profile.engines], uid: profile.uid,
+        ...(online && link.codexContext && { codexContext: true }) };
     } catch { return { state: 'pending' }; }
   }
 

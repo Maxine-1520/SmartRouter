@@ -109,8 +109,9 @@ export function cloudCodexPaths(entry: string, arch: string = process.arch) {
   const platform = createRequire(codex).resolve('@openai/codex-linux-' + arch + '/package.json');
   const triple = arch === 'x64' ? 'x86_64-unknown-linux-musl' : 'aarch64-unknown-linux-musl';
   const vendor = join(dirname(platform), 'vendor', triple);
-  return { executable: join(vendor,'bin','codex'), metadata: [
-    provider, sdk, runtime, launcher, codex, platform, join(vendor,'codex-package.json'),
+  const manifest = join(vendor,'codex-package.json');
+  return { executable: join(vendor,'bin','codex'), provider, runtime, manifest, metadata: [
+    provider, sdk, runtime, launcher, codex, platform, manifest,
   ] };
 }
 

@@ -109,6 +109,7 @@ export interface GatewayConfig {
 }
 
 export interface ExecutionRuntime {
+  cloudCodexContext?: boolean;
   profile: ExecutionProfile;
   admission: Admission;
   register(key: KeyRecord, path: string): Promise<void>;
@@ -326,12 +327,22 @@ export class Gateway {
     }
     return list;
   }
+  knownModelLimit(model: string, key: KeyRecord) {
+    return this.catalog(key).limits.get(model.toLowerCase());
+  }
+
+  async cloudModelLimit(key: KeyRecord, provider: Pool, options: unknown) {
+    if (provider !== 'codex' || !this.state.cloudCodexContext) return;
+    const model = modelName(provider, (options as { model?: unknown } | null)?.model);
+    if (!model) return;
+    await this.loadNativeModels(key);
+    return this.catalog(key).limits.get(model.toLowerCase());
+  }
+
   readonly skills: CodexSkills;
   /** 额度：只在管理端手动刷新时查询，查到新数值就推送给所有在线客户端 */
   readonly quota: QuotaProbe;
   private compactWindowCache: { at: number; value: number | undefined } | undefined;
-  /** CloudCLI 会话 ID → Codex 对话 ID（对话建立后不变） */
-  private readonly codexThreads = new Map<string, string>();
   readonly uploads: UploadStore;
   private readonly historyImages: HistoryImages;
   private readonly bigHistory = new BigHistory();
@@ -358,16 +369,12 @@ export class Gateway {
     const p = page as { messages?: Array<{ provider?: unknown }>; tokenUsage?: Record<string, unknown> } | undefined;
     if (!p?.tokenUsage || !Array.isArray(p.messages) || !p.messages.some((m) => m?.provider === 'codex')) return page;
     try {
-      let threadId = this.codexThreads.get(sessionId);
-      if (!threadId) {
-        const id = (await this.cloud.data<{ sessionId?: string }>('GET', `/api/providers/sessions/${encodeURIComponent(sessionId)}/provider-id`))?.sessionId;
-        if (typeof id !== 'string' || !id) return page;
-        if (this.codexThreads.size > 5000) this.codexThreads.clear();
-        this.codexThreads.set(sessionId, (threadId = id));
-      }
+      // 编辑重发可能更换内部线程，不能永久沿用先前的报告窗口。
+      const threadId = (await this.cloud.data<{ sessionId?: string }>('GET', `/api/providers/sessions/${encodeURIComponent(sessionId)}/provider-id`))?.sessionId;
+      if (typeof threadId !== 'string' || !threadId) return page;
       const ctx = this.codexUsage.context(threadId);
       if (!ctx) return page;
-      return { ...p, tokenUsage: { ...p.tokenUsage, used: ctx.used, ...(ctx.total > 0 ? { total: ctx.total } : {}) } };
+      return { ...p, tokenUsage: { ...p.tokenUsage, used: ctx.used, ...(ctx.total > 0 ? { total: ctx.total, reportedWindow: ctx.total } : {}) } };
     } catch {
       return page;
     }
@@ -429,7 +436,7 @@ export class Gateway {
     }
     if (config.executionOnly !== undefined && typeof config.executionOnly !== 'boolean') throw Error('executionOnly 需要布尔值');
     if (!config.executionOnly && !config.cloudcli) throw Error('共享执行环境缺少 CloudCLI 配置');
-    this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id));
+    this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id), execution?.cloudCodexContext);
     if (this.state.requiresIsolation && !config.executionOnly) throw Error('已迁移的状态只允许独立控制模式');
     this.environments = new UserEnvironments(this.state, config.stateDir, execution && {
       userId: execution.profile.userId, home: join(execution.profile.root, 'home'),
@@ -502,7 +509,7 @@ export class Gateway {
       steps: config.stopSteps,
     });
     this.hub = new ChatHub({ artifactTransfer: rollback?.artifactTransfer, cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
-      loadNativeModels: (key) => this.loadNativeModels(key), knownModelLimit: (model, key) => this.catalog(key).limits.get(model.toLowerCase()) });
+      loadNativeModels: (key) => this.loadNativeModels(key), knownModelLimit: (model, key) => this.knownModelLimit(model, key) });
     this.schedules = new ScheduledQueue(config.stateDir, this, log);
     this.folders = new ProjectFolders(this);
   }
@@ -735,9 +742,10 @@ export class Gateway {
       };
       check();
       const model = modelName(engine, url.searchParams.get('model') ?? undefined);
-      if (model && engine === 'native') await this.loadNativeModels(key);
+      const hasCatalog = engine === 'native' || (engine === 'codex' && this.state.cloudCodexContext);
+      if (model && hasCatalog) await this.loadNativeModels(key);
       check();
-      const known = engine === 'native' && model ? this.catalog(key).limits.get(model.toLowerCase()) : undefined;
+      const known = hasCatalog && model ? this.catalog(key).limits.get(model.toLowerCase()) : undefined;
       return json(res, 200, effectiveFor(this.state, key.id, engine, model, known));
     }
     const mobile = ['mobile', 'vscode'].includes(String(req.headers['x-smartrouter-client'] ?? ''));
@@ -1037,6 +1045,7 @@ export class Gateway {
         const projectPath = await own.sessionPath(sessionId);
         if (!projectPath) throw new NotFound('会话');
         const project = (await own.ownedProjects(key)).find((p) => p.path === projectPath);
+        const limit = await this.cloudModelLimit(key, provider, body.options);
         const current = this.state.byDigest(key.digest);
         if (!project || current !== key || !current.projects.includes(projectPath) || nativeOnly()) throw new NotFound('会话');
         const denied = providerDenied(current, provider);
@@ -1051,7 +1060,7 @@ export class Gateway {
         const created = this.schedules.create(current, {
           projectPath, projectId: project.projectId, sessionId, provider, folderRevision,
           mobile, content: text, scheduledFor: when.toISOString(),
-        }, body.options);
+        }, body.options, limit);
         return json(res, 201, { scheduled: stripScheduled(created) });
       }
       if (method === 'DELETE' && scheduleId) {

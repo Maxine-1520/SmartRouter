@@ -6,7 +6,7 @@ import { guidanceFor, hostGuidance, projectInput, serverGuidance } from './hosts
 import { NotFound } from './ownership.js';
 import type { Gateway } from './server.js';
 import { sessionOptions } from './session-policy.js';
-import { resolveRunContext } from './run-context.js';
+import { applyCloudContext, requestedContext, resolveRunContext } from './run-context.js';
 import { atomicWrite, digestOf, policyOf, providerDenied, sessionTemplate, type KeyRecord } from './state.js';
 
 export interface ScheduledMessage {
@@ -36,7 +36,7 @@ interface Plan extends ScheduledMessage {
   status: 'pending' | 'sending' | 'failed';
 }
 
-type Context = Pick<Gateway, 'state' | 'cloud' | 'ownership' | 'admission' | 'hub' | 'hostSsh' | 'busy' | 'stopGuard'>;
+type Context = Pick<Gateway, 'state' | 'cloud' | 'ownership' | 'admission' | 'hub' | 'hostSsh' | 'busy' | 'stopGuard'> & Partial<Pick<Gateway, 'cloudModelLimit' | 'knownModelLimit'>>;
 type ScheduleInput = Pick<Plan, 'sessionId' | 'projectPath' | 'projectId' | 'provider' | 'mobile' | 'scheduledFor' | 'content' | 'folderRevision'>;
 
 function hostIdentity(host: NonNullable<KeyRecord['host']>) {
@@ -85,14 +85,15 @@ export class ScheduledQueue {
     this.changed(plan);
   }
 
-  create(key: KeyRecord, input: ScheduleInput, options: unknown) {
-    const context = resolveRunContext(this.ctx.state, key.id, input.provider, options);
+  create(key: KeyRecord, input: ScheduleInput, options: unknown, knownLimit?: number) {
+    const context = resolveRunContext(this.ctx.state, key.id, input.provider, options, knownLimit);
     const policy = policyOf(key);
     const host = policy.host && !(input.provider === 'codex' && policy.codexWorkspaceOnly) && key.host;
     const useHost = host && this.ctx.state.folderOf(key.id, input.projectPath) && (!input.mobile || this.ctx.hub.hostOnline(key.id));
     const plan: Plan = {
       ...input, id: 'sr-' + randomUUID(), keyId: key.id, keyCreatedAt: key.createdAt, contextRevision: context.contextRevision,
-      createdAt: new Date().toISOString(), status: 'pending', options: sessionOptions(key, input.provider, options),
+      createdAt: new Date().toISOString(), status: 'pending',
+      options: { ...sessionOptions(key, input.provider, options), ...requestedContext(options, context) },
       hostAllowed: policy.host, hostIdentity: useHost && host ? hostIdentity(host) : undefined,
     };
     this.save(plan);
@@ -189,8 +190,9 @@ export class ScheduledQueue {
   private async deliver(plan: Plan) {
     const { sessionId, projectPath, keyId, provider } = plan;
     const { admission, hub, state, hostSsh, ownership, cloud } = this.ctx;
+    const knownLimit = await this.ctx.cloudModelLimit?.(this.current(plan), provider, plan.options);
     this.current(plan);
-    const initial = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: plan.contextRevision });
+    const initial = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: plan.contextRevision }, knownLimit);
     if (this.ctx.busy(sessionId) || admission.isQueued(sessionId)) return;
     const session = await ownership.refreshSession(sessionId);
     if (session?.path !== projectPath || session.provider !== provider ||
@@ -225,8 +227,10 @@ export class ScheduledQueue {
             const guidance = guidanceFor(sessionTemplate(key, sessionId), fallback, projectPath, local);
             content = projectInput(content + '\n\n' + guidance, key.projectPrompts?.[projectPath]);
           }
-          const context = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: initial.contextRevision });
-          const options = sessionOptions(key, provider, plan.options);
+          const latest = provider === 'codex' && state.cloudCodexContext && initial.model
+            ? this.ctx.knownModelLimit?.(initial.model, key) ?? knownLimit : knownLimit;
+          const context = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: initial.contextRevision }, latest);
+          const options = applyCloudContext(state, sessionOptions(key, provider, plan.options), context);
           this.save({ ...plan, status: 'sending' });
           this.ctx.stopGuard.cancel(sessionId);
           hub.runDispatched(sessionId, keyId);

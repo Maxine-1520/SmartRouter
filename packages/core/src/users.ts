@@ -19,6 +19,7 @@ export interface GatewayUser {
     state: 'shared' | 'pending' | 'offline' | 'online' | 'disabled';
     engines?: Array<'native' | 'codex' | 'claude' | 'agy'>;
     uid?: number;
+    codexContext?: true;
   };
 }
 export interface GatewayUsers { revision: number; users: GatewayUser[] }

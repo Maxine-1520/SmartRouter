@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWrite, newSecret } from './state.js';
 import { projectRoot, type ExecutionProfile } from './execution-profile.js';
+import { codexBootstrap, verifiedCodexAdapter, type CodexAdapter } from './cloud-context.js';
 import { unixFetch } from './unix-http.js';
 import { CloudCli, type CloudCliOptions } from './cloudcli.js';
 
@@ -12,13 +13,14 @@ import { CloudCli, type CloudCliOptions } from './cloudcli.js';
  * 在该子进程加载入口前，把这一次监听改到私有目录。版本或调用约定变化时拒绝启动。
  * 不写入 node_modules，不通过 NODE_OPTIONS 影响模型和工具进程。
  */
-export function socketBootstrap(socket: string) {
-  const script = `import { Server } from 'node:net';
+export function socketBootstrap(socket: string, adapter?: CodexAdapter) {
+  const script = (adapter ? codexBootstrap(adapter) : 'function finishAdapter() {}\n') + `import { Server } from 'node:net';
     const original = Server.prototype.listen;
     let bound = false;
     Server.prototype.listen = function(port, host, callback) {
       if (bound || port !== 3001 || host !== '127.0.0.1' || typeof callback !== 'function')
         throw Error('CloudCLI listener not supported');
+      finishAdapter();
       bound = true;
       return original.call(this, {path: ` + JSON.stringify(socket) + `, exclusive:true}, callback);
     };`;
@@ -61,7 +63,8 @@ export async function startPrivateCloud(p: ExecutionProfile, onExit: () => void)
     if (!lstatSync(socket).isSocket()) throw Error('CloudCLI 套接字路径已占用');
     unlinkSync(socket);
   }
-  const child = spawn(process.execPath, ['--import', socketBootstrap(socket), p.cloudcliEntry], {
+  const adapter = verifiedCodexAdapter(p);
+  const child = spawn(process.execPath, ['--import', socketBootstrap(socket, adapter), p.cloudcliEntry], {
     cwd: home, stdio: 'ignore', env: {
       ...process.env, PATH: [dirname(process.execPath), process.env.PATH].join(':'),
       NODE_ENV: 'production', HOST: '127.0.0.1', SERVER_PORT: '3001',
@@ -78,7 +81,7 @@ export async function startPrivateCloud(p: ExecutionProfile, onExit: () => void)
     const stat = lstatSync(socket);
     if (failed || !stat.isSocket() || stat.uid !== p.uid || stat.mode & 0o077) throw Error('用户私有 CloudCLI 无法启动');
     const options = await localLogin(state, socket);
-    return { options, stop };
+    return { options, stop, codexContext: !!adapter };
   } catch (error) {
     stop();
     throw error;
