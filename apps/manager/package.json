@@ -51,6 +51,16 @@
       "!**/node_modules/cpu-features/**",
       "!**/node_modules/ssh2/lib/protocol/crypto/build/**"
     ],
+    "extraResources": [
+      {
+        "from": "../../LICENSE",
+        "to": "notices/LICENSE"
+      },
+      {
+        "from": "../../NOTICE.md",
+        "to": "notices/NOTICE.md"
+      }
+    ],
     "win": {
       "target": [
         {
