@@ -5,7 +5,7 @@ import type { CloudProject } from './ownership.js';
 type Item = { id: string; lastActivity?: string | null };
 type Summary = { sessions: Item[]; total: number };
 const STRIDE = 64;
-type Index = { head: Item[]; hidden: number[]; anchors: string[]; total: number };
+type Index = { head: Item[]; hidden: number[]; anchors: string[]; stride: number; total: number };
 type Snapshot = { threads: number; read: Promise<Index | undefined> };
 const byActivity = (a: Item, b: Item) =>
   (Date.parse(String(b.lastActivity ?? '')) || 0) - (Date.parse(String(a.lastActivity ?? '')) || 0);
@@ -67,25 +67,38 @@ export class ProjectSessions {
     return cached?.threads === threads ? cached.hidden : undefined;
   }
 
-  /** 一次只缓存首屏摘要和被跳过的上游行号，释放大页中的其他字段。 */
+  /** 只缓存首屏、隐藏行号和稀疏定位 ID。相邻页重读一行，拒绝拼接不同排序下的结果。 */
   private async collect(p: CloudProject, threads: number): Promise<Index | undefined> {
     const head: Item[] = [], hidden: number[] = [], anchors: string[] = [];
-    let from = 0, total = 0;
+    let from = 0, total = 0, stride = STRIDE;
+    let previous: string | undefined;
     do {
-      const result = await this.fetch(p, 200, from);
+      const overlap = from > 0 && stride > 1 ? 1 : 0;
+      const result = await this.fetch(p, 200, from - overlap);
       const rows = result.sessions ?? [];
-      if (from && result.total !== undefined && result.total !== total) return;
-      total = result.total ?? (from + rows.length);
-      if (from + rows.length > total || (!rows.length && from < total)) return;
-      for (const row of rows) {
-        if (threads && from % STRIDE === 0) anchors.push(row.id);
+      if (!from) {
+        total = result.total ?? rows.length;
+        // 定位间隔不能大于上游实际的分页上限，否则深页请求可能读不到目标行。
+        stride = Math.max(1, Math.min(STRIDE, rows.length));
+      } else {
+        if (result.total !== undefined && result.total !== total) return;
+        // 单行上限无法在同一页重叠。先取新行，再核对上一行，保证每轮向前推进。
+        const boundary = overlap ? result : await this.fetch(p, 1, from - 1);
+        if (boundary.sessions?.[0]?.id !== previous ||
+            (boundary.total !== undefined && boundary.total !== total)) return;
+      }
+      const next = from + rows.length - overlap;
+      if (next > total || (next <= from && from < total)) return;
+      for (let i = overlap; i < rows.length; i++) {
+        const row = rows[i]!;
+        if (threads && from % stride === 0) anchors.push(row.id);
         if (this.native.isThread(row.id)) hidden.push(from);
         else if (head.length < 200) head.push(row);
         from++;
       }
-      if (!rows.length || !threads) break;
-    } while (from < total);
-    return { head, hidden, anchors, total: Math.max(0, total - hidden.length) };
+      previous = rows.at(-1)?.id;
+    } while (threads && from < total);
+    return { head, hidden, anchors, stride, total: total - hidden.length };
   }
 
   private snapshot(p: CloudProject) {
@@ -119,14 +132,14 @@ export class ProjectSessions {
       // 每次从下一条可见记录开始。大段连续重复行可直接跳过，无需逐条 GET。
       const visible = start + sessions.length;
       const from = raw(visible);
-      const anchor = index.anchors.length ? Math.floor(from / STRIDE) * STRIDE : from;
+      const anchor = index.anchors.length ? Math.floor(from / index.stride) * index.stride : from;
       let skipped = from - visible;
       while (skipped > 0 && index.hidden[skipped-1]! >= anchor) skipped--;
       const result = await this.fetch(p, Math.min(200, last - anchor + 1), anchor);
       const rows = result.sessions ?? [];
       if (rows.length <= from - anchor || (result.total != null && result.total !== index.total + index.hidden.length)) return;
       // 同一总数下，旧别名也可能移动到窗口另一侧。核对窗口前的定位行和隐藏位置，失配时重建快照。
-      if (index.anchors.length && rows[0]?.id !== index.anchors[anchor / STRIDE]) return;
+      if (index.anchors.length && rows[0]?.id !== index.anchors[anchor / index.stride]) return;
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i]!;
         const hidden = this.native.isThread(row.id);
@@ -188,7 +201,7 @@ export class ProjectSessions {
       this.counts.delete(p);
     }
     const index = this.counts.has(p) && this.count(p) === 0 && p.sessionMeta
-      ? { head: (p.sessions ?? []) as Item[], hidden: [], anchors: [], total: p.sessionMeta.total }
+      ? { head: (p.sessions ?? []) as Item[], hidden: [], anchors: [], stride: STRIDE, total: p.sessionMeta.total }
       : await this.snapshot(p);
     const start = Math.max(0, offset - local.length), end = offset + limit;
     const rows = index && await this.slice(p, index, start, end);

@@ -96,17 +96,18 @@ it('invalidates a cached summary if another project registers a previously visib
 });
 
 it.each([
-  { blockedOffset:0, own:[] as string[] },
-  { blockedOffset:200, own:['row-411'] },
-])('rechecks registrations while the upstream page at offset $blockedOffset is pending', async ({blockedOffset, own}) => {
+  { blockedRead:1, own:[] as string[] },
+  { blockedRead:2, own:['row-411'] },
+])('rechecks registrations while the upstream request #$blockedRead is pending', async ({blockedRead, own}) => {
   const foreign: string[] = [];
   const { all, p, pages, request } = fixture(500, own, foreign);
   const upstream = request.getMockImplementation()!;
   let started!: () => void, resume!: () => void;
   const entered = new Promise<void>(resolve=>{ started = resolve; });
   const paused = new Promise<void>(resolve=>{ resume = resolve; });
+  let reads = 0;
   request.mockImplementation(async (method, url) => {
-    if (Number(new URL(url, 'https://fixture.invalid').searchParams.get('offset')) === blockedOffset) {
+    if (++reads === blockedRead) {
       started();
       await paused;
     }
@@ -205,8 +206,9 @@ it('jumps over a long run of aliases without a separate request for each skipped
 it('discards the entire scan if the upstream total changes between summary pages', async () => {
   const {p, all, pages, request} = fixture(500,['row-110','row-499']);
   const upstream = request.getMockImplementation()!;
+  let reads = 0;
   request.mockImplementation(async (method,url) => {
-    if (all.length === 500 && /offset=200$/.test(url)) all.splice(110,1);
+    if (++reads === 2) all.splice(110,1);
     return { ...await upstream(method,url), total:all.length };
   });
   expect((await pages.preview(p,[])).sessionMeta?.total).toBe(498);
@@ -232,4 +234,60 @@ it.each([true,false])('rechecks an archived alias restored before a deep page, l
   expect(page.sessions).toEqual(expected);
   expect(page.total).toBe(1000+local.length);
   expect((await pages.preview(p,local)).sessionMeta?.total).toBe(page.total);
+});
+
+it.each([[411,0],[17,419]])('restarts a scan when one alias crosses the first page boundary from %d to %d', async (from,to) => {
+  const {p, all, pages, request} = fixture(500,['row-'+from]);
+  const before = all.filter(row=>row.id !== 'row-'+from);
+  const upstream = request.getMockImplementation()!;
+  let reads = 0;
+  request.mockImplementation(async (method,url) => {
+    if (++reads === 2) {
+      const [alias] = all.splice(from,1);
+      all.splice(to,0,alias!);
+    }
+    return upstream(method,url);
+  });
+  // Only the hidden row moved. Both sides of the boundary have the same visible sequence.
+  const preview = await pages.preview(p,[]);
+  expect(preview.sessionMeta?.total).toBe(before.length);
+  expect(preview.sessions).toEqual(before.slice(0,20));
+  expect((await pages.page(p,[],300,20)).sessions).toEqual(before.slice(300,320));
+});
+
+it.each([[200,201],[200,400],[37,260],[2,207],[1,206]])(
+  'keeps the last visible row with an upstream cap of %d and %d rows', async (cap,size) => {
+    const {p, all, pages, request} = fixture(size,['row-5','row-199']);
+    const upstream = request.getMockImplementation()!;
+    request.mockImplementation(async (method,url) => {
+      const result = await upstream(method,url);
+      const offset = Number(new URL(url,'https://fixture.invalid').searchParams.get('offset'));
+      const sessions = result.sessions.slice(0,cap);
+      return { ...result, sessions, hasMore:offset+sessions.length<size };
+    });
+    const expected = all.filter(r=>r.id !== 'row-5' && r.id !== 'row-199');
+    expect((await pages.preview(p,[])).sessionMeta?.total).toBe(expected.length);
+    expect(await pages.page(p,[],expected.length-3,20)).toEqual({
+      sessions:expected.slice(-3),total:expected.length,hasMore:false,
+    });
+    expect(request.mock.calls.length).toBeLessThan(3*size);
+  });
+
+it('bounds retries on a moving boundary and never caches a partial scan', async () => {
+  const {p, all, pages, request} = fixture(500,['row-411']);
+  const upstream = request.getMockImplementation()!;
+  let moving = true;
+  request.mockImplementation(async (method,url) => {
+    if (moving && Number(new URL(url, 'https://fixture.invalid').searchParams.get('offset')) > 0) {
+      const position = all[0]!.id === 'row-411' ? 0 : 411;
+      const [alias] = all.splice(position,1);
+      all.splice(position === 0 ? 411 : 0,0,alias!);
+    }
+    return upstream(method,url);
+  });
+  await expect(pages.preview(p,[])).rejects.toMatchObject({status:503,code:'SESSIONS_CHANGED'});
+  expect(request).toHaveBeenCalledTimes(6);
+  moving = false;
+  expect((await pages.preview(p,[])).sessionMeta?.total).toBe(499);
+  expect((await pages.page(p,[],300,1)).sessions?.[0]?.id).toBe('row-300');
 });
