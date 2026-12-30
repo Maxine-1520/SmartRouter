@@ -205,6 +205,10 @@ export class ChatSession {
     const merged = older
       ? { raw: prependOlder(this.raw, page.messages), reset: true }
       : mergeTail(this.raw, page.messages);
+    // 尾读尚未到达文件开头时 total 只是已读数量。是否还能翻页，由最早的连续页决定。
+    let hasMore = !!page.hasMore && page.messages.length > 0;
+    if (older && merged.raw.length === this.raw.length) hasMore = false; // 空页或全重复，避免反复请求同一 offset
+    if (!older && merged.raw.length > page.messages.length) hasMore &&= this.value.older.hasMore;
     this.raw = merged.raw;
     const history = mergeInterjections(fromHistory(this.raw), this.interjections);
     const { chat, visible } = this.value;
@@ -222,7 +226,7 @@ export class ChatSession {
     this.patch({
       chat: { ...chat, items, tokenUsage }, loading: false, loadingOlder: false,
       rawLength: this.raw.length,
-      older: { total: page.total ?? this.raw.length, hasMore: merged.reset ? !!page.hasMore : this.value.older.hasMore },
+      older: { total: Math.max(page.total ?? 0, this.raw.length), hasMore },
       ...(older ? { visible: visible + WINDOW } : {}),
     });
     this.owner.trim();
@@ -252,23 +256,27 @@ export class ChatSession {
       ]);
       if (request !== this.generation) return;
       // 离开期间新增超过一页时向前补到已加载边界。若文件被替换或出现分页漂移，退回最新连续页。
-      let messages = page.messages;
-      if (this.raw.length && page.hasMore && page.total > this.value.older.total && mergeTail(this.raw, messages).reset) {
+      let { messages, hasMore } = page;
+      if (this.raw.length && hasMore && page.total > this.value.older.total && mergeTail(this.raw, messages).reset) {
         const gap = page.total - this.value.older.total;
         let bytes = JSON.stringify(messages).length * 2;
         while (messages.length && messages.length <= gap && messages.length < this.owner.budget.records && bytes < this.owner.budget.bytes) {
           const previous = await this.owner.cf.api.history(this.id, { limit: PAGE, offset: messages.length });
           if (request !== this.generation) return;
-          if (previous.total !== page.total || !previous.messages.length) break;
+          if (previous.total !== page.total) break;
           const combined = prependOlder(messages, previous.messages);
-          if (combined.length === messages.length) break;
+          if (combined.length === messages.length) {
+            hasMore = false;
+            break;
+          }
           messages = combined;
+          hasMore = previous.hasMore;
           bytes += JSON.stringify(previous.messages).length * 2;
-          if (!previous.hasMore || !mergeTail(this.raw, messages).reset) break;
+          if (!hasMore || !mergeTail(this.raw, messages).reset) break;
         }
       }
       this.interjections = notes;
-      this.merge({ ...page, messages, hasMore: !!page.hasMore && messages.length < page.total }, atStart, position, false);
+      this.merge({ ...page, messages, hasMore }, atStart, position, false);
     } catch (error) {
       if (request !== this.generation || this.denied(error)) return;
       this.dirty = true;

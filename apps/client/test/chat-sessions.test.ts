@@ -251,6 +251,73 @@ describe('跨视图会话状态', () => {
     expect(a.snapshot().chat.items).toEqual([]);
   });
 
+  it('尾读只报下界时按 hasMore 翻页，切回和刷新都保留已加载边界', async () => {
+    const { cache, api } = fixture();
+    const rows = Array.from({ length: 290 }, (_, i) => text(String(i)));
+    api.history.mockImplementation(async (_id, request) => {
+      const { offset, limit } = request as { offset: number; limit: number };
+      const end = rows.length - offset;
+      const start = Math.max(0, end - limit);
+      return { messages: rows.slice(start, end), total: rows.length - start, hasMore: start > 0 };
+    });
+    const a = cache.get('p', 'A');
+    const close = cache.open(a);
+    await tick();
+    expect(a.snapshot()).toMatchObject({ rawLength: 80, older: { total: 80, hasMore: true } });
+    const more = () => a.older(() => {});
+    await more(); // 首屏只展示 60 条，先展开已加载的 20 条。
+    await more();
+    expect(a.snapshot()).toMatchObject({ rawLength: 160, older: { hasMore: true } });
+    close();
+    cache.open(a);
+    await a.reload();
+    expect(a.snapshot()).toMatchObject({ rawLength: 160, older: { total: 160, hasMore: true } });
+    await more();
+    await more();
+    expect(a.snapshot().chat.items.map(i => i.id)).toEqual(rows.map(row => row.id));
+    expect(a.snapshot().older.hasMore).toBe(false);
+    await a.reload();
+    await more();
+    expect(a.snapshot()).toMatchObject({ rawLength: 290, older: { total: 290, hasMore: false } });
+    expect(api.history.mock.calls.map(([, request]) => request)).toEqual(
+      [0, 80, 0, 160, 240, 0].map(offset => ({ offset, limit: 80 })));
+  });
+
+  it.each(['empty', 'duplicate'])('更早一页没有新增记录时停止请求，即使上游仍声称有更多（%s）', async mode => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    const message = text('one');
+    api.history.mockResolvedValueOnce({ messages: [message], total: 1, hasMore: true })
+      .mockResolvedValue({ messages: mode === 'empty' ? [] : [message], total: 1, hasMore: true });
+    await a.reload();
+    for (let i = 0; i < 3; i++) await a.older(() => {});
+    expect(api.history).toHaveBeenCalledTimes(2);
+    expect(a.snapshot()).toMatchObject({ rawLength: 1, loadingOlder: false, older: { hasMore: false } });
+  });
+
+  it('首屏为空时忽略异常的 hasMore，翻页晚于新一代重读时丢弃旧结果', async () => {
+    const { cache, api } = fixture();
+    const a = cache.get('p', 'A');
+    api.history.mockResolvedValueOnce({ messages: [], total: 0, hasMore: true });
+    await a.reload();
+    await a.older(() => {});
+    expect(api.history).toHaveBeenCalledTimes(1);
+    const slow = pending<HistoryPage>();
+    api.history.mockResolvedValueOnce({ messages: [text('first')], total: 1, hasMore: true })
+      .mockReturnValueOnce(slow.result).mockResolvedValueOnce(page(text('fresh')));
+    await a.reload();
+    const keep = vi.fn();
+    const late = a.older(keep);
+    expect(api.history).toHaveBeenLastCalledWith('A', { offset: 1, limit: 80 });
+    await a.reload();
+    slow.resolve({ messages: [text('stale')], total: 2, hasMore: true });
+    await late;
+    expect(keep).not.toHaveBeenCalled();
+    expect(a.snapshot()).toMatchObject({
+      rawLength: 1, loadingOlder: false, older: { hasMore: false }, chat: { items: [{ id: 'fresh' }] },
+    });
+  });
+
   it.each([5, 50, 60, 80])('已有 %i 条，新增超过 80 条时向前补到已读页，保留阅读锚点', async initial => {
     const { cache, api } = fixture();
     const a = cache.get('p', 'A');
