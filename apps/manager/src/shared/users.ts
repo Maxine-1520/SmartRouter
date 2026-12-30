@@ -1,9 +1,12 @@
-import { parsePublicSkill, parseUserLimits, validAccount } from '../../../../packages/core/src/users';
-import type { GatewayUser, GatewayUsers, PublicSkill, PublicSkills, UserMutation } from '../../../../packages/core/src/users';
+import { parsePublicSkill, parseUserLimits, userLimitBounds, validAccount } from '../../../../packages/core/src/users';
+import type { GatewayUser, GatewayUsers, PublicSkill, PublicSkills, UserLimits, UserMutation } from '../../../../packages/core/src/users';
 import { gatewayAtLeast } from './context';
 
-export { parsePublicSkill, validAccount };
-export type { GatewayUser, GatewayUsers, PublicSkill, PublicSkills, UserMutation };
+export { parsePublicSkill, userLimitBounds, validAccount };
+export type { GatewayUser, GatewayUsers, PublicSkill, PublicSkills, UserLimits, UserMutation };
+export const EXECUTION_MIN_VERSION = '0.55.0';
+export const supportsExecution = (version?: string) => gatewayAtLeast(version, EXECUTION_MIN_VERSION);
+export const hardLimits = ['cpuPercent', 'memoryMiB', 'diskMiB'] as const;
 export const USERS_MIN_VERSION = '0.54.0';
 export const supportsUsers = (version?: string) => gatewayAtLeast(version, USERS_MIN_VERSION);
 export type PublicChange = { revision: number; skill: PublicSkill } | { revision: number; remove: string };
@@ -25,7 +28,7 @@ export function toMutation(input: UserMutation): UserMutation {
   if (!input || typeof input.name !== 'string' || !input.name.trim() || input.name.trim().length > 60 ||
       /[\x00-\x1f\x7f]/.test(input.name)) throw Error('用户名须为 1 至 60 个字符的单行文本');
   if (typeof input.enabled !== 'boolean') throw Error('用户状态无效');
-  if (input.account !== undefined && !validAccount(input.account)) throw Error('Linux 账号请使用小写字母开头的 1 至 31 位字母、数字、短横线或下划线，不可使用保留名称');
+  if (input.account !== undefined && (!validAccount(input.account) || input.account === 'sr-shared')) throw Error('Linux 账号请使用小写字母开头的 1 至 31 位字母、数字、短横线或下划线，不可使用保留名称');
   return {
     revision: revision(input.revision), name: input.name.trim(), enabled: input.enabled,
     ...(input.userId !== undefined && { userId: userId(input.userId) }),

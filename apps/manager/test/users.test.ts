@@ -2,7 +2,8 @@
 import { gzipSync } from 'node:zlib';
 import { GatewayService } from '../src/main/gateways';
 import { confirmedSkills, confirmedUsers } from '../src/main/users';
-import { supportsUsers, toChange, toMutation } from '../src/shared/users';
+import { allowedProviders, initialLimits, readLimits, userTotals } from '../src/renderer/src/executionDraft';
+import { supportsExecution, supportsUsers, toChange, toMutation } from '../src/shared/users';
 import { ticketAuthId } from '../../../packages/core/src/gateway';
 
 const id = 'a'.repeat(16), userId = 'b'.repeat(16), other = 'c'.repeat(16);
@@ -38,6 +39,70 @@ function fixture(reply: (request: any) => unknown, version = '0.54.0') {
   });
   return { service, calls, store, entries };
 }
+
+it('执行状态只读，拒绝无效 UID、未识别或重复引擎，保存时不会回传执行身份', async () => {
+  const account = 'worker-a';
+  const execution = { state: 'online', uid: 701, engines: ['native', 'codex', 'claude'] } as const;
+  const row = { ...user, account, execution, limits: { concurrency: 2, cpuPercent: 125, memoryMiB: 1536, diskMiB: 4096 } };
+  const { service, calls } = fixture(req => ({ revision: req.op === 'users.save' ? 5 : 4, users: [row] }), '0.55.0');
+  expect((await service.users('s')).users[0]?.execution).toEqual(execution);
+  const saved = await service.saveUser('s', { ...row, revision: 4, userId });
+  expect(saved.users[0]).not.toHaveProperty('execution');
+  expect(calls[1]?.body).toEqual({ op: 'users.save', revision: 4, userId, name: user.name, enabled: true, account, limits: row.limits });
+  for (const bad of [{ uid: 0 }, { uid: 3.1 }, { state: 'unknown' }, { engines: ['native', 'native'] }, { engines: ['admin'] }]) {
+    expect(() => confirmedUsers({ revision: 4, users: [{ ...row, execution: { ...execution, ...bad } }] } as any)).toThrow();
+  }
+  await expect(service.saveUser('s', { ...row, account: undefined, revision: 4 })).rejects.toThrow('Linux');
+  await expect(fixture(() => null).service.saveUser('s', { ...row, revision: 4 })).rejects.toThrow('0.55.0');
+  expect(calls).toHaveLength(2);
+});
+
+it('四项限额校验区分留空、整数边界及硬资源账号要求', () => {
+  expect(supportsExecution('0.54.9')).toBe(false);
+  expect(supportsExecution('0.55.0')).toBe(true);
+  expect(readLimits(initialLimits())).toEqual({});
+  const fields = initialLimits({ concurrency: 500, cpuPercent: 65536, memoryMiB: 64, diskMiB: 16777216 });
+  expect(readLimits(fields, 'worker')).toEqual({ concurrency: 500, cpuPercent: 65536, memoryMiB: 64, diskMiB: 16777216 });
+  expect(() => readLimits(fields)).toThrow('Linux');
+  for (const bad of [{ concurrency: '501' }, { cpuPercent: '0' }, { memoryMiB: '63' }, { diskMiB: '1e4' }, { concurrency: '1.5' }]) {
+    expect(() => readLimits({ ...fields, ...bad }, 'worker')).toThrow();
+  }
+});
+
+it('只允许账号在线时开启对应引擎，双 Codex 模式需两个授权', () => {
+  const enabled = { ...user, account: 'worker', execution: { state: 'online' as const, engines: ['codex' as const, 'claude' as const] } };
+  const compat = { ...policy, nativeOnly: false };
+  expect(allowedProviders(enabled, policy)).toEqual([]);
+  expect(allowedProviders(enabled, compat)).toEqual(['claude']);
+  expect(allowedProviders(enabled, { ...compat, native: false })).toEqual(['claude', 'codex']);
+  expect(allowedProviders({ ...enabled, execution: { state: 'online', engines: ['native', 'codex'] } }, compat)).toEqual(['codex']);
+  for (const state of ['disabled', 'pending', 'offline', 'shared'] as const) {
+    expect(allowedProviders({ ...enabled, execution: { ...enabled.execution, state } }, compat)).toEqual([]);
+  }
+  expect(allowedProviders({ ...enabled, enabled: false }, compat)).toEqual([]);
+});
+
+it('同时切换策略与类型，核对网关回执，限制读取及个人技能不能转入兼容模式', async () => {
+  const compat = { ...policy, nativeOnly: false, native: false, host: true };
+  const { service, calls } = fixture(req => ({ ...key, policy: req.policy, providers: ['claude'] }), '0.55.0');
+  await service.updateKey('s', id, { policy: compat, providers: ['claude'] });
+  expect(calls[0]?.body).toMatchObject({ op: 'keys.update', policy: compat, providers: ['claude'] });
+  await expect(service.updateKey('s', id, { policy: compat, providers: ['agy'] })).rejects.toThrow('类型');
+  await expect(service.updateKey('s', id, { policy: { ...compat, restrictReads: true } })).rejects.toThrow('仅原生');
+  await expect(service.updateKey('s', id, { policy: { ...compat, personalSkills: true } })).rejects.toThrow('技能');
+  expect(calls).toHaveLength(2);
+});
+
+it('用量按用户 ID 读取网关的累计值与今日值，保留离线不完整标记', async () => {
+  const totals = { input: 20, output: 10, cacheRead: 3, cacheWrite: 7, requests: 2, costUsd: 0, costCny: 3 };
+  const data = { totals, today: { ...totals, requests: 1 } };
+  const row = { id: userId, incomplete: true, ...data, codex: data, agy: data };
+  const { service } = fixture(() => ({ days: 7, users: [row] }), '0.55.0');
+  const usage = await service.usage('s', 7);
+  expect(usage.users).toEqual([row]);
+  expect(userTotals(row, 'totals')).toEqual({ tokens: 120, requests: 6, cost: 9 });
+  expect(userTotals(row, 'today').requests).toBe(3);
+});
 
 it('旧网关保留传统签发，不下发用户或技能操作', async () => {
   for (const version of [undefined, '0.53.99', '0.54.x', '0.54.0-dev']) expect(supportsUsers(version)).toBe(false);

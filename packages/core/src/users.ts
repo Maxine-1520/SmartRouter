@@ -12,6 +12,12 @@ export interface GatewayUser {
   createdAt: number;
   account?: string;
   limits: UserLimits;
+  /** 查询时附加服务状态，写入请求不能指定该字段。 */
+  execution?: {
+    state: 'shared' | 'pending' | 'offline' | 'online' | 'disabled';
+    engines?: Array<'native' | 'codex' | 'claude' | 'agy'>;
+    uid?: number;
+  };
 }
 export interface GatewayUsers { revision: number; users: GatewayUser[] }
 export interface UserMutation {
@@ -27,7 +33,7 @@ export interface PublicSkills { revision: number; skills: PublicSkill[] }
 
 export function validAccount(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,30}$/.test(value) &&
-    !['root', 'nobody', 'daemon', 'bin', 'sys', 'sync', 'adm', 'sudo', 'systemd', 'sshd'].includes(value);
+    !['root', 'nobody', 'daemon', 'bin', 'sys', 'sync', 'adm', 'sudo', 'systemd', 'sshd', 'sr-shared'].includes(value);
 }
 
 export const userLimitBounds = {

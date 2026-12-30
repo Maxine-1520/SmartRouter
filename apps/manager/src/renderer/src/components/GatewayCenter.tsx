@@ -27,6 +27,8 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch, KeyPolicy, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
 import { ArtifactFields } from './ArtifactFields';
 import type { IssuedKey } from '@shared/users';
+import type { UserUsageView } from '@shared/types';
+import { allowedProviders, currentProviders, engineLabels, userTotals, verifiedEngines } from '../executionDraft';
 import { UsersCard, useGatewayUsers, userOptions, type Directory } from './UsersCard';
 import { KeyUserDialog, SkillPermissions, TicketView } from './KeyUserDialog';
 import { ago } from '../format';
@@ -135,7 +137,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
   /** Key ID 太长，不放进表格（挤不下会错位），点"Key ID"按钮在弹窗里列出 */
   const [keyIdsOpen, setKeyIdsOpen] = useState(false);
   const [guide, setGuide] = useState<{ id: string; text: string; scope: string; key: GatewayKeyView }>();
-  const [editing, setEditing] = useState<{ id: string; policy: KeyPolicy }>();
+  const [editing, setEditing] = useState<{ id: string; policy: KeyPolicy; providers?: KeyProvider[] }>();
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
     try {
@@ -169,6 +171,13 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
   const record = keys.find(k => k.id === maintaining);
   const policyKey = keys.find(k => k.id === editing?.id);
   const userFor = (key: GatewayKeyView) => directory.value?.users.find(u => u.id === key.userId);
+  const policyOwner = policyKey && directory.ready && directory.execution ? userFor(policyKey) : undefined;
+  const engines = verifiedEngines(policyOwner);
+  const canUseCompatibility = engines.some(engine => engine !== 'native');
+  const availableProviders = editing ? allowedProviders(policyOwner, editing.policy) : [];
+  const canGrantNative = engines.includes('native') && (!!editing?.policy.nativeOnly || engines.includes('codex'));
+  const mappedPolicy = !!policyKey?.userId;
+  const modeLocked = mappedPolicy && (editing?.policy.nativeOnly ? !canUseCompatibility : !directory.execution);
   const enabledKey = (key: GatewayKeyView) => !key.revokedAt && (!key.userId || userFor(key)?.enabled === true);
   const keyState = (key: GatewayKeyView) => {
     if (key.revokedAt) return <Tag color="red">已撤销</Tag>;
@@ -261,7 +270,9 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                 render: (_, k) => (
                   <KeyProviders
                     available={k.policy?.nativeOnly ? ['codex'] : keyProviders}
-                    value={k.providers ?? keyProviders}
+                    value={k.providers ?? (k.policy?.nativeOnly ? ['codex'] : keyProviders)}
+                    allowed={k.userId && directory.execution && k.policy && (!directory.ready || !userFor(k) || userFor(k)?.account)
+                      ? allowedProviders(directory.ready ? userFor(k) : undefined, k.policy) : undefined}
                     disabled={!providersSupported}
                     hint={providersSupported ? undefined : '网关 0.31.0 起可以设置，请先更新网关'}
                     onChange={(providers, done) => onUpdateKey(k.id, { providers }, done)}
@@ -276,7 +287,8 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                 render: (_, k) => (
                   <Space>
                     <Button size="small" disabled={busy || !status.version || olderVersion(status.version, '0.43.0')} onClick={() => setGuide({id:k.id,key:k,scope:'',text:k.guidanceTemplate ?? ''})}>提示词</Button>
-                    {k.policy && <Button size="small" disabled={busy} onClick={() => setEditing({ id: k.id, policy: k.policy! })}>策略</Button>}
+                    {k.policy && <Button size="small" disabled={busy || (!!k.userId && directory.execution && !directory.ready)} onClick={() => setEditing({ id: k.id, policy: k.policy!,
+                      ...(k.userId && directory.execution && userFor(k)?.account && { providers: currentProviders(k) }) })}>策略</Button>}
                     {k.saved ? (
                       <Button size="small" disabled={!enabledKey(k)} onClick={() => void run(() => api.gateway.copyKey(server.id, k.id), '已复制，可以粘贴到客户端')}>复制 Key</Button>
                     ) : (
@@ -319,25 +331,48 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
             <Button type="link" onClick={()=>guide && setGuide({...guide,text:''})}>恢复默认</Button>
           </Modal>
           <Modal centered width={584} styles={{ body: { maxHeight: 'calc(100dvh - 160px)', overflowY: 'auto', paddingRight: 10 } }} title={`Key 策略 · ${editing?.id ?? ''}`} open={!!editing} onCancel={() => setEditing(undefined)}
-            okText="保存策略" cancelText="取消" confirmLoading={busy}
-            onOk={() => editing && void run(async () => {
-              await api.gateway.updateKey(server.id, editing.id, { policy: editing.policy });
+            okText="保存策略" cancelText="取消" confirmLoading={busy} okButtonProps={{ disabled: !policyKey }}
+            onOk={() => editing && policyKey && void run(async () => {
+              const providers = editing.providers;
+              const changed = providers && (editing.policy.nativeOnly !== policyKey.policy?.nativeOnly ||
+                [...providers].sort().join() !== [...currentProviders(policyKey)].sort().join());
+              await api.gateway.updateKey(server.id, editing.id, { policy: editing.policy, ...(changed && { providers }) });
               setEditing(undefined);
             }, 'Key 策略已保存')}>
             {editing && <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               <Alert type="warning" showIcon message="同一 Linux 账号只能用于互相信任的成员。工作区写入限制不隔离文件读取。"
                 description="更改本机控制将断开该 Key 的连接。收紧权限前请先停止运行、取消已有定时消息，并单独核对 Claude 和 Antigravity 开关。" />
-              <Checkbox checked={!!editing.policy.nativeOnly} disabled={!!policyKey?.userId} onChange={(e) => setEditing({ id: editing.id,
-                policy: e.target.checked
+              <Checkbox checked={!!editing.policy.nativeOnly} disabled={modeLocked} onChange={(e) => {
+                const policy = e.target.checked
                   ? { ...editing.policy, nativeOnly: true, host: false, native: true, nativeFullAccess: undefined, codexWorkspaceOnly: true }
-                  : { ...editing.policy, nativeOnly: false, restrictReads: undefined, nativeFullAccess: undefined, publicSkills: undefined, personalSkills: undefined, codexWorkspaceOnly: true },
-              })}>仅限原生 Codex，隐藏兼容会话与服务器额度</Checkbox>
+                  : { ...editing.policy, nativeOnly: false,
+                      native: editing.policy.native && (!mappedPolicy || (engines.includes('native') && engines.includes('codex'))),
+                      restrictReads: undefined, nativeFullAccess: undefined, publicSkills: undefined, personalSkills: undefined, codexWorkspaceOnly: true };
+                const available = allowedProviders(policyOwner, policy);
+                setEditing({ ...editing, policy, providers: editing.providers?.filter(p => available.includes(p)) });
+              }}>仅限原生 Codex，隐藏兼容会话与服务器额度</Checkbox>
+              {editing.providers && <div className="usr-access">
+                <strong>该 Key 的对话类型</strong>
+                <div className="usr-note">{engines.length ? '在线引擎　' + engines.map(engine => engineLabels[engine]).join('、')
+                  : '没有可核验的在线引擎。请在用户管理中刷新状态，仍可关闭已有授权。'}</div>
+                {(editing.policy.nativeOnly ? (['codex'] as const) : ALL_PROVIDERS).map(provider => {
+                  const on = editing.providers!.includes(provider);
+                  const label = editing.policy.nativeOnly ? engineLabels.native : engineLabels[provider];
+                  return <Checkbox key={provider} checked={on} disabled={!on && !availableProviders.includes(provider)}
+                    onChange={e => setEditing({ ...editing, providers: e.target.checked ? [...editing.providers!, provider]
+                      : editing.providers!.filter(p => p !== provider) })}>{label}</Checkbox>;
+                })}
+                {!editing.providers.length && <div className="usr-note">没有选中可用对话类型。这把 Key 暂时不能发起对话。</div>}
+                {!editing.policy.nativeOnly && <div className="usr-note">兼容模式下，原生和 CloudCLI Codex 共用 Codex 开关。同时开放须分别验证两个引擎。退出仅原生模式会关闭公共、个人技能和项目外读取限制。</div>}
+              </div>}
               {editing.policy.nativeOnly && <Alert type="info" showIcon
                 message="仅显示本 Key 创建的托管项目和原生对话。请另外确保已开通 Codex。"
-                description={policyKey?.userId ? '此 Key 已绑定用户，需保持原生模式，本机回连保持关闭。' :
+                description={mappedPolicy ? (canUseCompatibility ?
+                  '取消仅原生模式后可选择已验证的兼容引擎。请重新核对每个开关，本机回连需另行授权。' :
+                  '需在网关 0.55.0 及以上绑定 Linux 账号，且执行服务在线并已开放兼容引擎，才能退出仅原生模式。') :
                   '切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。'} />}
               {editing.policy.nativeOnly && <Checkbox disabled={!!editing.policy.nativeFullAccess} checked={!!editing.policy.restrictReads}
-                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined, artifactCrossProject: e.target.checked ? undefined : editing.policy.artifactCrossProject,
+                onChange={(e) => setEditing({ ...editing, policy: { ...editing.policy, restrictReads: e.target.checked || undefined, artifactCrossProject: e.target.checked ? undefined : editing.policy.artifactCrossProject,
                   publicSkills: e.target.checked ? undefined : editing.policy.publicSkills,
                   personalSkills: e.target.checked ? undefined : editing.policy.personalSkills,
                   projectSkills: e.target.checked ? undefined : editing.policy.projectSkills } })}>
@@ -350,21 +385,24 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                 ['host', '允许客户端登记本机 SSH 回连'],
                 ['files', '允许只读浏览 VPS 项目文本及查看原生轮次差异'],
                 ['native', '允许创建并运行原生 Codex 对话（预览）'],
-              ] as const).map(([field, label]) => <Checkbox key={field} disabled={(editing.policy.nativeOnly && field !== 'files') || (field === 'codexWorkspaceOnly' && !!editing.policy.nativeFullAccess)} checked={editing.policy[field]}
-                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked,
+              ] as const).map(([field, label]) => <Checkbox key={field} disabled={(editing.policy.nativeOnly && field !== 'files') ||
+                  (mappedPolicy && field === 'host' && !editing.policy.host && !canUseCompatibility) ||
+                  (mappedPolicy && field === 'native' && !editing.policy.native && !canGrantNative) ||
+                  (field === 'codexWorkspaceOnly' && !!editing.policy.nativeFullAccess)} checked={editing.policy[field]}
+                onChange={(e) => setEditing({ ...editing, policy: { ...editing.policy, [field]: e.target.checked,
                   ...(field === 'files' && !e.target.checked ? { artifactDownload: undefined, artifactPreview: undefined, artifactCrossProject: undefined } : {}),
                   ...(field === 'native' && !e.target.checked ? { nativeFullAccess: undefined } : {}) } })}>{label}</Checkbox>)}
               <ArtifactFields supported={!!status.version && !olderVersion(status.version, '0.53.0')}
-                policy={editing.policy} update={policy => setEditing({ id: editing.id, policy })} />
+                policy={editing.policy} update={policy => setEditing({ ...editing, policy })} />
               <SkillPermissions supported={directory.supported} record={policyKey}
-                policy={editing.policy} update={policy => setEditing({ id: editing.id, policy })} />
+                policy={editing.policy} update={policy => setEditing({ ...editing, policy })} />
               <Checkbox checked={!!editing.policy.projectSkills} disabled={!!editing.policy.restrictReads || !status.version || olderVersion(status.version, '0.49.0')}
-                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, projectSkills: e.target.checked || undefined } })}>
+                onChange={(e) => setEditing({ ...editing, policy: { ...editing.policy, projectSkills: e.target.checked || undefined } })}>
                 允许管理 Codex 项目技能（可读取、新建和启停 VPS 项目内的技能）
               </Checkbox>
               <Checkbox checked={!!editing.policy.nativeFullAccess}
-                disabled={!fullSupported || !editing.policy.native || !!editing.policy.restrictReads || (!editing.policy.nativeOnly && editing.policy.codexWorkspaceOnly)}
-                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy,
+                disabled={!fullSupported || (!!editing.providers && !editing.policy.nativeFullAccess && !canGrantNative) || !editing.policy.native || !!editing.policy.restrictReads || (!editing.policy.nativeOnly && editing.policy.codexWorkspaceOnly)}
+                onChange={(e) => setEditing({ ...editing, policy: { ...editing.policy,
                   nativeFullAccess: e.target.checked || undefined,
                   ...(editing.policy.nativeOnly ? { codexWorkspaceOnly: !e.target.checked } : {}),
                 } })}>允许原生 Codex 完全放行（Full Access）</Checkbox>
@@ -394,7 +432,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
         </Card>
       )}
 
-      {usable && status.version && !olderVersion(status.version, '0.4.0') && <UsageCard serverId={server.id} />}
+      {usable && status.version && !olderVersion(status.version, '0.4.0') && <UsageCard serverId={server.id} directory={directory} />}
 
       {usable && (
         <Card
@@ -657,21 +695,22 @@ const PROVIDER_ITEMS: Array<{ id: KeyProvider; label: string; icon: ReactNode }>
 const ALL_PROVIDERS: KeyProvider[] = PROVIDER_ITEMS.map((p) => p.id);
 
 /** 这把 Key 能用的对话类型：亮 = 已开通，灰 = 未开通，点一下切换。全关时 Key 仍能连上、看项目和历史，只是不能对话。 */
-function KeyProviders({ available, value, disabled, hint, onChange }: { available: KeyProvider[]; value: KeyProvider[]; disabled: boolean; hint?: string; onChange(next: KeyProvider[], done: string): void }) {
+function KeyProviders({ available, allowed, value, disabled, hint, onChange }: { available: KeyProvider[]; allowed?: KeyProvider[]; value: KeyProvider[]; disabled: boolean; hint?: string; onChange(next: KeyProvider[], done: string): void }) {
   return (
     <Space size={4}>
       {PROVIDER_ITEMS.filter(({ id }) => available.includes(id)).map(({ id, label, icon }) => {
         const on = value.includes(id);
+        const unavailable = allowed && !allowed.includes(id);
         const next = on ? value.filter((p) => p !== id) : available.filter((p) => p === id || value.includes(p));
         return (
-          <Tooltip key={id} title={hint ?? `${label}：${on ? '已开通，点击关闭' : '未开通，点击开通'}`}>
+          <Tooltip key={id} title={hint ?? (unavailable ? label + (on ? ' 未验证或离线，点击关闭已有授权' : ' 未验证或离线，无法开通') : `${label}：${on ? '已开通，点击关闭' : '未开通，点击开通'}`)}>
             <span>
               <button
                 type="button"
                 className={`key-provider ${id}${on ? ' on' : ''}`}
                 aria-label={label}
                 aria-pressed={on}
-                disabled={disabled}
+                disabled={disabled || (!on && unavailable)}
                 onClick={() => onChange(next, next.length ? `已${on ? '关闭' : '开通'} ${label}` : `已关闭 ${label}，这把 Key 现在不能对话（仍能连上、查看项目和历史）`)}
               >
                 {icon}
@@ -734,16 +773,26 @@ function usageRows(data: GatewayUsageView): UsageRow[] {
 }
 
 /** 这台服务器的 Token 用量：按 Key 汇总，按官方 API 标准价折算人民币（1 美元 = 7 元）。 */
-function UsageCard({ serverId }: { serverId: string }) {
+function UsageCard({ serverId, directory }: { serverId: string; directory: Directory }) {
   const { message } = AntApp.useApp();
   const [days, setDays] = useState(30);
   const [data, setData] = useState<GatewayUsageView>();
   const [error, setError] = useState<string>();
+  const request = useRef(0);
   const load = (d: number) => {
+    const seq = ++request.current;
     setError(undefined);
-    api.gateway.usage(serverId, d).then(setData, (e) => setError(cleanError(e)));
+    setData(undefined);
+    api.gateway.usage(serverId, d).then(next => {
+      if (request.current === seq) setData(next);
+    }, e => {
+      if (request.current === seq) setError(cleanError(e));
+    });
   };
-  useEffect(() => load(days), [days]);
+  useEffect(() => {
+    load(days);
+    return () => { request.current++; };
+  }, [serverId, days]);
   const reset = async (keyId: string) => {
     try {
       await api.gateway.resetUsage(serverId, keyId);
@@ -781,7 +830,32 @@ function UsageCard({ serverId }: { serverId: string }) {
               <Descriptions.Item label="请求">{data.totals.requests}</Descriptions.Item>
             </Descriptions>
           )}
+          {directory.execution && !!data.users?.length && <>
+            <div className="usr-row usr-usage">
+              <strong>按用户汇总</strong>
+              <span className="usr-note">合计用户名下所有 Key 和引擎，轮换票据保留历史用量。</span>
+            </div>
+            {data.users.some(row => row.incomplete) && <Alert type="warning" showIcon
+              title="部分用户的执行服务离线或暂不可用。汇总只包括已取得的用量，请恢复服务后刷新。" />}
+            <Table<UserUsageView> size="small" rowKey="id" pagination={false} dataSource={data.users}
+              scroll={{ x: 560 }}
+              columns={[
+                { title: '用户', render: (_, row) => <Space direction="vertical" size={0}>
+                  <Typography.Text style={{ maxWidth: 145 }} ellipsis={{ tooltip: row.id }}>
+                    {directory.value?.users.find(u => u.id === row.id)?.name ?? row.id}
+                  </Typography.Text>
+                  {row.incomplete && <Tag color="orange">数据不全</Tag>}
+                </Space> },
+                { title: '今日请求', render: (_, row) => userTotals(row, 'today').requests },
+                { title: '今日 Token', render: (_, row) => tok(userTotals(row, 'today').tokens) },
+                { title: '区间请求', render: (_, row) => userTotals(row, 'totals').requests },
+                { title: '区间 Token', render: (_, row) => tok(userTotals(row, 'totals').tokens) },
+                { title: '区间费用', render: (_, row) => yuan(userTotals(row, 'totals').cost) },
+              ]} />
+            <div className="usr-usage"><strong>按 Key 明细</strong></div>
+          </>}
           <Table<UsageRow>
+            scroll={{ x: 700 }}
             size="small"
             rowKey="rid"
             pagination={false}

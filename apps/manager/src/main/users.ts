@@ -1,12 +1,23 @@
 import { isDeepStrictEqual } from 'node:util';
 import { parseUserLimits } from '../../../../packages/core/src/users';
 import {
-  parsePublicSkill, revision, toMutation, userId, type GatewayUsers, type KeyOwner, type KeyReview, type PublicChange,
+  parsePublicSkill, revision, toMutation, userId, type GatewayUser, type GatewayUsers, type KeyOwner, type KeyReview, type PublicChange,
   type PublicSkills, type UserMutation,
 } from '../shared/users';
 import type { GatewayKeyView } from '../shared/types';
 
 const mismatch = () => Error('网关未确认相同的内容及版本，请重新读取后核对');
+
+function confirmedExecution(row: GatewayUser): GatewayUser['execution'] {
+  if (row.execution === undefined) return;
+  if (!row.execution || !['shared', 'pending', 'offline', 'online', 'disabled'].includes(row.execution.state)) throw mismatch();
+  const { state, engines, uid } = row.execution;
+  if (uid !== undefined && (!Number.isSafeInteger(uid) || uid <= 0 || uid >= 0xffffffff)) throw mismatch();
+  if (state === 'online' && (!row.account || !row.enabled)) throw mismatch();
+  if (engines !== undefined && (!Array.isArray(engines) || new Set(engines).size !== engines.length ||
+    engines.some(id => !['native', 'codex', 'agy', 'claude'].includes(id)))) throw mismatch();
+  return { state, ...(uid !== undefined && { uid }), ...(engines && { engines: [...engines] }) };
+}
 
 export function confirmedUsers(data: GatewayUsers, saved?: UserMutation): GatewayUsers {
   const rev = revision(data?.revision);
@@ -17,7 +28,9 @@ export function confirmedUsers(data: GatewayUsers, saved?: UserMutation): Gatewa
     if (seen.has(id) || !Number.isSafeInteger(row.createdAt)) throw mismatch();
     seen.add(id);
     const { name, enabled, account } = toMutation({ ...row, revision: rev });
-    return { id, name, enabled, createdAt: row.createdAt, ...(account && { account }), limits: parseUserLimits(row.limits) };
+    const execution = saved ? undefined : confirmedExecution(row);
+    return { id, name, enabled, createdAt: row.createdAt, ...(account && { account }), limits: parseUserLimits(row.limits),
+      ...(execution && { execution }) };
   });
   if (saved && !users.some(u => (!saved.userId || saved.userId === u.id) && u.name === saved.name &&
       u.enabled === saved.enabled && u.account === saved.account && (!saved.limits || isDeepStrictEqual(saved.limits, u.limits)))) {
@@ -59,7 +72,7 @@ export function requireOwner(keys: GatewayKeyView[], target: KeyReview, action: 
 }
 
 export function confirmedKey(key: GatewayKeyView, target: KeyReview, path?: string) {
-  if (key?.id !== target.id || key.userId !== target.userId || (target.userId && (!key.policy?.nativeOnly || key.policy.host)) ||
+  if (key?.id !== target.id || key.userId !== target.userId || (!path && target.userId && (!key.policy?.nativeOnly || key.policy.host)) ||
       (path && (!key.projects.includes(path) || key.skillReview?.includes(path)))) throw mismatch();
   return key;
 }

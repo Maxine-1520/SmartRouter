@@ -201,7 +201,18 @@ export interface CloudLoginView {
   passwordChanged?: boolean;
 }
 
+export interface UserUsageView {
+  id: string;
+  totals: UsageTotals;
+  today: UsageTotals;
+  codex: Pick<CodexUsageView, 'totals' | 'today'>;
+  agy: Pick<AgyUsageView, 'totals' | 'today'>;
+  /** 用户执行服务离线等情况下，仅有部分数据。 */
+  incomplete: boolean;
+}
+
 export interface GatewayUsageView {
+  users?: UserUsageView[];
   rate: number;
   days: number;
   /** 顶层与每把 Key 的 totals 等字段只含 Claude；Codex 在 codex 里，Antigravity 在 agy 里 */

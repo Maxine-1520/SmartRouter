@@ -21,7 +21,7 @@ import type { TicketStore } from './store';
 import type { ContextPolicy } from '../shared/context';
 import { contextRequest, type ContextRequest } from './context';
 import { checkedOwner, checkedReview, confirmedKey, confirmedSkills, confirmedUsers, requireOwner } from './users';
-import { supportsUsers, toMutation, toChange, USERS_MIN_VERSION, type IssuedKey, type KeyOwner, type KeyReview, type PublicChange, type UserMutation } from '../shared/users';
+import { EXECUTION_MIN_VERSION, hardLimits, supportsExecution, supportsUsers, toMutation, toChange, USERS_MIN_VERSION, type IssuedKey, type KeyOwner, type KeyReview, type PublicChange, type UserMutation } from '../shared/users';
 
 export const BUNDLED_GATEWAY_VERSION = GATEWAY_VERSION;
 
@@ -192,8 +192,12 @@ export class GatewayService {
   }
 
   saveUser(id: string, input: UserMutation) {
-    return this.userAdmin(id, async send => {
+    return this.userAdmin(id, async (send, manifest) => {
       const value = toMutation(input);
+      if (hardLimits.some(field => value.limits?.[field] !== undefined)) {
+        if (!value.account) throw Error('CPU、内存和磁盘限制需要独立 Linux 账号');
+        if (!supportsExecution(manifest.version)) throw Error('请先升级网关到 ' + EXECUTION_MIN_VERSION);
+      }
       return confirmedUsers(await send({ op: 'users.save', ...value }), value);
     });
   }
@@ -235,12 +239,15 @@ export class GatewayService {
   }
 
   async updateKey(id: string, keyId: string, patch: KeyPatch) {
+    if (patch.policy?.restrictReads && !patch.policy.nativeOnly) throw Error('限制项目外读取需要启用仅原生模式');
     if ((patch.policy?.publicSkills || patch.policy?.personalSkills) && (!patch.policy.nativeOnly || patch.policy.restrictReads)) {
       throw Error('公共和个人技能仅限未限制项目外读取的原生 Key');
     }
     const updated = await this.direct<GatewayKeyView>(id, { ...patch, op: 'keys.update', id: keyId });
     // 0.31.0 以前的网关不认识 providers，会直接忽略：不能让界面以为已经改好了
     if (patch.providers && !Array.isArray(updated?.providers)) throw new Error('这台服务器的网关版本过旧，不支持设置 Key 的可用类型，请先更新网关');
+    if (patch.providers && (updated.providers!.length !== patch.providers.length ||
+      patch.providers.some(provider => !updated.providers!.includes(provider)))) throw Error('网关未确认相同的对话类型，请刷新后核对');
     if (patch.policy && (!updated?.policy || Object.entries(patch.policy).some(([k, v]) => updated.policy?.[k as keyof NonNullable<KeyPatch['policy']>] !== v))) {
       throw new Error('网关没有确认生效，请先更新到支持 Key 策略的版本');
     }

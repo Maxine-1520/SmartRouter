@@ -136,6 +136,14 @@ body { background: #f5f5f7; font-family: -apple-system, "Segoe UI", "Microsoft Y
 .usr-form { padding: 4px 1px; }
 .usr-form label { display: flex; flex-direction: column; gap: 4px; }
 .usr-form p { margin: 0; }
+.usr-resources { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(176px, 100%), 1fr)); gap: 10px 14px; }
+.usr-resources label { min-width: 0; }
+.usr-usage { margin-top: 10px; margin-bottom: 8px; }
+@media (max-width: 640px) {
+  .usr-split { grid-template-columns: minmax(0, 1fr); }
+  .usr-split aside { position: static; }
+  .usr-items { max-height: 115px; }
+}
 .usr-access { padding: 10px 12px; border-radius: 8px; background: #f5f6fa; }
 .usr-key { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; max-width: 152px; }
 .usr-key .ant-btn { padding-inline: 0; height: auto; max-width: 100%; }

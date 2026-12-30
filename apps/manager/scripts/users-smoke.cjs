@@ -20,7 +20,7 @@ function fixture() {
     const keys = ['a', 'b'].map(code => ({ id: code.repeat(16), note: '旧 Key ' + code,
       projects: code === 'a' ? [] : ['/sample/中文项目'], skillReview: code === 'a' ? [] : ['/sample/中文项目'],
       policy: { codexWorkspaceOnly: true, native: true, host: false, files: false } }));
-    const fleet = ['new', 'legacy'].map((id, i) => ({ id, index: i + 1, host: id + '.invalid', port: 22, username: 'fixture',
+    const fleet = ['new', 'legacy', 'execution'].map((id, i) => ({ id, index: i + 1, host: id + '.invalid', port: 22, username: 'fixture',
       ssh: { state: 'ready' }, network: { lossPercent: null, latencyMs: null, samples: 0 },
       facts: {}, resources: {}, quota: {}, codexQuota: {}, agyQuota: {}, egress: {}, gateway: {} }));
     const state = globalThis.usersSmoke = {
@@ -33,19 +33,22 @@ function fixture() {
     };
     ipcMain.handle('fleet:list', () => fleet);
     ipcMain.handle('app:info', () => ({ version: 'test' }));
-    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.53.0' : '0.54.0',
+    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.53.0' : id === 'execution' ? '0.55.0' : '0.54.0',
       active: true, installed: true, cloudcli: true, bundledVersion: '0.54.0', keys: id === 'legacy' ? [] : keys }));
-    ipcMain.handle('gateway:usage', () => ({ days: 7, keys: [], unpricedModels: [], rate: 7, totals: {
-      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0, costUsd: 0, costCny: 0,
-    } }));
+    const totals = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, requests: 5, costUsd: 0, costCny: 0 };
+    const usage = { totals, today: totals };
+    ipcMain.handle('gateway:usage', (_, id) => ({ days: 7, keys: [], unpricedModels: [], rate: 7, totals,
+      users: id === 'execution' ? [{ id: '2'.repeat(16), incomplete: true, ...usage, codex: usage, agy: usage }] : undefined }));
     ipcMain.handle('gateway:getContext', () => ({ revision: 0, enabled: true, keys: {}, server: [] }));
     const handle = (name, fn) => ipcMain.handle('gateway:' + name, (_e, id, ...args) => {
       state.calls.push([id, name]);
-      if (id !== 'new') throw Error('旧网关不应访问用户操作');
+      if (id === 'legacy') throw Error('旧网关不应访问用户操作');
       return fn(...args);
     });
     const initial = { nativeOnly: true, native: true, host: false, files: false, codexWorkspaceOnly: true };
-    handle('users', () => directory);
+    handle('users', () => ({ ...directory, users: directory.users.map(u => ({ ...u, execution: u.account
+      ? { state: state.offline ? 'offline' : 'online', uid: 701, engines: ['native', 'claude'] }
+      : { state: 'shared' } })) }));
     handle('saveUser', mutation => {
       check(mutation.revision);
       const { userId, revision, ...value } = mutation;
@@ -140,6 +143,7 @@ async function main() {
     await button('全体网关管理').click();
     await page.setViewportSize({ width: 900, height: 600 });
     await open('用户管理');
+    assert.equal(await field('用户并发数').count(), 0);
     await field('用户名').fill('测试甲');
     await field('Linux 账号').fill('root');
     assert(await button('创建用户').isDisabled());
@@ -261,6 +265,60 @@ async function main() {
     await publish();
     assert.equal((await state()).catalog.revision, 4);
     await close();
+    await text('#3 execution.invalid').click();
+    await text('按用户汇总').waitFor();
+    await text('数据不全').waitFor();
+    const usage = page.locator('tr[data-row-key="' + '2'.repeat(16) + '"]');
+    await usage.getByText('用户乙').waitFor();
+    assert.deepEqual(await usage.locator('td').allTextContents().then(values => values.slice(1, 5)), ['15', '30', '15', '30']);
+    await open('用户管理');
+    await button(/用户乙/, dialog).click();
+    assert(await field('CPU 上限（%）').isDisabled());
+    await field('用户并发数').fill('1.5');
+    assert(await button('保存用户').isDisabled());
+    await field('用户并发数').fill('3');
+    await field('Linux 账号').fill('worker-b');
+    await field('CPU 上限（%）').fill('125');
+    await field('内存上限（MiB）').fill('1024');
+    await field('磁盘上限（MiB）').fill('2048');
+    await assertLayout();
+    await button('保存用户').click();
+    await page.getByText(/请同步更新 Linux 执行服务/).waitFor();
+    await button('确认保存').click();
+    await dialog.getByText('执行服务在线', { exact: true }).waitFor();
+    await dialog.getByText('UID 701').waitFor();
+    assert.deepEqual((await state()).directory.users[1].limits, { concurrency: 3, cpuPercent: 125, memoryMiB: 1024, diskMiB: 2048 });
+    await close();
+    await button(/策\s*略/, row).click();
+    await ready();
+    await permit(/仅限原生 Codex/).uncheck();
+    assert(await permit(/^CloudCLI Codex$/).isDisabled());
+    assert(await permit(/^Antigravity$/).isDisabled());
+    assert(await permit(/允许使用公共技能/).isDisabled());
+    assert(!(await permit(/允许使用公共技能/).isChecked()));
+    await permit(/^Claude$/).check();
+    await permit(/允许客户端登记本机 SSH 回连/).check();
+    await button('保存策略').click();
+    await dialog.waitFor({ state: 'hidden' });
+    const changed = (await state()).keys[0];
+    assert.deepEqual(changed.providers, ['claude']);
+    assert(changed.policy.host && !changed.policy.native && !changed.policy.nativeOnly);
+    await app.evaluate(() => { globalThis.usersSmoke.offline = true; });
+    await button('刷新用户').click();
+    await open('用户管理');
+    await button(/用户乙/, dialog).click();
+    await dialog.getByText('执行服务离线', { exact: true }).waitFor();
+    await close();
+    await button(/策\s*略/, row).click();
+    await ready();
+    await permit(/^Claude$/).uncheck();
+    await permit(/允许客户端登记本机 SSH 回连/).uncheck();
+    assert(await permit(/^Claude$/).isDisabled());
+    assert(await permit(/允许客户端登记本机 SSH 回连/).isDisabled());
+    await button('保存策略').click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.deepEqual((await state()).keys[0].providers, []);
+    console.log('PASS user limits and usage, partial offline results, verified engines, offline revocation');
     await text('#2 legacy.invalid').click();
     await page.getByText(/升级至网关 0\.54\.0/).waitFor();
     assert(!(await state()).calls.some(([id]) => id === 'legacy'));
