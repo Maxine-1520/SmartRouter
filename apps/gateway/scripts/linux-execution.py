@@ -370,6 +370,19 @@ def supervise(dep, migration):
         # The CLI creates symlinks to its root-owned binaries. Check owners of the links themselves.
         foreign = [str(file.relative_to(base)) for file in base.rglob('*') if file.lstat().st_uid != uid]
         assert not foreign, foreign[:8]
+    # Check the actual CLI's persisted compaction event in both execution modes.
+    sessions = Path('/srv/smartrouter/users/' + 'a'*16 + '/home/.codex/sessions')
+    expected = {f'SR_{engine}_COMPACT_{n}': int(n > 80000) for engine in ('NATIVE', 'CLOUD') for n in (65000,81000)}
+    observed = {}
+    for rollout in sessions.rglob('rollout-*.jsonl'):
+        body = rollout.read_text()
+        for marker in expected:
+            if marker in body:
+                assert marker not in observed
+                events = [json.loads(line) for line in body.splitlines() if line]
+                observed[marker] = sum(row.get('type') == 'compacted' for row in events)
+    assert observed == expected, observed
+    print('PASS native and CloudCLI Codex compaction at configured 80000, below / above on the same model',flush=True)
     check_migration(*migrated)
     assert Path('/home/control/owner').read_text() == 'test-control-only'
     assert not Path(ALIAS).exists()

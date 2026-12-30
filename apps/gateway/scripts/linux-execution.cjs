@@ -41,7 +41,8 @@ const model = http.createServer((req,res) => {
       emit('response.output_item.added', {output_index:0, item:{...item,status:'in_progress',content:[]}});
       if (item.type === 'message') emit('response.output_text.delta',{output_index:0,content_index:0,item_id:item.id,delta:item.content[0].text});
       emit('response.output_item.done',{output_index:0,item});
-      emit('response.completed',{response:{id,status:'completed',output:[item],usage:{input_tokens:4,output_tokens:5,total_tokens:9}}});
+      const input = item.type === 'function_call' && call?.inputTokens || 4;
+      emit('response.completed',{response:{id,status:'completed',output:[item],usage:{input_tokens:input,output_tokens:5,total_tokens:input+5}}});
       res.end();
     };
     const say = () => finish({type:'message',role:'assistant',status:'completed',id:'msg_'+id,
@@ -414,9 +415,30 @@ async function test() {
   await api(a2,'sessions',{projectId:pa2.projectId,provider:'claude'},403);
   const legacy = await api(a2,'sessions',{projectId:pa2.projectId,provider:'codex'});
   assert(legacy.sessionId);
+  assert.equal((await ready(A)).execution.codexContext,true);
+  const rule = { engine:'codex',model:'gpt-5.4' };
+  const policy = await admin({op:'context.update',policy:{
+    ...await admin({op:'context.get'}),
+    server:[{...rule,maxWindow:160000,defaultWindow:128000,defaultCompact:80000}],
+    keys:{[a2.id]:[{...rule,maxWindow:150000,allowWindow:true}]}
+  }});
+  await ready(A);
+  await ready(B);
+  const query = 'context?engine=codex&model=gpt-5.4';
+  const caps = await api(a2,query);
+  assert(caps.windowSupported && caps.compactSupported && caps.canWindow && !caps.canCompact);
+  assert.equal(caps.maxWindow,150000);
+  assert.equal(caps.revision,policy.revision);
+  assert.equal((await api(migrated,query)).canWindow,false);
   const cloud = await connect(a2);
   const before = modelRequests;
-  cloud.run(legacy.sessionId);
+  for (const invalid of [{modelContextWindow:150001},{modelAutoCompactTokenLimit:40000},
+      {contextRevision:policy.revision-1},{modelContextWindow:85000}]) {
+    cloud.run(legacy.sessionId,invalid);
+    await cloud.next(f=>f.code==='INVALID_OPTIONS');
+  }
+  assert.equal(modelRequests,before);
+  cloud.run(legacy.sessionId,{srContext:{window:500000},config:{model_context_window:500000}},'SR_CLOUD_DEFAULT');
   await cloud.next(f=>f.kind==='complete');
   assert(modelRequests>before,JSON.stringify(cloud.frames.slice(-8)).slice(-2000));
   const path = 'sessions/'+legacy.sessionId;
@@ -426,8 +448,21 @@ async function test() {
   const compatFile = await api(a2,compatArtifacts+'resolve',{sessionId:legacy.sessionId,path:pa2.path+'/uid-check.txt'});
   assert.equal((await api(a2,compatArtifacts+compatFile.fileId+'/download')).toString(),'SR_USER_58001');
   console.log('PASS private CloudCLI Codex run, persisted history, actual artifact bytes and disabled provider');
+  const reported = async () => {
+    const usage = (await api(a2,path+'/messages')).tokenUsage;
+    assert.equal(usage?.reportedWindow,usage?.total);
+    return usage?.reportedWindow;
+  };
+  assert.equal(await reported(),121600);
+  const next = await connect(a2,true);
+  next.run(legacy.sessionId,{modelContextWindow:100000,contextRevision:caps.revision},'SR_CLOUD_RESUME');
+  await next.next(f=>f.kind==='cf_run_context' && f.modelContextWindow===100000 && f.modelAutoCompactTokenLimit===80000);
+  await wait(async()=>modelRequests > before+1 && !(await admin({op:'status'})).active);
+  assert.equal(await reported(),95000);
+  assert(lastInput.includes('SR_CLOUD_DEFAULT') && lastInput.includes('SR_CLOUD_RESUME'));
+  console.log('PASS private Codex limits, refused overrides, default 128000 -> 121600, WSS resume 100000 -> 95000');
   const plan = (content,delta) => api(a2,path+'/scheduled',{content,
-    scheduledFor:new Date(Date.now()+delta).toISOString(),options:{model:'gpt-5.4'}});
+    scheduledFor:new Date(Date.now()+delta).toISOString(),options:{model:'gpt-5.4',modelContextWindow:120000}});
   const ticket = (await plan('fixture scheduled after restart',4000)).scheduled;
   assert(ticket.id);
   await edit(a2,{revoked:false,providers:['codex']});
@@ -444,10 +479,31 @@ async function test() {
   assert.equal(modelRequests,count+1);
   assert(await history());
   assert(JSON.stringify(await api(a2,path+'/messages')).includes('fixture scheduled after restart'));
-  console.log('PASS controller and user service restart, scheduled message delivered exactly once');
+  await wait(async()=>!(await admin({op:'status'})).active);
+  assert.equal(await reported(),114000);
+  console.log('PASS controller and user service restart, scheduled message delivered exactly once at 120000 -> 114000');
   await migratedProject(migrated,true);
   await migratedHistory(migrated,true);
   console.log('PASS migrated project folder, revision, prompt and resumed histories survive restart');
+  // Identical model and window, different simulated token counts. Only the second tool result crosses 80000.
+  const both = await admin({op:'context.update',policy:{...policy,server:[
+    ...policy.server,{...policy.server[0],engine:'native'}
+  ]}});
+  await ready(A);
+  for (const engine of ['CLOUD','NATIVE']) for (const inputTokens of [65000,81000]) {
+    const { sessionId } = engine==='NATIVE' ? {sessionId:await thread(a2,pa2)} : await api(a2,'sessions',{projectId:pa2.projectId,provider:'codex'});
+    const probe = await connect(a2);
+    const prior = modelRequests;
+    call = {command:'printf SR_COMPACTION_TOOL',inputTokens};
+    probe.run(sessionId,{},'SR_'+engine+'_COMPACT_'+inputTokens);
+    await probe.next(f=>f.kind==='complete');
+    call = undefined;
+    probe.ws.close();
+    console.log(engine,'Codex auto-compact',inputTokens,'requests',modelRequests-prior);
+    assert.equal(modelRequests-prior,inputTokens===65000 ? 2 : 3);
+  }
+  await admin({op:'context.update',policy:{...policy,revision:both.revision}});
+  await Promise.all([ready(A),ready(B)]);
   const skillUrl = (project, id='') => 'skills'+(id ? '/'+id : '')+'?projectId='+project.projectId;
   for (const key of [a1,a2,b]) {
     await edit(key,{policy:{...key.policy,personalSkills:true,projectSkills:true,publicSkills:true}});
