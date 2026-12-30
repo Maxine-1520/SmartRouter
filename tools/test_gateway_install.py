@@ -216,7 +216,7 @@ class Upgrade(unittest.TestCase):
             (55, {'executionOnly': True}, {}),
             (56, {'liveTest': LIVE}, {}),
             (56, {'rollback': {}}, {}),
-            (56, {}, {'migration': {'version': 1, 'users': {}}}),
+            (56, {'executionOnly': True}, {'migration': {'version': 1, 'users': {}}}),
         ]:
             state = {'version': 1, 'keys': [], **extra}
             installer.compatible(f'0.{minor}.0', cfg, state)
@@ -224,6 +224,15 @@ class Upgrade(unittest.TestCase):
                 installer.compatible(f'0.{minor - 1}.99', cfg, state)
         with self.assertRaises(installer.InstallError):
             installer.compatible(VERSION, {}, {'version': 2, 'keys': []})
+
+    def test_incomplete_migration_blocks_install_and_status(self):
+        (self.state.parent / '.migration.json').write_text('{}')
+        self.assertIn('迁移', probe.probe()['blocked'])
+        with self.assertRaisesRegex(installer.InstallError, '迁移'):
+            installer.install(self.params)
+        self.assertFalse(self.events)
+        with self.assertRaisesRegex(installer.InstallError, '独立控制'):
+            installer.compatible(VERSION, {}, {'version': 1, 'keys': [], 'migration': {'version': 1, 'users': {}}})
 
     def test_reject_downgrade_using_actual_bundle_and_manifest(self):
         self.previous('0.57.0')

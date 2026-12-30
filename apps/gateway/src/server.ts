@@ -432,6 +432,7 @@ export class Gateway {
     if (config.executionOnly !== undefined && typeof config.executionOnly !== 'boolean') throw Error('executionOnly 需要布尔值');
     if (!config.executionOnly && !config.cloudcli) throw Error('共享执行环境缺少 CloudCLI 配置');
     this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id));
+    if (this.state.requiresIsolation && !config.executionOnly) throw Error('已迁移的状态只允许独立控制模式');
     this.environments = new UserEnvironments(this.state, config.stateDir, execution && {
       userId: execution.profile.userId, home: join(execution.profile.root, 'home'),
     });
@@ -1260,15 +1261,19 @@ export class Gateway {
         return { version: GATEWAY_VERSION, origin: this.config.publicOrigin ?? null, listen: this.config.listen, tls: this.tlsStatus() };
       case 'users.list': {
         const directory = this.state.directory;
-        for (const user of directory.users) if (user.account) user.execution = this.pool?.status(user);
+        for (const user of directory.users) {
+          if (user.account) user.execution = this.pool?.status(user);
+          const migration = this.state.migrationStatus(user.id);
+          if (migration) user.migration = migration;
+        }
         return directory;
       }
       case 'users.save': {
         if (this.config.executionOnly && request.enabled && !request.account) throw Error('此网关仅允许使用独立 Linux 账户');
         const before = this.state.keys().filter(k => k.userId && k.userId === request.userId).map(k => this.state.byId(k.id));
-        const users = this.state.saveUser(request);
+        this.state.saveUser(request);
         for (const previous of before) if (this.state.byId(previous.id) !== previous) this.retireAccess(previous);
-        return users;
+        return this.manage({ op: 'users.list' });
       }
       case 'skills.public':
         return this.environments.catalog.list();

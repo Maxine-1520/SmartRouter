@@ -12,6 +12,8 @@ export interface GatewayUser {
   createdAt: number;
   account?: string;
   limits: UserLimits;
+  /** 仅查询。等待离线核验时，用户必须保持停用。 */
+  migration?: 'isolated' | 'pending';
   /** 查询时附加服务状态，写入请求不能指定该字段。 */
   execution?: {
     state: 'shared' | 'pending' | 'offline' | 'online' | 'disabled';

@@ -240,6 +240,7 @@ def compatible(version, config, state, previous=None):
             if 'executionRevision' in key:
                 minimum = max(minimum, 55)
         if 'migration' in state:
+            require(config.get('executionOnly') is True, '迁移后的网关必须保持独立控制模式。')
             migration = state['migration']
             require(isinstance(migration, dict) and migration.get('version') == 1 and
                     isinstance(migration.get('users'), dict), '迁移标记版本无效。')
@@ -568,6 +569,8 @@ def install_locked(options, host, version, data):
     state_path = Path(config['stateDir']) / 'state.json'
 
     def read_state():
+        require(read_file(state_path.parent / '.migration.json', uid) is None,
+                '离线迁移尚未完成，请先核对迁移记录。', 'recovery_pending')
         saved = read_file(state_path, uid)
         state = parse_record(saved, '网关状态') if saved is not None else None
         compatible(version, config, state, manifest.get('version'))

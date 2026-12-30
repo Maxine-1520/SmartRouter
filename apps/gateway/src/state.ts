@@ -188,7 +188,15 @@ export interface ExecutionSnapshot {
   contextPolicy: ContextPolicy;
 }
 
+interface MigrationBatch {
+  batchId: string;
+  account: string;
+  keyIds: string[];
+  pending: boolean;
+}
+
 interface StateFile {
+  migration?: { version: 1; users: Record<string, MigrationBatch> };
   version: 1;
   keys: KeyRecord[];
   directory?: GatewayUsers;
@@ -253,6 +261,7 @@ export class GatewayState {
   private data: StateFile;
 
   constructor(stateDir: string, private readonly accessChanged?: (keyId: string) => void) {
+    if (existsSync(join(stateDir, '.migration.json'))) throw Error('迁移尚未完成，请先核对离线迁移记录');
     this.path = join(stateDir, 'state.json');
     this.data = existsSync(this.path)
       ? (JSON.parse(readFileSync(this.path, 'utf8')) as StateFile)
@@ -267,6 +276,7 @@ export class GatewayState {
       if (key.skillReview !== undefined && (!Array.isArray(key.skillReview) ||
           key.skillReview.some(p => typeof p !== 'string' || !key.projects.includes(p)))) throw Error('项目技能审核记录无效');
     }
+    if (this.data.migration !== undefined) this.validateMigration(this.data.migration);
     if (this.data.contextPolicy !== undefined) this.data.contextPolicy = this.checkContextPolicy(this.data.contextPolicy);
     // 0.27.0 以前只有一组并发数（Claude、Codex 合算）：升级后 Codex 先沿用同样的数值；0.35.0 新增的 Antigravity 也一样
     const stored: Partial<Limits> = this.data.limits ?? {};
@@ -277,6 +287,34 @@ export class GatewayState {
       ...(perKey === undefined ? {} : { codexPerKey: perKey, agyPerKey: perKey }),
       ...stored,
     };
+  }
+
+  /** 迁移归属只由停服期间的工具写入，不能由管理端或执行服务指定。 */
+  private validateMigration(value: NonNullable<StateFile['migration']>) {
+    if (!value || value.version !== 1 || !value.users || typeof value.users !== 'object' ||
+        Array.isArray(value.users) || !Object.keys(value.users).length) throw Error('迁移版本或批次无效');
+    const batches = new Set<string>(), keys = new Set<string>();
+    for (const [id, batch] of Object.entries(value.users)) {
+      const user = this.user(id);
+      if (!user.account || !batch || user.account !== batch.account || typeof batch.pending !== 'boolean' ||
+          (batch.pending && user.enabled) || typeof batch.batchId !== 'string' || !/^[a-f0-9]{32}$/.test(batch.batchId) ||
+          batches.has(batch.batchId) || !Array.isArray(batch.keyIds) || !batch.keyIds.length) throw Error('迁移状态与用户不符');
+      batches.add(batch.batchId);
+      for (const keyId of batch.keyIds) {
+        const current = this.data.keys.filter(k => k.id === keyId);
+        if (!userId(keyId) || keys.has(keyId) || (current.length
+          ? current.length !== 1 || current[0]!.userId !== id
+          : !this.data.retiredAuthIds?.includes(keyId))) throw Error('迁移 Key 归属不符');
+        keys.add(keyId);
+      }
+    }
+  }
+
+  get requiresIsolation() { return !!this.data.migration; }
+
+  migrationStatus(id: string) {
+    const record = this.data.migration?.users[id];
+    return record && (record.pending ? 'pending' as const : 'isolated' as const);
   }
 
   private save(patch: Partial<StateFile>) {
@@ -365,6 +403,9 @@ export class GatewayState {
     const affected: KeyRecord[] = [];
     if (typeof id === 'string') {
       const previous = this.user(id), user = next.users.find(u => u.id === id)!;
+      const migration = this.migrationStatus(id);
+      if (migration === 'pending') throw Error('此用户正在等待迁移恢复核验，暂不能修改或启用');
+      if (migration && user.account !== previous.account) throw Error('已迁移用户的 Linux 账户不能直接变更');
       const keys = this.data.keys.filter(k => k.userId === id);
       if (user.account !== previous.account && keys.some(k => k.projects.length || k.host || !policyOf(k).nativeOnly || previous.account)) {
         throw Error('用户已有项目或回连，变更 Linux 账户须先停用并完成迁移预检');

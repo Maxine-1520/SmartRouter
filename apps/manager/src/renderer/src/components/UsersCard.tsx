@@ -157,8 +157,9 @@ function UsersDialog({ server, directory, keys, initial, close, refresh }: Props
     finally { setBusy(false); }
   };
   const pending = busy || directory.loading;
+  const frozen = user?.migration === 'pending';
   const submit = () => {
-    if (pending || invalid || !dirty) return;
+    if (pending || frozen || invalid || !dirty) return;
     const warnings = [
       user?.enabled && !draft.enabled && '停用后该用户的 ' + owned.length + ' 把 Key 将无法访问，现有连接和任务会受到影响。',
       user && user.account !== draft.account && '修改 Linux 账号会影响该用户的所有 Key，已有项目或回连时需先迁移。',
@@ -172,7 +173,7 @@ function UsersDialog({ server, directory, keys, initial, close, refresh }: Props
   };
   return <Modal open centered width={810} title={'用户管理 · #' + server.index + ' ' + server.host}
     okText={user ? '保存用户' : '创建用户'} cancelText="关闭" confirmLoading={busy}
-    okButtonProps={{ disabled: pending || !dirty || !!invalid }} cancelButtonProps={{ disabled: pending }}
+    okButtonProps={{ disabled: pending || frozen || !dirty || !!invalid }} cancelButtonProps={{ disabled: pending }}
     closable={!pending} mask={{ closable: false }} keyboard={!pending} onCancel={() => discard(close)} onOk={submit}>
     <div className="usr-body">
       <div className="usr-row">
@@ -184,7 +185,7 @@ function UsersDialog({ server, directory, keys, initial, close, refresh }: Props
           <Button icon={<PlusOutlined />} onClick={() => select()}>新增用户</Button>
           <div className="usr-items">
             {data.users.map(row => <button type="button" key={row.id} aria-pressed={row.id === draft.userId} onClick={() => select(row)}>
-              <strong title={row.name}>{row.name}</strong><small>{row.enabled ? '启用' : '停用'} · {keys.filter(k => k.userId === row.id).length} 把 Key</small>
+              <strong title={row.name}>{row.name}</strong><small>{row.migration === 'pending' ? '待恢复' : row.enabled ? '启用' : '停用'} · {keys.filter(k => k.userId === row.id).length} 把 Key</small>
             </button>)}
             {!data.users.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="尚无用户" />}
           </div>
@@ -192,12 +193,13 @@ function UsersDialog({ server, directory, keys, initial, close, refresh }: Props
         <div className="usr-form">
           <div className="usr-row">
             <strong>{user ? '编辑用户' : '新建用户'}</strong>
-            <Space><Switch aria-label="启用用户" checked={draft.enabled} onChange={enabled => edit({ ...draft, enabled })} />{draft.enabled ? '启用' : '停用'}</Space>
+            <Space><Switch aria-label="启用用户" disabled={frozen} checked={draft.enabled} onChange={enabled => edit({ ...draft, enabled })} />{draft.enabled ? '启用' : '停用'}</Space>
           </div>
+          {frozen && <Alert type="warning" showIcon title="此用户已停用，需在服务器核验迁移恢复记录后再启用。" />}
           {user && <Typography.Text type="secondary">用户 ID　<Typography.Text code copyable>{user.id}</Typography.Text></Typography.Text>}
-          <label>用户名<Input aria-label="用户名" placeholder="输入便于识别的名称" value={draft.name} maxLength={60}
+          <label>用户名<Input aria-label="用户名" disabled={frozen} placeholder="输入便于识别的名称" value={draft.name} maxLength={60}
             onChange={e => edit({ ...draft, name: e.target.value })} /></label>
-          <label>Linux 账号（可选）<Input aria-label="Linux 账号" placeholder="未部署独立执行服务时请留空" value={draft.account ?? ''}
+          <label>Linux 账号（可选）<Input aria-label="Linux 账号" disabled={!!user?.migration} placeholder="未部署独立执行服务时请留空" value={draft.account ?? ''}
             onChange={e => edit({ ...draft, account: e.target.value || undefined })} /></label>
           {directory.execution && user && <WorkerStatus user={user} />}
           {draft.account && directory.execution
@@ -211,7 +213,7 @@ function UsersDialog({ server, directory, keys, initial, close, refresh }: Props
               {fields.map(field => <label key={field}>{limitLabels[field]}
                 <Input aria-label={limitLabels[field]} inputMode="numeric" value={limits[field]} maxLength={12}
                   placeholder={userLimitBounds[field].join(' – ')}
-                  disabled={field !== 'concurrency' && !draft.account && !limits[field]}
+                  disabled={frozen || (field !== 'concurrency' && !draft.account && !limits[field])}
                   onChange={event => setLimits({ ...limits, [field]: event.target.value })} />
               </label>)}
             </div>

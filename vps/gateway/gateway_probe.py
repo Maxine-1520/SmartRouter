@@ -76,6 +76,11 @@ def probe():
             if not isinstance(mode, bool) or (mode and config.get('cloudcli') is not None):
                 raise ValueError()
             result['executionOnly'] = mode
+            state_dir = Path((config or {}).get('stateDir', Path(user.pw_dir) / '.local/state/claudefans-gateway'))
+            if not state_dir.is_absolute():
+                raise ValueError()
+            if os.path.lexists(state_dir / '.migration.json'):
+                return {**result, 'blocked': '离线迁移尚未完成，请先核对迁移记录。'}
             if manifest is not None:
                 if config is None or manifest['config'] != str(path) or (manifest.get('executionOnly') and not mode):
                     raise ValueError()
