@@ -40,6 +40,7 @@ export function validProjectName(name: unknown): string {
  * 会话属于其所在项目的 Key，因此在 CloudCLI 网页端对同一项目新开的会话，客户端同样能看到并续聊。
  */
 export class Ownership {
+  private projectsRevision = 0;
   private projectsCache: { at: number; list: CloudProject[] } | undefined;
   private readonly sessionPaths = new Map<string, string | null>();
   /** 会话 → 对话类型（claude / codex），新建后不变 */
@@ -57,12 +58,15 @@ export class Ownership {
 
   async allProjects(maxAgeMs = 3_000): Promise<CloudProject[]> {
     if (this.projectsCache && Date.now() - this.projectsCache.at < maxAgeMs) return this.projectsCache.list;
-    const list = await this.cloud.request<CloudProject[]>('GET', '/api/projects?sessionsLimit=20');
-    this.projectsCache = { at: Date.now(), list: Array.isArray(list) ? list : [] };
-    return this.projectsCache.list;
+    const revision = this.projectsRevision;
+    const result = await this.cloud.request<CloudProject[]>('GET', '/api/projects?sessionsLimit=20');
+    const list = Array.isArray(result) ? result : [];
+    if (revision === this.projectsRevision) this.projectsCache = { at: Date.now(), list };
+    return list;
   }
 
   invalidate() {
+    this.projectsRevision++;
     this.projectsCache = undefined;
   }
 

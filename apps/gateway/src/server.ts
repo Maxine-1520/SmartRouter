@@ -780,7 +780,9 @@ export class Gateway {
     }
     if (method === 'GET' && path === '/v1/projects') {
       const projects = [];
-      for (const project of await own.ownedProjects(key)) projects.push(withFolder(await withLocal(project)));
+      const owned = await own.ownedProjects(key);
+      if (!nativeOnly()) await this.sessionLists.prepare(owned);
+      for (const project of owned) projects.push(withFolder(await withLocal(project)));
       const current = this.state.byDigest(key.digest);
       if (current !== key) throw new NotFound('项目');
       return json(res, 200, { projects: projects.filter(p => current.projects.includes(p.path)) });
@@ -1439,6 +1441,7 @@ export class Gateway {
       // 保持旧工作根的迁移批次可能在归档数据库中留下同一项目 ID，不再将其作为共享项目列出。
       const reserved = new Set(this.state.keys().filter(k => this.pool?.userFor(k)).map(k => k.id));
       const projects = [];
+      await this.sessionLists.prepare(all);
       for (const p of all) {
         if (reserved.has(basename(dirname(p.path)))) continue;
         const owner = this.state.ownerOfProject(p.path)?.id ?? null;

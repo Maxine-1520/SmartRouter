@@ -123,3 +123,113 @@ it.each([
   expect(await pending).toEqual(expected);
   expect(await pages.page(p,[],0,20)).toEqual(expected);
 });
+
+it('looks up sparse aliases once for 10,010 upstream summaries and directly pages unrelated projects', async () => {
+  const alias = 'thread-12345678';
+  const projects = Array.from({length:10}, (_, i) => ({
+    projectId:'p'+i, path:'/project-'+i, displayName:'test',
+    sessions:Array.from({length:20}, (_,n)=>item('p'+i+'-'+n,n)), sessionMeta:{total:1001,hasMore:true},
+  }));
+  const data = vi.fn(async () => ({ sessionId:alias, isArchived:false, project:projects[1] }));
+  const request = vi.fn(async (_method:string, url:string) => {
+    const u = new URL(url,'https://fixture.invalid'), id = u.pathname.split('/')[3]!;
+    const start = Number(u.searchParams.get('offset')), limit = Number(u.searchParams.get('limit'));
+    const sessions = Array.from({length:Math.min(limit,1001-start)},(_,n)=>{
+      const index = start+n;
+      return item(id === 'p1' && index === 805 ? alias : id+'-'+index,index);
+    });
+    return { sessions, total:1001, hasMore:start+limit<1001 };
+  });
+  const pages = new ProjectSessions({request,data} as unknown as CloudCli, {
+    threadIds:()=>[alias], threadCount:()=>1, isThread:id=>id===alias,
+  });
+  await pages.prepare(projects);
+  await pages.prepare(projects);
+  for (const p of projects) {
+    expect((await pages.preview(p,[])).sessionMeta?.total).toBe(p.projectId==='p1'?1000:1001);
+  }
+  expect(data).toHaveBeenCalledTimes(1);
+  expect(data).toHaveBeenCalledWith('GET','/api/providers/sessions/'+alias);
+  expect(request).not.toHaveBeenCalled();
+  const deep = await pages.page(projects[0]!,[],450,20);
+  expect(deep.sessions?.[0]?.id).toBe('p0-450');
+  expect(request).toHaveBeenCalledTimes(1);
+  const plusLocal = await pages.page(projects[0]!,[item('local', -1)],450,20);
+  expect(plusLocal.sessions?.[0]?.id).toBe('p0-449');
+  expect(request).toHaveBeenCalledTimes(2);
+  const filtered = await pages.page(projects[1]!,[],804,3);
+  expect(filtered.sessions?.map(s=>s.id)).toEqual(['p1-804','p1-806','p1-807']);
+  request.mockClear();
+  for (const offset of [400,450,500,900]) {
+    const page = await pages.page(projects[1]!,[],offset,50);
+    expect(page.total).toBe(1000);
+    expect(page.sessions?.[0]?.id).toBe('p1-'+(offset>805?offset+1:offset));
+  }
+  expect(request).toHaveBeenCalledTimes(4);
+});
+
+it('falls back to complete filtering if a provider lookup points to a different application session', async () => {
+  const alias = 'thread-abcdef12';
+  const { p, all, request } = fixture(433,[]);
+  all[425]!.id = alias;
+  const data = vi.fn(async () => ({sessionId:'another-id',isArchived:false,project:p}));
+  const pages = new ProjectSessions({request,data} as unknown as CloudCli, {
+    threadIds:()=>[alias], threadCount:()=>1, isThread:id=>id===alias,
+  });
+  await pages.prepare([p]);
+  expect((await pages.preview(p,[])).sessionMeta?.total).toBe(432);
+  expect((await pages.page(p,[],425,1)).sessions).toEqual([all[426]]);
+  expect(data).toHaveBeenCalledOnce();
+});
+
+it.each([[411,0],[4,910]])('rechecks the leading row when an alias moves from %d to %d across a deep page', async (from,to) => {
+  const {p, all, pages} = fixture(1001,['row-'+from]);
+  const visible = all.filter(r=>r.id !== 'row-'+from);
+  await pages.preview(p,[]);
+  expect((await pages.page(p,[],300,20)).sessions).toEqual(visible.slice(300,320));
+  const [alias] = all.splice(from,1);
+  all.splice(to,0,alias!);
+  expect((await pages.page(p,[],300,20)).sessions).toEqual(visible.slice(300,320));
+});
+
+it('jumps over a long run of aliases without a separate request for each skipped row', async () => {
+  const aliases = Array.from({length:880},(_,i)=>'row-'+(420+i));
+  const {p, all, pages, request} = fixture(1501,aliases);
+  await pages.preview(p,[]);
+  request.mockClear();
+  const result = await pages.page(p,[],401,20);
+  expect(result.sessions).toEqual([...all.slice(401,420),all[1300]]);
+  expect(request.mock.calls.length).toBeLessThanOrEqual(2);
+});
+
+it('discards the entire scan if the upstream total changes between summary pages', async () => {
+  const {p, all, pages, request} = fixture(500,['row-110','row-499']);
+  const upstream = request.getMockImplementation()!;
+  request.mockImplementation(async (method,url) => {
+    if (all.length === 500 && /offset=200$/.test(url)) all.splice(110,1);
+    return { ...await upstream(method,url), total:all.length };
+  });
+  expect((await pages.preview(p,[])).sessionMeta?.total).toBe(498);
+  expect((await pages.page(p,[],300,20)).sessions?.[0]?.id).toBe('row-301');
+});
+
+it.each([true,false])('rechecks an archived alias restored before a deep page, local rows: %s', async withLocal => {
+  const {p, all, request} = fixture(1001,[]);
+  const alias = 'thread-12345678';
+  let isArchived = true;
+  const data = vi.fn(async () => ({sessionId:alias, isArchived, project:p}));
+  const pages = new ProjectSessions({request,data} as unknown as CloudCli, {
+    threadIds:()=>[alias], threadCount:()=>1, isThread:id=>id===alias,
+  });
+  const local = withLocal ? [item('local',-2)] : [];
+  const expected = [...local,...all].slice(300,320);
+  await pages.prepare([p]);
+  await pages.preview(p,local);
+  isArchived = false;
+  all.unshift(item(alias,-1));
+  all.pop();
+  const page = await pages.page(p,local,300,20);
+  expect(page.sessions).toEqual(expected);
+  expect(page.total).toBe(1000+local.length);
+  expect((await pages.preview(p,local)).sessionMeta?.total).toBe(page.total);
+});

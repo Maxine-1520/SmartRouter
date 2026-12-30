@@ -44,6 +44,7 @@ export class NativeHistory {
   isThread(id: string) { return this.threads.has(id); }
   // 旧索引可能把原生线程列在另一个项目。摘要、分页和失效判断须使用整个执行环境的线程集合。
   threadCount() { return this.threads.size; }
+  threadIds(): Iterable<string> { return this.threads.values(); }
 
   get(id: string): NativeSession | undefined {
     return /^cx-[0-9a-f-]{36}$/.test(id) ? this.sessions[id] : undefined;

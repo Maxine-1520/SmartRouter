@@ -413,9 +413,10 @@ export class ChatHub {
   }
 
   /** 所有上游连接共用的事件处理：运行结束释放名额。source 为收到这条事件的客户端连接（网关自有的派发连接为空）。 */
-  observe(frame: Frame, source?: Bridge) {
+  observe(frame: Frame, source?: Bridge, local = false) {
     const sessionId = typeof frame.sessionId === 'string' ? frame.sessionId : null;
     if (!sessionId) return;
+    if (!local && (frame.kind === 'session_upserted' || frame.kind === 'complete')) this.ctx.ownership?.invalidate?.();
     const starter = this.starting.get(sessionId);
     if (starter && typeof frame.seq === 'number' && frame.kind !== 'chat_subscribed') {
       this.starting.delete(sessionId);
@@ -440,7 +441,7 @@ export class ChatHub {
    * 发给这把 Key 打开了这个对话的设备；列表变化（session_upserted）发给这把 Key 的全部设备。
    */
   localFrame(sessionId: string, keyId: string, frame: Frame) {
-    this.observe(frame);
+    this.observe(frame, undefined, true);
     const s = this.ctx.native?.get(sessionId) ?? this.ctx.agy?.get(sessionId);
     if (!s) return;
     const owner = this.ctx.state.ownerOfProject(s.projectPath);
