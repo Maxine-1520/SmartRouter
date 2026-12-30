@@ -14,6 +14,7 @@ import { socketBootstrap } from '../src/execution-cloud.js';
 import type { ExecutionProfile } from '../src/execution-profile.js';
 import { applyCloudContext, effectiveFor, resolveRunContext } from '../src/run-context.js';
 import { ScheduledQueue } from '../src/scheduled.js';
+import { Gateway } from '../src/server.js';
 import { sessionOptions } from '../src/session-policy.js';
 import { digestOf, GatewayState, type KeyRecord } from '../src/state.js';
 
@@ -192,6 +193,21 @@ describe('verified compatibility runtime only', () => {
       .toEqual({ model: 'alpha', permissionMode: 'acceptEdits' });
   });
 
+  it('reads the current thread after an edit and keeps estimated windows separate from SDK reports', async () => {
+    let thread = 'first';
+    const gateway = {
+      cloud: { data: async () => ({ sessionId: thread }) },
+      codexUsage: { context: (id: string) => ({ used: 23, total: id === 'first' ? 121600 : id === 'next' ? 95000 : 0 }) },
+    } as unknown as Gateway;
+    const page = { messages: [{ provider: 'codex' }], tokenUsage: { used: 50000, total: 200000 } };
+    const read = () => Gateway.prototype.codexContext.call(gateway, 'same-session', page);
+    expect(await read()).toMatchObject({ tokenUsage: { used: 23, total: 121600, reportedWindow: 121600 } });
+    thread = 'next';
+    expect(await read()).toMatchObject({ tokenUsage: { used: 23, total: 95000, reportedWindow: 95000 } });
+    thread = 'unreported';
+    expect(await read()).toEqual({ ...page, tokenUsage: { used: 23, total: 200000 } });
+  });
+
   it('rejects client privilege escalation, stale revisions, unknown models and invalid ranges', () => {
     const { state, a, b, options } = setup();
     expect(() => options(a, { ...raw, model: 'beta' })).toThrow(/模型/);
@@ -259,9 +275,12 @@ describe('scheduled Codex settings', () => {
   });
 
   it.each([
-    { kind: 'error', seq: 1, content: 'upstream detail' },
-    { kind: 'complete', seq: 1, exitCode: 1 },
-  ])('retains a failed schedule without retrying when the first provider frame is $kind', async event => {
+    { event: { kind: 'error', seq: 1, content: 'upstream detail' }, accepted: false },
+    { event: { kind: 'complete', seq: 1, exitCode: 1 }, accepted: false },
+    { event: { kind: 'complete', seq: 1, aborted: true }, accepted: false },
+    { event: { kind: 'complete', seq: 1, exitCode: 0 }, accepted: true },
+    { event: { kind: 'text', seq: 1, role: 'assistant' }, accepted: true },
+  ])('handles the first provider event $event without retrying', async ({ event, accepted }) => {
     const { queue, a, ctx, send } = schedule();
     const socket = new Wire();
     const hub = new ChatHub({
@@ -274,11 +293,12 @@ describe('scheduled Codex settings', () => {
       socket.receive({ kind: 'text', seq: 1, sessionId: 'unrelated' });
       socket.receive({ kind: 'chat_subscribed', seq: 0, sessionId: 'one' });
       socket.receive({ sessionId: 'one', ...event });
-      if (event.kind === 'error') socket.receive({ kind: 'complete', sessionId: 'one', seq: 2, exitCode: 1 });
+      if (event.kind !== 'complete') socket.receive({ kind: 'complete', sessionId: 'one', seq: 2, exitCode: accepted ? 0 : 1 });
       await due;
       await queue.runDue(300);
       expect(socket.frames).toHaveLength(1);
-      expect(queue.list(a.id)).toMatchObject([{ status: 'failed', failureReason: expect.stringMatching(/拒绝|失败/) }]);
+      if (accepted) expect(queue.list(a.id)).toHaveLength(0);
+      else expect(queue.list(a.id)).toMatchObject([{ status: 'failed', failureReason: expect.stringMatching(/拒绝|失败/) }]);
       expect(ctx.admission.isActive('one')).toBe(false);
     } finally { hub.closeAll(); }
   });
