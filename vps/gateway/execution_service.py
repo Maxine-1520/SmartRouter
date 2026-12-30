@@ -72,6 +72,8 @@ def options(argv):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--apply', action='store_true', help='以 root 创建专属账号并启用 socket')
     mode.add_argument('--verify', action='store_true', help='只读核对已安装配置、权限、配额及 socket')
+    parser.add_argument('--preserve-legacy-path', action='store_true',
+                        help='仅首次登记指定，在服务私有视图中保留旧工作路径，升级时须明确沿用')
     parser.add_argument('--replace', action='store_true', help='确认停服并用完整参数重设现有配置')
     parser.add_argument('--user-id', required=True)
     parser.add_argument('--account', required=True)
@@ -87,6 +89,7 @@ def options(argv):
     parser.add_argument('--tasks-max', type=int, default=512)
     args = parser.parse_args(argv)
     check_identity_args(args)
+    args.layout = {'legacyWorkRoot': f'/home/{args.gateway_user}/claudefans-projects'} if args.preserve_legacy_path else {}
     args.limits = {key: vars(args)[key] for key in LIMITS if vars(args)[key] is not None}
     for key, value in args.limits.items():
         low, high = LIMITS[key]
@@ -108,7 +111,7 @@ def plan(args):
             'gatewayUser': args.gateway_user, 'group': SHARED, 'root': str(USERS / args.user_id),
             'socket': str(SOCKETS / (args.user_id + '.sock')), 'node': args.node,
             'cloudcliEntry': args.cloudcli_entry, 'engines': args.engines, **args.bins,
-            'limits': args.limits, 'tasksMax': args.tasks_max,
+            'limits': args.limits, 'tasksMax': args.tasks_max, **args.layout,
             'notice': '仅预览完整目标配置，未访问系统。--replace 将停服，未列出的引擎和资源限制会被移除。'}
 
 
@@ -116,7 +119,7 @@ def worker_config(args, user, shared_gid):
     return {'version': 1, 'userId': args.user_id, 'account': args.account,
             'uid': user.pw_uid, 'gid': user.pw_gid, 'sharedGid': shared_gid,
             'root': str(USERS / args.user_id), 'socket': str(SOCKETS / (args.user_id + '.sock')),
-            'limits': args.limits, 'engines': args.engines, 'cloudcliEntry': args.cloudcli_entry, **args.bins}
+            'limits': args.limits, 'engines': args.engines, 'cloudcliEntry': args.cloudcli_entry, **args.bins, **args.layout}
 
 
 def service_name(user_id):
@@ -153,6 +156,12 @@ def isolation(args, config):
         'TimeoutStopSec=20s', 'SendSIGKILL=yes', 'Restart=no', 'OOMPolicy=kill',
         'TasksMax=' + str(args.tasks_max),
     ]
+    if config.get('legacyWorkRoot'):
+        # Mount only this UID's storage at the historical path in a blank /home.
+        alias = config['legacyWorkRoot']
+        require(alias == f'/home/{args.gateway_user}/claudefans-projects', '旧项目根无效')
+        service[service.index('ProtectHome=yes')] = 'ProtectHome=tmpfs'
+        service += [f'BindPaths={root}/projects:{alias}:norbind', 'ReadWritePaths=' + alias]
     if 'cpuPercent' in limits:
         service += [f"CPUQuota={limits['cpuPercent']}%", 'CPUQuotaPeriodSec=100ms']
     if 'memoryMiB' in limits:
@@ -402,6 +411,10 @@ def runtime_check(user_id, tasks, node, *, auth=False):
             and set(os.getgroups()) | {gid} == {gid, shared_gid}, '运行身份与登记不符')
     programs(config, node)
     directories(config, False)
+    if 'legacyWorkRoot' in config:
+        alias = Path(config['legacyWorkRoot'])
+        require(alias.resolve(strict=True) == alias and alias.samefile(Path(config['root']) / 'projects'),
+                '旧项目路径必须实际指向专属项目挂载')
     cgroup = Path('/proc/self/cgroup').read_text().strip()
     unit = auth_name(user_id) if auth else service_name(user_id)
     require(cgroup.startswith('0::/') and cgroup.endswith('/' + unit + '.service'),
@@ -430,6 +443,8 @@ def controller(args):
     control = lookup(pwd.getpwnam, args.gateway_user)
     require(control and control.pw_uid > 0 and control.pw_gid > 0 and
             re.fullmatch('/home/[A-Za-z0-9_-]+', control.pw_dir), '控制网关须使用 /home 下的普通账号')
+    if getattr(args, 'preserve_legacy_path', False):
+        require(control.pw_dir == '/home/' + args.gateway_user, '控制用户 HOME 与旧项目根不匹配')
     actual = run('systemctl', 'show', 'claudefans-gateway.service', '--property=User', '--value')
     require(actual == args.gateway_user, '控制网关服务账号与指定值不符')
     return {'account': control.pw_name, 'uid': control.pw_uid, 'gid': control.pw_gid}
@@ -473,6 +488,7 @@ def enroll(args, owner, artifacts):
     root = USERS / args.user_id
     if row is not None:
         require(row['account'] == args.account, '用户已绑定其他 Linux 账号，不得重绑')
+        require(row.get('legacyWorkRoot') == args.layout.get('legacyWorkRoot'), '已登记用户不得改变项目根，请核对原部署参数')
     else:
         require(args.apply, '用户尚未登记')
         require(not args.engines, '首次登记必须保持所有引擎关闭，完成独立登录验证后再开放')
@@ -495,7 +511,7 @@ def enroll(args, owner, artifacts):
         run('useradd', '--system', '--no-create-home', '--no-log-init', '--shell', SHELL,
             '--no-user-group', '--home-dir', str(root / 'home'), '--gid', args.account, '--groups', SHARED, args.account)
         user = pwd.getpwnam(args.account)
-        row = {'account': args.account, 'uid': user.pw_uid, 'gid': user.pw_gid}
+        row = {'account': args.account, 'uid': user.pw_uid, 'gid': user.pw_gid, **args.layout}
         require(all(v['uid'] != user.pw_uid and v['gid'] != user.pw_gid for v in entries.values()),
                 '新账号命中旧用户登记，不得复用')
         entries[args.user_id] = row
@@ -589,6 +605,8 @@ def auth_deployment(request):
     argv = ['--verify', '--user-id', request.user_id, '--account', request.account,
             '--gateway-user', request.gateway_user, '--node', row['node'], '--tasks-max', str(row['tasksMax']),
             '--cloudcli-entry', config['cloudcliEntry']]
+    if 'legacyWorkRoot' in row:
+        argv.append('--preserve-legacy-path')
     for name in ('codex', 'claude', 'agy'):
         if name + 'Bin' in config:
             argv.extend(['--' + name + '-bin', config[name + 'Bin']])

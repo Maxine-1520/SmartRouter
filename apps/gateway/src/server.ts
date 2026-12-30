@@ -4,7 +4,7 @@ import { createServer as createHttpsServer } from 'node:https';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extname, join, resolve as resolvePath } from 'node:path';
+import { basename, dirname, extname, join, resolve as resolvePath } from 'node:path';
 import { readdir, readFile } from 'node:fs/promises';
 import { WebSocketServer } from 'ws';
 import { Admission, poolOf, type MemoryUse, type Pool } from './admission.js';
@@ -30,7 +30,7 @@ import { UserEnvironments } from './user-environment.js';
 import { withBackground, executionProjects } from './execution-status.js';
 import { summary, collectUsage } from './execution-usage.js';
 import { ExecutionPool } from './execution-pool.js';
-import { checkUserChange, executionRoot, unavailable, type ExecutionProfile, type Grant } from './execution-profile.js';
+import { checkUserChange, unavailable, type ExecutionProfile, type Grant } from './execution-profile.js';
 import type { CloudCliOptions } from './cloudcli.js';
 import { CodexSkills } from './skills.js';
 import { NativeCodex } from './native-codex.js';
@@ -472,7 +472,7 @@ export class Gateway {
     this.artifacts = new Artifacts(this);
     this.admission = execution?.admission ?? new Admission(() => this.state.limits, config.memory ?? systemMemory, id => this.state.userLimit(id));
     if (!execution) this.pool = new ExecutionPool({
-      state: this.state, admission: this.admission, catalog: () => this.environments.catalog.list(), rollback,
+      state: this.state, admission: this.admission, catalog: () => this.environments.catalog.list(), rollback, workRoot: config.workRoot,
     });
     this.codexSessions = new CodexSessions({
       cloud: this.cloud, ownership: this.ownership, state: this.state, config, native: this.native, environment,
@@ -1362,7 +1362,9 @@ export class Gateway {
         const path = String(request.path ?? '');
         const target = this.state.byId(id);
         const mapped = this.pool?.userFor(target);
-        const workRoot = mapped ? join(executionRoot(mapped.id), 'projects') : this.config.workRoot;
+        const workRoot = mapped ? this.pool!.projectRoot(mapped) : this.config.workRoot;
+        const prior = this.state.keys().find(k => k.id === basename(dirname(resolvePath(path))));
+        if (!mapped && prior && this.pool?.userFor(prior)) throw Error('此项目已迁入独立用户服务，不能重新划给共享账号');
         if (!mapped && (this.config.executionOnly || /^\/srv\/smartrouter\/users(?:\/|$)/.test(resolvePath(path)))) {
           throw Error('独立执行服务的项目必须保留对应的 Linux 身份和托管目录');
         }
@@ -1419,7 +1421,9 @@ export class Gateway {
         if (this.pool && this.state.directory.users.some(u => u.account && u.enabled)) return [];
         throw error;
       });
-      const projects = all.map((p) => ({ projectId: p.projectId, path: p.path, displayName: p.displayName,
+      // 保持旧工作根的迁移批次可能在归档数据库中留下同一项目 ID，不再将其作为共享项目列出。
+      const reserved = new Set(this.state.keys().filter(k => this.pool?.userFor(k)).map(k => k.id));
+      const projects = all.filter(p => !reserved.has(basename(dirname(p.path)))).map((p) => ({ projectId: p.projectId, path: p.path, displayName: p.displayName,
         sessions: (p.sessionMeta?.total ?? p.sessions?.length ?? 0) + this.agy.list(p.path).length +
           this.native.list(p.path, this.state.ownerOfProject(p.path)?.id ?? '').length,
         owner: this.state.ownerOfProject(p.path)?.id ?? null }));

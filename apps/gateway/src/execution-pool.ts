@@ -9,12 +9,13 @@ import { managedProjectPath } from './ownership.js';
 import { AdmissionController } from './execution-admission.js';
 import { CONTROL_BYTES, ControlPeer } from './execution-control.js';
 import { proxyHttp, proxySocket } from './execution-proxy.js';
-import { effectiveKey, grantFor, profileFor, unavailable, workerFingerprint, type ExecutionProfile, type Grant } from './execution-profile.js';
+import { effectiveKey, grantFor, profileFor, projectRoot, unavailable, workerFingerprint, type ExecutionProfile, type Grant } from './execution-profile.js';
 import { GATEWAY_VERSION } from './version.js';
 import { randomUUID } from 'node:crypto';
 
 interface Controller {
   rollback?: GatewayConfig['rollback'];
+  workRoot?: string;
   state: GatewayState;
   admission: Admission;
   catalog(): PublicSkills;
@@ -70,7 +71,7 @@ class WorkerLink {
     if (method !== 'created' || !this.online) throw unavailable();
     const { id, auth, leaf } = payload as { id: string; auth: string; leaf: string };
     const key = this.current(id);
-    const base = join(this.profile.root,'projects');
+    const base = projectRoot(this.profile);
     if (authId(key) !== auth || typeof leaf !== 'string' || leaf.length > 39 || basename(leaf) !== leaf ||
         !managedProjectPath(base, id, join(base, id, leaf))) throw unavailable();
     const path = join(base, id, leaf);
@@ -177,11 +178,16 @@ export class ExecutionPool {
     } catch { return { state: 'pending' }; }
   }
 
+  projectRoot(user: GatewayUser) {
+    return projectRoot(this.profile(user));
+  }
+
   private connect(user: GatewayUser) {
     if (!this.active || !user.enabled || !user.account) throw unavailable();
     const current = this.links.get(user.id);
     try {
       const p = this.profile(user);
+      if (p.legacyWorkRoot && this.ctx.workRoot !== p.legacyWorkRoot) throw unavailable();
       if (current) {
         if (workerFingerprint(current.profile) === workerFingerprint(p)) return current;
         current.close();

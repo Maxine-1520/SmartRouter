@@ -121,6 +121,7 @@ it('retains healthy project lists after another service goes offline during inve
     const path = resolve('/srv/smartrouter/users',a.userId!,'projects',a.id,'demo-315ace');
     const project = {path,projectId:'example',sessions:3,displayName:'test'};
     gateway.state.assignProject(a.id,path);
+    vi.spyOn(gateway.pool!,'projectRoot').mockReturnValue(resolve('/srv/smartrouter/users',a.userId!,'projects'));
     vi.spyOn(gateway.pool!,'status').mockReturnValue({state:'online'});
     vi.spyOn(gateway.pool!,'read').mockImplementation(async user=>{
       if (user.id !== a.userId) throw Error('offline');

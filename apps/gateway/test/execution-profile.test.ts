@@ -140,6 +140,19 @@ describe('execution credentials and permissions', () => {
     expect(new GatewayState(dir).byId(active.id).policy?.host).toBe(true);
   });
 
+  it('preserves a historical working directory only for the registered work root and same stable Key', () => {
+    const legacy = '/home/workspace/claudefans-projects';
+    const compatible = parseProfile({...profile,legacyWorkRoot:legacy});
+    const project = resolve(legacy,key.id,'work-ff1122');
+    state.assignProject(key.id,project);
+    expect(grantFor(state,compatible,catalog).keys[0]?.projects).toEqual([project]);
+    expect(()=>grantFor(state,profile,catalog)).toThrow();
+    for (const legacyWorkRoot of ['/home/root','/srv/legacy','/home/a/../claudefans-projects',legacy+'/']) {
+      expect(()=>parseProfile({...profile,legacyWorkRoot})).toThrow();
+    }
+    expect(()=>effectiveKey({...key,projects:[resolve(legacy,'e'.repeat(16),'work-123456')]},compatible)).toThrow();
+  });
+
   it('persists an unavailable account without falling back to the controller', async () => {
     const gateway = new Gateway({stateDir:dir,workRoot:join(dir,'legacy'),listen:{host:'127.0.0.1',port:0},
       cloudcli:{baseUrl:'http://127.0.0.1:1',username:'',password:''},tls:'static',codexBin:false,agy:{bin:false}});

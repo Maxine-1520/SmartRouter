@@ -19,6 +19,8 @@ export interface ExecutionProfile {
   gid: number;
   sharedGid: number;
   root: string;
+  /** 将私有 projects 挂到本服务内的旧工作根，线程 cwd 和历史路径不改变。 */
+  legacyWorkRoot?: string;
   socket: string;
   limits: UserLimits;
   engines: Engine[];
@@ -35,6 +37,7 @@ export interface Grant extends ExecutionSnapshot {
 
 export const workerFile = (id: string) => '/etc/smartrouter/workers/' + id + '.json';
 export const executionRoot = (id: string) => '/srv/smartrouter/users/' + id;
+export const projectRoot = (profile: ExecutionProfile) => profile.legacyWorkRoot ?? join(profile.root,'projects');
 export const workerFingerprint = (p: ExecutionProfile) => digestOf(JSON.stringify(p));
 const validNum = (n: number) => Number.isSafeInteger(n) && n > 0 && n < 0xffff_ffff;
 const validPath = (p: string) => typeof p === 'string' && /^\/[a-zA-Z0-9/_.@+-]+$/.test(p) && posix.resolve(p) === p;
@@ -43,12 +46,14 @@ export function parseProfile(raw: unknown): ExecutionProfile {
   const p = raw as ExecutionProfile;
   if (!p || p.version !== 1 || !userId(p.userId) || !validAccount(p.account) ||
       !validNum(p.uid) || !validNum(p.gid) || !validNum(p.sharedGid) || p.gid === p.sharedGid ||
+      (p.legacyWorkRoot !== undefined && (typeof p.legacyWorkRoot !== 'string' ||
+        !/^\/home\/[a-z][a-z0-9_-]{0,30}\/claudefans-projects$/.test(p.legacyWorkRoot))) ||
       p.root !== executionRoot(p.userId) || p.socket !== '/run/smartrouter/' + p.userId + '.sock' ||
       !Array.isArray(p.engines) || new Set(p.engines).size !== p.engines.length || p.engines.some(e => !engineIds.includes(e)) ||
       !validPath(p.cloudcliEntry) || (p.engines.some(e => e === 'codex' || e === 'native') && !p.codexBin) ||
       (p.engines.includes('agy') && !p.agyBin) || (p.engines.includes('claude') && !p.claudeBin) ||
       [p.agyBin, p.claudeBin, p.codexBin].some(bin => bin !== undefined && !validPath(bin)) ||
-      Object.keys(p).some(k => !['version','userId','account','uid','gid','sharedGid','root','socket','limits','engines',
+      Object.keys(p).some(k => !['version','userId','account','uid','gid','sharedGid','root','legacyWorkRoot','socket','limits','engines',
         'cloudcliEntry','codexBin','claudeBin','agyBin'].includes(k))) throw unavailable();
   const limits = parseUserLimits(p.limits);
   if (limits.concurrency !== undefined) throw unavailable();
@@ -144,6 +149,12 @@ export function checkIdentity(p: ExecutionProfile) {
   }
   checkCloudInstallation(p);
   protectedPath(p.root);
+  if (p.legacyWorkRoot) {
+    const privateRoot = lstatSync(join(p.root, 'projects'), { bigint:true });
+    const alias = protectedPath(p.legacyWorkRoot);
+    const bound = lstatSync(p.legacyWorkRoot, { bigint:true });
+    if (!alias.isDirectory() || privateRoot.dev !== bound.dev || privateRoot.ino !== bound.ino) throw unavailable();
+  }
   for (const path of [p.root, join(p.root,'home'), join(p.root,'projects'), join(p.root,'state')]) {
     const entry = lstatSync(path);
     if (realpathSync.native(path) !== path || !entry.isDirectory() || entry.uid !== p.uid || entry.gid !== p.gid ||
@@ -179,7 +190,7 @@ export function checkUserChange(key: KeyRecord, patch: Record<string, unknown>, 
 /** 令牌、完整摘要、管理员和其他用户的数据不得出现在执行服务的策略中。 */
 export function effectiveKey(key: KeyRecord, p: ExecutionProfile): KeyRecord {
   if (key.userId !== p.userId || !userId(key.id) ||
-      key.projects.some(path => resolve(path) !== path || !managedProjectPath(join(p.root, 'projects'), key.id, path))) throw unavailable();
+      key.projects.some(path => resolve(path) !== path || !managedProjectPath(projectRoot(p), key.id, path))) throw unavailable();
   const policy = policyOf(key);
   const providers = providersOf(key).filter(id => p.engines.includes(id === 'codex' && policy.nativeOnly ? 'native' : id));
   if (!p.engines.includes('native')) {

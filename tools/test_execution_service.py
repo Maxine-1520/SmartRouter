@@ -48,6 +48,22 @@ class InputsAndUnits(Offline):
         self.assertEqual(plan['limits'], {})
         self.assertEqual(plan['root'], '/srv/smartrouter/users/' + ID)
 
+    def test_legacy_view_only_binds_the_selected_account_project_root(self):
+        args = svc.options(ARGS + ['--preserve-legacy-path'])
+        config = svc.worker_config(args, Entry(pw_uid=58001, pw_gid=58001), 58003)
+        alias = '/home/workspace/claudefans-projects'
+        self.assertEqual(svc.plan(args)['legacyWorkRoot'], alias)
+        self.assertEqual(config['legacyWorkRoot'], alias)
+        unit = svc.units(args, config)['service']
+        self.assertIn('ProtectHome=tmpfs', unit)
+        self.assertIn('BindPaths=' + config['root'] + '/projects:' + alias + ':norbind', unit)
+        self.assertIn('ReadWritePaths=' + alias, unit)
+        self.assertNotIn('BindPaths=/home/', unit)
+        self.assertNotIn('legacyWorkRoot', svc.plan(svc.options(ARGS)))
+        for invalid in ['/home/other/claudefans-projects', '/srv/other', alias + '/../.config']:
+            with self.assertRaises(RuntimeError):
+                svc.units(args, {**config, 'legacyWorkRoot': invalid})
+
     def test_invalid_options(self):
         for extra in (['--user-id', '../destination'], ['--account', 'workspace'], ['--account', 'root'],
                       ['--account', 'sr-shared'], ['--gateway-user', 'a\nUser=root'], ['--cpu-percent', '0'],

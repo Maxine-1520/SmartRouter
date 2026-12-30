@@ -3,7 +3,7 @@ import { lstatSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { atomicWrite, newSecret } from './state.js';
-import type { ExecutionProfile } from './execution-profile.js';
+import { projectRoot, type ExecutionProfile } from './execution-profile.js';
 import { unixFetch } from './unix-http.js';
 import { CloudCli, type CloudCliOptions } from './cloudcli.js';
 
@@ -65,7 +65,7 @@ export async function startPrivateCloud(p: ExecutionProfile, onExit: () => void)
     cwd: home, stdio: 'ignore', env: {
       ...process.env, PATH: [dirname(process.execPath), process.env.PATH].join(':'),
       NODE_ENV: 'production', HOST: '127.0.0.1', SERVER_PORT: '3001',
-      WORKSPACES_ROOT: join(p.root, 'projects'), DATABASE_PATH: join(state,'cloud.db'), ...(p.engines.includes('claude') && { CLAUDE_CLI_PATH: p.claudeBin }),
+      WORKSPACES_ROOT: projectRoot(p), DATABASE_PATH: join(state,'cloud.db'), ...(p.engines.includes('claude') && { CLAUDE_CLI_PATH: p.claudeBin }),
     },
   });
   let ending = false, failed = false;

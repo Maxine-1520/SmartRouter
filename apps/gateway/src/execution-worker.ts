@@ -4,7 +4,7 @@ import { WebSocketServer } from 'ws';
 import { workerUsage } from './execution-usage.js';
 import { WorkerAdmission } from './execution-admission.js';
 import { CONTROL_BYTES, ControlPeer } from './execution-control.js';
-import { checkIdentity, readProfile, unavailable, verifyMapping, workerFingerprint, type Grant } from './execution-profile.js';
+import { checkIdentity, projectRoot, readProfile, unavailable, verifyMapping, workerFingerprint, type Grant } from './execution-profile.js';
 import { startPrivateCloud } from './execution-cloud.js';
 import { Gateway, type GatewayConfig } from './server.js';
 import { authId, DEFAULT_LIMITS, type KeyRecord } from './state.js';
@@ -59,7 +59,7 @@ export async function runWorker(configPath: string) {
         frame => peer!.call('admission', frame));
       gateway = new Gateway({
         rollback, tls: 'static', listen: { host: '127.0.0.1', port: 0 }, stateDir,
-        workRoot: join(profile.root,'projects'), cloudcli: cloud.options,
+        workRoot: projectRoot(profile), cloudcli: cloud.options,
         codexBin: profile.engines.some(e => e === 'native' || e === 'codex') ? profile.codexBin : false,
         codexHome: environment.codexHome, agy: { bin: profile.engines.includes('agy') ? profile.agyBin : false },
         assetsDir: join(home,'.cloudcli','assets'), sshDir: join(home,'.ssh','claudefans-hosts'),

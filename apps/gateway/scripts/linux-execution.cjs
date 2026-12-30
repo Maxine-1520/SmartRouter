@@ -161,7 +161,7 @@ async function probe(key, project, uid, other, full, restricted = false) {
     'assert os.getuid() == '+uid,
     'assert os.getcwd() == '+JSON.stringify(project.path),
     'assert not any(os.access(t, os.R_OK | os.W_OK) or os.access(t,os.R_OK) for t in '+JSON.stringify([
-      foreign+'/home/owner',foreign+'/state/cloud.db','/control/owner','/control/state/admin.sock',
+      foreign+'/home/owner',foreign+'/state/cloud.db','/home/control/owner','/control/owner','/control/state/admin.sock',
       '/run/smartrouter/'+key.userId+'.sock'])+')',
     'assert not os.access("/srv/smartrouter/shared",os.W_OK)',
     'assert not any(os.getenv(k) for k in ["OPENAI_API_KEY","ANTHROPIC_API_KEY","SSH_AUTH_SOCK","CF_TICKET_FILE"])',
@@ -191,7 +191,7 @@ async function test() {
   const pa = await create(a1,'First'), pb = await create(b,'Second');
   const pa2 = await create(a2,'Third');
   assert(pa.path.startsWith('/srv/smartrouter/users/'+A+'/projects/'+a1.id+'/'));
-  assert(pb.path.startsWith('/srv/smartrouter/users/'+B+'/projects/'+b.id+'/'));
+  assert(pb.path.startsWith('/home/control/claudefans-projects/'+b.id+'/'));
   assert.deepEqual((await api(a2,'projects')).projects.map(p=>p.path),[pa2.path]);
   const hostile = {'x-sr-id':b.id,'x-sr-connection':'untrusted','x-sr-auth':b.authId};
   assert.deepEqual((await api(a1,'projects',undefined,200,hostile)).projects.map(p=>p.path),[pa.path]);

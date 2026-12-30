@@ -26,6 +26,7 @@ NODE = '/opt/node'
 BUNDLE = '/opt/gateway.mjs'
 CENTRAL = 58000
 SHARED = 58003
+ALIAS = '/home/control/claudefans-projects'
 USERS = {'a' * 16: 58001, 'b' * 16: 58002}
 SERVICE = ROOT / 'vps/gateway/execution_service.py'
 
@@ -55,6 +56,7 @@ def install(guest):
         run('mount', '--bind', origin, dest)
         run('mount', '-o', 'remount,bind,ro,nosuid,nodev', dest)
     (guest / 'dev').mkdir()
+    file(guest / 'home/control/owner', 'test-control-only', CENTRAL, 0o600)
     for name in ('null', 'urandom', 'random', 'zero', 'tty', 'full'):
         dest = guest / 'dev' / name
         dest.touch()
@@ -118,6 +120,15 @@ def restrict(uid):
             tmp = ('/srv/smartrouter/users/' + user + '/tmp').encode()
             if libc.unshare(0x00020000) or libc.mount(tmp, b'/tmp', None, 4096, None):
                 raise OSError(ctypes.get_errno(), 'private /tmp failed')
+            if libc.mount(b'tmpfs', b'/home', b'tmpfs', 6, b'mode=0755,size=1m'):
+                raise OSError(ctypes.get_errno(), 'private /home failed')
+            if uid == 58002:
+                Path(ALIAS).mkdir(mode=0o755, parents=True)
+                origin = ('/srv/smartrouter/users/' + user + '/projects').encode()
+                if libc.mount(origin, ALIAS.encode(), None, 4096, None):
+                    raise OSError(ctypes.get_errno(), 'private legacy project alias failed')
+            if libc.mount(None, b'/home', None, 39, None):  # remount ro,nosuid,nodev
+                raise OSError(ctypes.get_errno(), 'read only /home failed')
         os.setgroups([SHARED] if uid in USERS.values() else [])
         os.setgid(uid)
         os.setuid(uid)
@@ -146,6 +157,8 @@ def provision(dep):
                    socket=path, engines=['native', 'codex'], limits={},
                    codexBin='/opt/cloud/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex',
                    cloudcliEntry='/opt/cloud/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
+        if uid == 58002:
+            cfg['legacyWorkRoot'] = ALIAS
         profiles[uid] = f'/etc/smartrouter/workers/{name}.json'
         file(profiles[uid], json.dumps(cfg))
         dep.directories(cfg, True)
@@ -162,7 +175,7 @@ def provision(dep):
          limits={'total':2,'perKey':2,'memoryPercent':0,'queue':9})), CENTRAL, 0o600)
     file('/control/owner', 'admin-test-only', CENTRAL, 0o600)
     file('/control/config.json',json.dumps(dict(tls='static',listen={'host':'127.0.0.1','port':28801},
-         stateDir='/control/state', workRoot='/control/projects', codexBin=False, agy={'bin':False},
+         stateDir='/control/state', workRoot=ALIAS, codexBin=False, agy={'bin':False},
          executionOnly=True)),CENTRAL,0o600)
     return sockets, profiles
 
@@ -210,6 +223,9 @@ def supervise(dep):
         # The CLI creates symlinks to its root-owned binaries. Check owners of the links themselves.
         foreign = [str(file.relative_to(base)) for file in base.rglob('*') if file.lstat().st_uid != uid]
         assert not foreign, foreign[:8]
+    assert Path('/home/control/owner').read_text() == 'test-control-only'
+    assert not Path(ALIAS).exists()
+    print('PASS historical project paths exist only in the intended private mount',flush=True)
     print('PASS private CloudCLI databases, UID file ownership, no admin endpoint or credential digests',flush=True)
 
 

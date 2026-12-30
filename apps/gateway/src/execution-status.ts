@@ -1,6 +1,5 @@
-import { join, relative, resolve, sep } from 'node:path';
+import { relative, resolve, sep } from 'node:path';
 import type { Gateway } from './server.js';
-import { executionRoot } from './execution-profile.js';
 import { managedProjectPath } from './ownership.js';
 import { userId } from './gateway-users.js';
 
@@ -38,7 +37,7 @@ export async function executionProjects(gateway: Gateway) {
   if (!pool) return [];
   const batches = await Promise.allSettled(state.directory.users.map(async user => {
     if (!user.account || pool.status(user).state !== 'online') return [];
-    const base = join(executionRoot(user.id),'projects');
+    const base = pool.projectRoot(user);
     const list = await pool.read(user,'projects');
     if (!Array.isArray(list) || list.length > 10_000 || !state.user(user.id).enabled) return [];
     const keys = new Set(state.keys().filter(k => k.userId === user.id).map(k => k.id));
