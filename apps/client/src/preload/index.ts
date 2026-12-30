@@ -14,6 +14,16 @@ const invoke = (channel: string, ...args: unknown[]) => ipcRenderer.invoke(chann
 
 const api: ClientApi = {
   platform: 'desktop',
+  artifacts: {
+    saveAs: true,
+    resolve: ref => invoke('artifact:resolve', ref),
+    transfer: data => invoke('artifact:transfer', data),
+    cancel: id => ipcRenderer.send('artifact:cancel', id),
+    release: id => ipcRenderer.send('artifact:cancel', id),
+    onProgress: cb => on('artifact:progress', cb),
+    open: id => invoke('artifact:open', id),
+    reveal: id => invoke('artifact:reveal', id),
+  },
   keys: {
     current: () => invoke('keys:current'),
     list: () => invoke('keys:list'),

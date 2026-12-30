@@ -13,6 +13,7 @@
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "vitest run --maxWorkers=2 --hookTimeout=30000 --testTimeout=30000",
     "test:workbench": "node scripts/workbench-smoke.cjs",
+    "test:artifacts": "node scripts/workbench-smoke.cjs --artifacts-only",
     "test:context": "node scripts/workbench-smoke.cjs --context-only",
     "test:preview": "node scripts/test-browser-preview.cjs",
     "dist": "node scripts/prepare-openssh.mjs && electron-vite build && electron-builder --win"

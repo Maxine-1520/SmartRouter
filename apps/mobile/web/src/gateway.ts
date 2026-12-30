@@ -35,6 +35,7 @@ export class MobileGateway {
   private socketOpen = false;
   private running = false;
   private nativeControls = false;
+  private artifacts = false;
   private contextRevision?: number;
   private readonly permissions = new ConnectionPolicy();
   private attempts = 0;
@@ -63,11 +64,12 @@ export class MobileGateway {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, contextRevision: this.contextRevision, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, artifacts: this.artifacts, contextRevision: this.contextRevision, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
     this.status = status;
+    if (status !== 'connected') this.artifacts = false;
     this.lastError = error;
     const s = this.state();
     for (const fn of this.stateListeners) fn(s);
@@ -99,6 +101,7 @@ export class MobileGateway {
   }
 
   private parse<T>(status: number, text: string): T {
+    if (status >= 300 && status < 400) throw new GatewayHttpError(status, '已拒绝网关重定向');
     let data: unknown = null;
     try {
       data = text ? JSON.parse(text) : null;
@@ -263,6 +266,7 @@ export class MobileGateway {
     }
     if (frame.kind === 'cf_hello') {
       this.nativeControls = frame.nativeControls === true;
+      this.artifacts = frame.artifacts === true;
       for (const [id, item] of this.outbox) {
         const stopped = interruptedOnReconnect(item, this.contextRevision);
         if (stopped) { this.outbox.delete(id); this.emitFrame(stopped); }

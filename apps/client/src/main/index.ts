@@ -12,12 +12,14 @@ import { Settings } from './settings';
 import { parseTicket, type Ticket } from './ticket';
 
 import { WorkspaceController } from './workspaceIpc';
+import { registerArtifactIpc } from './artifact-ipc';
 import { registerFolderIpc } from './workspaceBinding';
 import { closeBrowserPreview, registerBrowserPreview } from './browserPreview';
 import type { Skill } from '../shared/types';
 
 let window: BrowserWindow | undefined;
 let workspace: WorkspaceController;
+let artifacts: ReturnType<typeof registerArtifactIpc> | undefined;
 let projectRevision = 0;
 function resetWorkspace() {
   projectRevision++;
@@ -177,11 +179,11 @@ function createWindow() {
   window.webContents.on('will-navigate', (e) => e.preventDefault());
   if (process.env.ELECTRON_RENDERER_URL) void window.loadURL(process.env.ELECTRON_RENDERER_URL);
   else void window.loadFile(join(__dirname, '../renderer/index.html'));
-  window.webContents.on('render-process-gone', resetWorkspace);
+  window.webContents.on('render-process-gone', () => { artifacts?.reset(); resetWorkspace(); });
   window.webContents.on('did-start-navigation', (_e, _url, inPage, main) => {
-    if (main && !inPage) resetWorkspace();
+    if (main && !inPage) { artifacts?.reset(); resetWorkspace(); }
   });
-  window.on('closed', () => { resetWorkspace(); window = undefined; });
+  window.on('closed', () => { artifacts?.reset(); resetWorkspace(); window = undefined; });
 }
 
 function setHost(next: HostControlState) {
@@ -227,13 +229,17 @@ function connect() {
   client = c;
   c.on('state', () => {
     if (client !== c) return;
+    artifacts?.refresh();
     if (c.state().status === 'disconnected' || c.state().policy?.host === false) resetWorkspace();
     pushState();
   });
   c.on('frame', (frame) => {
     if (c !== client) return;
     if (frame.kind === 'cf_policy' && c.state().policy?.host === false) setHost({ state: 'offline' });
-    if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject)) resetWorkspace();
+    if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject || frame.removedSession)) artifacts?.reset();
+    if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject)) {
+      resetWorkspace();
+    }
     if (frame.kind === 'cf_projects_changed' && typeof frame.folderProject === 'string' && typeof frame.folderRevision === 'number') {
       projectRevision++;
       workspace.folderChanged(c.ticket.id, frame.folderProject, frame.folderRevision);
@@ -250,6 +256,7 @@ function connect() {
 async function start() {
   workspace = new WorkspaceController(app.getPath('userData'), () => window, () => client?.ticket.id, app.getAppPath(), () => client?.ticket.origin);
   workspace.register();
+  artifacts = registerArtifactIpc(() => window, () => client);
   registerFolderIpc(workspace, () => window, () => client, () => { projectRevision++; });
   app.once('will-quit', registerBrowserPreview(() => window));
   keys = new KeyStore(app.getPath('userData'));
@@ -503,6 +510,7 @@ async function start() {
 
 // 退出前先请网关停止任务（最多等 1.5 秒），再真正退出
 app.on('before-quit', (event) => {
+  artifacts?.reset();
   resetWorkspace();
   if (quitting || !client) return;
   event.preventDefault();

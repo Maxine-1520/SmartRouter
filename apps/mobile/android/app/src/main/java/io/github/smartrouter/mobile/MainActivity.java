@@ -58,6 +58,7 @@ public class MainActivity extends Activity {
   }
 
   private WebView web;
+  private NativeBridge bridge;
   private ValueCallback<Uri[]> fileCallback;
   /** 正在拍的照片（相机写入这里） */
   private Uri photoUri;
@@ -90,14 +91,19 @@ public class MainActivity extends Activity {
     s.setAllowContentAccess(false);
     s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
     s.setTextZoom(100);
-    NativeBridge bridge = new NativeBridge(this, web);
+    bridge = new NativeBridge(this, web);
     web.addJavascriptInterface(bridge, "SRNative");
 
     web.setWebViewClient(new WebViewClient() {
+      @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+        bridge.artifacts.clear();
+      }
+
       @Override
       public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
         Uri url = req.getUrl();
         if (!HOST.equals(url.getHost())) return null;
+        if (("https://" + HOST + "/_sr_preview").equals(url.toString())) return bridge.artifacts.preview(req);
         String path = url.getPath() == null || url.getPath().equals("/") ? "/index.html" : url.getPath();
         if (path.contains("..")) return null;
         try {
@@ -117,6 +123,7 @@ public class MainActivity extends Activity {
       // 网页渲染进程崩溃或被系统回收：不让整个 App 跟着退出，记下原因并提示
       @Override
       public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+        bridge.artifacts.clear();
         Diag.error("网页渲染进程退出（" + (detail.didCrash() ? "崩溃" : "被系统回收") + "）");
         showDiag("网页渲染进程退出，请关闭 App 后重新打开", false);
         return true;
@@ -349,6 +356,7 @@ public class MainActivity extends Activity {
   @Override
   protected void onActivityResult(int requestCode, int resultCode, Intent data) {
     super.onActivityResult(requestCode, resultCode, data);
+    if (bridge != null && bridge.artifacts.picked(requestCode, resultCode, data)) return;
     if (requestCode == TAKE_PHOTO && fileCallback != null) {
       fileCallback.onReceiveValue(resultCode == RESULT_OK && photoUri != null ? new Uri[] { photoUri } : null);
       fileCallback = null;
@@ -382,6 +390,7 @@ public class MainActivity extends Activity {
 
   @Override
   protected void onDestroy() {
+    if (bridge != null) bridge.artifacts.clear();
     if (web != null) web.destroy();
     super.onDestroy();
   }

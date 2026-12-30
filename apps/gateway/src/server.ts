@@ -29,6 +29,7 @@ import { NativeModelList } from './native-models.js';
 import { CodexSkills } from './skills.js';
 import { NativeCodex } from './native-codex.js';
 import { inspectFile, managedRoot } from './project-files.js';
+import { Artifacts } from './artifacts.js';
 import { CodexSessions } from './codex-sessions.js';
 import { Ownership, NotFound, type CloudProject } from './ownership.js';
 import { AgyRuntime, type AgyOptions } from './agy.js';
@@ -252,7 +253,7 @@ function webHeaders(host: string, type: string): Record<string, string> {
   };
   if (type.startsWith('text/html')) {
     headers['content-security-policy'] =
-      `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' wss://${host}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
+      `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' wss://${host}; frame-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
   }
   return headers;
 }
@@ -265,6 +266,7 @@ export class Gateway {
   readonly hub: ChatHub;
   readonly schedules: ScheduledQueue;
   readonly folders: ProjectFolders;
+  readonly artifacts: Artifacts;
   readonly hostSsh: HostSsh;
   readonly tunnels: Tunnels;
   readonly usage: UsageIndex;
@@ -383,7 +385,7 @@ export class Gateway {
   }
 
   constructor(readonly config: GatewayConfig) {
-    this.state = new GatewayState(config.stateDir);
+    this.state = new GatewayState(config.stateDir, (id) => this.artifacts?.invalidate(id));
     this.skills = new CodexSkills(this.state, config.codexHome, config.codexBin);
     this.quota = new QuotaProbe({
       onUpdate: (view) => this.hub?.broadcast({ kind: 'cf_quota', quota: view }),
@@ -413,6 +415,7 @@ export class Gateway {
       const s = this.agy.get(sessionId);
       return s ? { path: s.projectPath, provider: 'agy' } : undefined;
     });
+    this.artifacts = new Artifacts(this);
     this.admission = new Admission(() => this.state.limits, config.memory ?? systemMemory);
     this.codexSessions = new CodexSessions({
       cloud: this.cloud, ownership: this.ownership, state: this.state, config, native: this.native,
@@ -494,6 +497,7 @@ export class Gateway {
   /** 这把 Key 的项目或对话列表有变化：告诉它在线的全部设备，电脑和手机的列表保持一致 */
   private listChanged(keyId: string, extra: { removedProject?: string; removedSession?: string; folderProject?: string; folderRevision?: number } = {}) {
     this.ownership.invalidate();
+    if (extra.removedProject || extra.removedSession) this.artifacts.invalidate(keyId);
     this.hub.notifyAll(keyId, { kind: 'cf_projects_changed', ...extra });
   }
 
@@ -638,7 +642,7 @@ export class Gateway {
 
     if (method === 'GET' && path === '/v1/me') {
       const snap = this.admission.snapshot();
-      return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), contextRevision: this.state.contextRevision, limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
+      return json(res, 200, { keyId: key.id, note: key.note, providers: providersOf(key), policy: policyOf(key), artifacts: true, contextRevision: this.state.contextRevision, limits: snap.limits, server: { active: snap.active, queued: snap.queued }, byProvider: snap.byProvider, mine: snap.perKey[key.id] ?? { active: 0, queued: 0 } });
     }
     if (method === 'GET' && path === '/v1/context') {
       const engine = url.searchParams.get('engine');
@@ -691,6 +695,15 @@ export class Gateway {
       return json(res, 200, result);
     }
     if (method === 'GET' && path === '/v1/projects') return json(res, 200, { projects: (await own.ownedProjects(key)).map(withLocal).map(withFolder) });
+    if (method === 'POST' && (m = path.match(/^\/v1\/projects\/([\w-]{1,2048})\/artifacts\/resolve$/))) {
+      res.setHeader('cache-control', 'private, no-store');
+      return json(res, 200, await this.artifacts.resolve(key, m[1]!, await readBody(req, 32 * 1024)));
+    }
+    if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]{1,2048})\/artifacts\/([a-f0-9]{32})\/(download|preview)$/))) {
+      if (req.headers.range !== undefined) throw new UpstreamError(416, '暂不支持分段传输，请重新下载', 'ARTIFACT_RANGE');
+      return this.artifacts.send(key, m[1]!, m[2]!, m[3] === 'preview' ? 'preview' : 'download',
+        req.headers['x-sr-artifact-project'], res);
+    }
     if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/files$/))) {
       if (!policyOf(key).files) throw new UpstreamError(403, '管理员尚未开启 VPS 文件浏览', 'FILES_DISABLED');
       if (this.readingFiles.size >= 8) throw new UpstreamError(429, '请稍后再试', 'FILES_BUSY');
@@ -1269,6 +1282,7 @@ export class Gateway {
   async start(): Promise<void> {
     const server = createHttpsServer({ requestTimeout: 60_000, headersTimeout: 15_000, keepAliveTimeout: 30_000 }, (req, res) => {
       this.route(req, res).catch((error) => {
+        if (res.destroyed) return;
         if (res.headersSent) return res.destroy();
         if (error instanceof ContextViolation) return json(res, error.status, { error: { code: error.code, message: error.message, effective: error.effective } });
         if (error instanceof NotFound || error instanceof UpstreamError) return fail(res, error.status, error.code, error.message);
@@ -1424,6 +1438,7 @@ export class Gateway {
     clearInterval(this.reconcileTimer);
     clearInterval(this.sweepTimer);
     clearInterval(this.renewTimer);
+    this.artifacts.close();
     this.schedules.stop();
     this.hub.closeAll();
     this.tunnels.closeAll();

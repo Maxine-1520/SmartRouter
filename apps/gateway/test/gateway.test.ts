@@ -2,7 +2,7 @@
  * 端到端：假 CloudCLI（HTTP + /ws）+ 真网关（自签证书）+ ws 客户端。
  * 验证 Key 鉴权、按 Key 隔离项目/会话、聊天转发过滤、排队与断线后补发。
  */
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer, type Server } from 'node:http';
 import { get as httpsGet } from 'node:https';
@@ -2682,5 +2682,292 @@ describe('managed contexts', () => {
     await gateway.schedules.runDue(Date.now() + 60_000);
     expect(gateway.schedules.list(a.id)).toMatchObject([{ id: task.id, status: 'failed', failureReason: expect.stringContaining('策略') }]);
     expect((await api(a.secret, 'DELETE', path + '/' + task.id)).status).toBe(200);
+  });
+});
+
+describe('artifact transfers', () => {
+  const policy = { host: false, files: true, native: true, codexWorkspaceOnly: false, artifactPreview: true, artifactDownload: true };
+  const absolute = (project: string, relative: string) => (process.platform === 'win32' ? '/' : '') + project.replaceAll('\\', '/') + '/' + relative;
+  const newProject = async (secret: string, name: string) =>
+    (await api(secret, 'POST', '/v1/projects', { name })).body.project as typeof projects[number];
+
+  async function setup(engine: 'native' | 'claude' | 'agy' = 'claude', patch: object = {}) {
+    const secret = newSecret();
+    const { id } = gateway.state.issue(digestOf(secret));
+    const update = (changes: object) => gateway.manage({ op: 'keys.update', id, policy: { ...policy, ...changes } });
+    await update(patch);
+    const { path, projectId } = await newProject(secret, '文件测试');
+    const route = engine === 'native' ? '/v1/codex/sessions' : '/v1/sessions';
+    const { sessionId } = (await api(secret, 'POST', route, { projectId, provider: engine === 'native' ? 'codex' : engine })).body;
+    expect(sessionId).toBeTruthy();
+    const prefix = '/v1/projects/' + projectId + '/artifacts/';
+    const resolve = (name: string, overrides: object = {}) =>
+      api(secret, 'POST', prefix + 'resolve', { sessionId, path: name, ...overrides });
+    const get = (fileId: string, action = 'download', headers: Record<string, string> = {}) =>
+      fetch(base + prefix + fileId + '/' + action, { headers: { authorization: 'Bearer ' + secret, ...headers } });
+    return { secret, id, update, path, projectId, sessionId, prefix, resolve, get };
+  }
+
+  it.each(['claude', 'native', 'agy'] as const)('serves UTF-8 names and raw bytes for %s via HTTPS only after authentication', async (engine) => {
+    const a = await setup(engine);
+    const name = '产物 50% (2).md';
+    const file = '内容 ' + '💡'.repeat(70_000);
+    writeFileSync(join(a.path, name), file);
+    expect((await api(a.secret, 'GET', '/v1/me')).body.artifacts).toBe(true);
+    const c = await client(a.secret, true);
+    try { expect((await c.next((f) => f.kind === 'cf_hello')).artifacts).toBe(true); }
+    finally { c.ws.close(); }
+    expect((await api(a.secret, 'GET', '/v1/projects/' + a.projectId + '/files?path=' + encodeURIComponent(name))).status).toBe(413);
+    for (const path of [name, absolute(a.path, name)]) {
+      const resolved = await a.resolve(path);
+      expect(resolved.status).toBe(200);
+      const info = resolved.body;
+      expect(info).toMatchObject({
+        name, kind: 'text', mime: 'text/markdown', size: Buffer.byteLength(file),
+        projectId: a.projectId, sourceProjectId: a.projectId, sourceProject: '文件测试',
+        crossProject: false, preview: true, download: true, canOpen: true,
+      });
+      expect(info.fileId).toMatch(/^[0-9a-f]{32}$/);
+      expect(JSON.stringify(info)).not.toContain(a.path);
+      expect(info.expiresAt - Date.now()).toBeGreaterThan(290_000);
+      for (const action of ['preview', 'download']) {
+        const res = await a.get(info.fileId, action, { 'Accept-Encoding': 'gzip' });
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-encoding')).toBeNull();
+        expect(res.headers.get('content-type')).toBe('application/octet-stream');
+        expect(res.headers.get('content-disposition')).toMatch(/^attachment; filename\*=UTF-8''/);
+        expect(res.headers.get('content-length')).toBe(String(info.size));
+        expect(res.headers.get('cache-control')).toContain('no-store');
+        expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(await res.text()).toBe(file);
+      }
+      expect((await fetch(base + a.prefix + info.fileId + '/download')).status).toBe(404);
+      expect((await a.get(info.fileId, 'download', { Range: 'bytes=1-' })).status).toBe(416);
+    }
+    writeFileSync(join(a.path, 'empty.txt'), '');
+    const bytes = await a.get((await a.resolve('empty.txt')).body.fileId);
+    expect(bytes.status).toBe(200);
+    expect((await bytes.arrayBuffer()).byteLength).toBe(0);
+  });
+
+  it('requires both explicit grants and size limits, preserving normal text browsing', async () => {
+    const a = await setup('native', { artifactDownload: false, artifactPreview: false });
+    for (const patch of [{ files: false }, { artifactDownload: false, artifactPreview: false, artifactCrossProject: true },
+      { nativeOnly: true, restrictReads: true, codexWorkspaceOnly: true, artifactCrossProject: true },
+      { artifactPreview: 'yes' }, ...[0, 1.5, 4 * 1024 ** 3 + 1, '10'].map((artifactMaxBytes) => ({ artifactMaxBytes }))]) {
+      expect(() => gateway.state.update(a.id, { policy: { ...policy, ...patch } })).toThrow();
+    }
+    writeFileSync(join(a.path, 'test.txt'), 'abc');
+    writeFileSync(join(a.path, 'test.pdf'), '<html>hello</html>');
+    expect((await a.resolve('test.txt')).status).toBe(403);
+    expect((await api(a.secret, 'GET', '/v1/projects/' + a.projectId + '/files?path=test.txt')).body.content).toBe('abc');
+    await a.update({ artifactDownload: false, nativeOnly: true, restrictReads: true, codexWorkspaceOnly: true });
+    const preview = (await a.resolve('test.txt')).body;
+    expect(preview).toMatchObject({ download: false, preview: true, canOpen: false });
+    expect(await (await a.get(preview.fileId, 'preview')).text()).toBe('abc');
+    expect((await a.get(preview.fileId)).status).toBe(403);
+    expect((await a.resolve('test.pdf')).status).toBe(415);
+    await a.update({ artifactPreview: false, artifactMaxBytes: 3 });
+    const download = (await a.resolve('test.txt')).body;
+    expect(download).toMatchObject({ download: true, preview: false, canOpen: true });
+    expect((await a.get(download.fileId, 'preview')).status).toBe(403);
+    expect((await a.resolve('test.pdf')).status).toBe(413);
+    await a.update({});
+    const binary = (await a.resolve('test.pdf')).body;
+    expect(binary).toMatchObject({ kind: 'binary', download: true, preview: false, canOpen: false });
+    expect((await a.get(binary.fileId, 'preview')).status).toBe(403);
+    expect(await (await a.get(binary.fileId)).text()).toBe('<html>hello</html>');
+  });
+
+  it('requires a known origin session, explicit target confirmation, and current ownership of both projects', async () => {
+    const a = await setup();
+    const b = await setup();
+    const p = await newProject(a.secret, '目标');
+    const name = 'results.csv';
+    const ref = absolute(p.path, name);
+    for (const root of [a.path, p.path, b.path]) writeFileSync(join(root, name), 'x,y');
+    expect((await a.resolve(ref)).status).toBe(403);
+    await a.update({ artifactCrossProject: true });
+    await b.update({ artifactCrossProject: true });
+    expect((await a.resolve(absolute(b.path, name))).status).toBe(404);
+    expect((await b.resolve(ref)).status).toBe(404);
+    expect((await a.resolve(ref, { sessionId: b.sessionId })).status).toBe(403);
+    const result = (await a.resolve(ref)).body;
+    expect(result).toMatchObject({ name, sourceProject: '目标', sourceProjectId: p.projectId, crossProject: true, kind: 'csv' });
+    const header = { 'X-SR-Artifact-Project': p.projectId };
+    const read = () => a.get(result.fileId, 'download', header);
+    expect((await a.get(result.fileId)).status).toBe(403);
+    expect((await a.get(result.fileId, 'preview', { 'X-SR-Artifact-Project': a.projectId })).status).toBe(403);
+    expect((await b.get(result.fileId, 'preview', header)).status).toBe(410);
+    expect((await api(b.secret, 'GET', a.prefix + result.fileId + '/download')).status).toBe(410);
+    expect(await (await read()).text()).toBe('x,y');
+    sessions.set(a.sessionId, p.path);
+    expect((await read()).status).toBe(403);
+    sessions.set(a.sessionId, a.path);
+    gateway.state.unassignProject(a.id, p.path);
+    gateway.state.assignProject(b.id, p.path);
+    expect((await read()).status).toBe(410);
+    expect((await a.resolve(ref)).status).toBe(404);
+    expect((await b.resolve(ref)).status).toBe(404); // 属于 A 的物理根目录不能借由转移变成 B 的根目录
+    gateway.state.unassignProject(b.id, p.path);
+    gateway.state.assignProject(a.id, p.path);
+    expect((await read()).status).toBe(410);
+  });
+
+  it('rejects path tricks, never decodes an escaped name twice, and checks links and sensitive files', async () => {
+    const a = await setup();
+    const name = 'public.txt';
+    writeFileSync(join(a.path, name), 'visible');
+    writeFileSync(join(a.path, '%2e%2e%2fpublic.txt'), 'literal');
+    const info = (await a.resolve('%2e%2e%2fpublic.txt')).body;
+    expect(await (await a.get(info.fileId)).text()).toBe('literal');
+    for (const path of ['../public.txt', '..', './public.txt', 'a//b', 'a\\public.txt', 'a\0b', '\ud800', '//x', 'C:/test',
+      'sandbox:public.txt', 'https://example.invalid/public.txt', 'sr-file:public.txt', 'x/y/', ' ', 'x\n']) {
+      expect((await a.resolve(path)).status, path).toBe(400);
+    }
+    expect((await a.resolve(name, { projectId: a.projectId })).status).toBe(400);
+    for (const path of ['.env', 'id_rsa', 'secret.txt', 'tokens.json', 'credentials.backup', 'private.pem', 'file.sqlite']) {
+      writeFileSync(join(a.path, path), 'value');
+      expect((await a.resolve(path)).status, path).toBe(404);
+    }
+    mkdirSync(join(a.path, 'dir'));
+    symlinkSync(a.path, join(a.path, 'junction'), 'junction');
+    linkSync(join(a.path, name), join(a.path, 'hard'));
+    try {
+      for (const path of ['/etc/passwd', 'junction/public.txt', 'hard', name, 'dir', '.ssh/config', absolute(a.path + '-other', name)]) {
+        expect((await a.resolve(path)).status, path).toBe(404);
+      }
+    } finally { unlinkSync(join(a.path, 'junction')); }
+  });
+
+  it('invalidates references on change, replacement, deletion, expiry, provider revocation and revoked Key reuse', async () => {
+    const a = await setup();
+    const name = 'memo.txt';
+    const file = join(a.path, name);
+    writeFileSync(file, 'before');
+    const getId = async () => (await a.resolve(name)).body.fileId;
+    const changed = await getId();
+    writeFileSync(file, 'after!');
+    expect((await a.get(changed)).status).toBe(409);
+    const replaced = await getId();
+    renameSync(file, file + '.old');
+    writeFileSync(file, 'after!');
+    expect((await a.get(replaced)).status).toBe(409);
+    const deleted = await getId();
+    unlinkSync(file);
+    expect((await a.get(deleted)).status).toBe(404);
+    writeFileSync(file, 'new');
+    const expired = await getId();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 301_000);
+    try { expect((await a.get(expired)).status).toBe(410); }
+    finally { clock.mockRestore(); }
+    const noProvider = await getId();
+    gateway.state.update(a.id, { providers: ['codex'] });
+    expect((await a.get(noProvider)).status).toBe(410);
+    expect((await a.resolve(name)).status).toBe(403);
+    gateway.state.update(a.id, { providers: ['claude'] });
+    const revoked = await getId();
+    gateway.state.update(a.id, { revoked: true });
+    expect((await a.get(revoked)).status).toBe(401);
+    gateway.state.update(a.id, { revoked: false });
+    expect((await a.get(revoked)).status).toBe(410);
+  });
+
+  it('returns byte-identical binary data after caller cancellation and rejects oversized preview-only files', async () => {
+    const a = await setup();
+    const name = 'binary.dat';
+    const file = join(a.path, name);
+    const bytes = Buffer.alloc(2 * 1024 ** 2 + 123);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 7) % 251;
+    writeFileSync(file, bytes);
+    try {
+      const info = (await a.resolve(name)).body;
+      expect(info).toMatchObject({ size: bytes.length, kind: 'binary', canOpen: false, preview: false });
+      for (let i = 0; i < 3; i++) {
+        const stopped = await a.get(info.fileId);
+        expect(stopped.status).toBe(200);
+        const reader = stopped.body!.getReader();
+        expect((await reader.read()).done).toBe(false);
+        await reader.cancel();
+      }
+      const retry = await a.get(info.fileId);
+      expect(retry.status).toBe(200);
+      expect(Buffer.from(await retry.arrayBuffer()).equals(bytes)).toBe(true);
+      await a.update({ artifactDownload: false });
+      truncateSync(file, 16 * 1024 ** 2 + 1);
+      const tooLarge = await a.resolve(name);
+      expect(tooLarge.status).toBe(413);
+      expect(tooLarge.body.error.code).toBe('ARTIFACT_TOO_LARGE');
+      await a.update({});
+      expect((await a.resolve(name)).body).toMatchObject({ size: 16 * 1024 ** 2 + 1, download: true, preview: false });
+    } finally { unlinkSync(file); }
+  });
+
+  it('stops pending resolution after access changes and reports unavailable metadata without upstream details', async () => {
+    const a = await setup();
+    writeFileSync(join(a.path, 'sample.txt'), 'value');
+    const original = gateway.ownership.allProjects.bind(gateway.ownership);
+    const projectsSpy = vi.spyOn(gateway.ownership, 'allProjects').mockRejectedValueOnce(new Error('private path info'))
+      .mockImplementationOnce(async () => {
+        const result = await original(0);
+        gateway.state.update(a.id, { policy: { ...policy, artifactDownload: false } });
+        gateway.state.update(a.id, { policy });
+        return result;
+      });
+    try {
+      const unavailable = await a.resolve('sample.txt');
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.body.error.code).toBe('ARTIFACT_UNAVAILABLE');
+      expect(JSON.stringify(unavailable.body)).not.toContain('private path info');
+      expect((await a.resolve('sample.txt')).status).toBe(403);
+      expect((await a.resolve('sample.txt')).status).toBe(200);
+    } finally { projectsSpy.mockRestore(); }
+  });
+
+  it('enforces stream concurrency, withholds the last block on mutation and aborts in-flight revocations', async () => {
+    const a = await setup();
+    const file = join(a.path, 'bulk.dat');
+    const payload = Buffer.alloc(512 * 1024 + 11, 7);
+    writeFileSync(file, payload);
+    const id = (await a.resolve('bulk.dat')).body.fileId;
+    let resume!: () => void;
+    const gate = new Promise<void>((done) => { resume = done; });
+    const original = gateway.ownership.allProjects.bind(gateway.ownership);
+    let checks = 0;
+    const hold = vi.spyOn(gateway.ownership, 'allProjects').mockImplementation(async () => {
+      if (++checks % 2 === 0) await gate;
+      return original(0);
+    });
+    try {
+      const first = await a.get(id);
+      expect(first.status).toBe(200);
+      const complete1 = first.arrayBuffer().then(() => true, () => false);
+      await vi.waitFor(() => expect(checks).toBe(2));
+      const second = await a.get(id);
+      expect(second.status).toBe(200);
+      const complete2 = second.arrayBuffer().then(() => true, () => false);
+      await vi.waitFor(() => expect(checks).toBe(4));
+      expect((await a.get(id)).status).toBe(429);
+      writeFileSync(file, Buffer.alloc(payload.length, 8));
+      resume();
+      expect(await Promise.all([complete1, complete2])).toEqual([false, false]);
+    } finally { resume(); hold.mockRestore(); }
+
+    const fresh = (await a.resolve('bulk.dat')).body.fileId;
+    checks = 0;
+    const beforeEnd = new Promise<void>((done) => { resume = done; });
+    const wait = vi.spyOn(gateway.ownership, 'allProjects').mockImplementation(async () => {
+      if (++checks === 2) await beforeEnd;
+      return original(0);
+    });
+    try {
+      const pending = await a.get(fresh);
+      expect(pending.status).toBe(200);
+      const complete = pending.arrayBuffer().then(() => true, () => false);
+      await vi.waitFor(() => expect(checks).toBe(2));
+      gateway.state.update(a.id, { policy: { ...policy, artifactDownload: false } });
+      expect(await complete).toBe(false);
+      expect((await a.get(fresh)).status).toBe(410);
+    } finally { resume(); wait.mockRestore(); }
   });
 });

@@ -147,6 +147,7 @@ describe('what an unauthenticated visitor sees', () => {
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('<title>SmartRouter</title>');
     expect(page.headers.get('content-security-policy')).toContain(`connect-src 'self' wss://127.0.0.1:${gateway.port}`);
+    expect(page.headers.get('content-security-policy')).toContain("frame-src blob:; frame-ancestors 'none';");
     expect(page.headers.get('cache-control')).toBe('no-cache');
     const script = await fetch(base + '/assets/index-abc.js');
     expect(await script.text()).toBe('console.log(1)');

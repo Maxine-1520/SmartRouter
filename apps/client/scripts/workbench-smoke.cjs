@@ -98,6 +98,7 @@ async function main() {
             'api:sessionProvider':'codex','api:models':[{value:'gpt-fixture',label:'Fixture',effort:{default:'high',values:[{value:'low'},{value:'high'},{value:'persistent'}]}}],
             'api:history':{messages:[{id:'reply',kind:'text',role:'assistant',content:${JSON.stringify(reply)},timestamp:'2026-01-01T00:00:00Z'}],total:1,hasMore:false,tokenUsage:{used:2300,total:128000}},'api:skills':[{name:'verify',id:'one',enabled:true,canToggle:true,description:'fixture'}],
           };
+          if (${process.argv.includes('--artifacts-only')}) require('./scripts/artifact-smoke.cjs').fixture(win,replies,project,__dirname,require('./src/main/artifact-ipc').registerArtifactIpc);
           globalThis.traces = {watch:[],unwatch:[],history:[]};
           for(const action of ['watch','unwatch']) ipcMain.on('chat:'+action,(_,id)=>globalThis.traces[action].push(id));
           for (const [channel,value] of Object.entries(replies)) ipcMain.handle(channel,(_,id) => {
@@ -402,6 +403,11 @@ async function main() {
       assert.equal((await sent()).length,2);
       console.log('PASS managed context bounds, active snapshot, partial and read-only grants, invalidation, rejected draft, Key and reset');
     };
+    if(process.argv.includes('--artifacts-only')) {
+      await require('./artifact-smoke.cjs').run(page, app);
+      assert.deepEqual(errors,[]);
+      return;
+    }
     if(process.argv.includes('--context-only')) {
       await page.locator('.session-row').first().waitFor();
       await contextTest();

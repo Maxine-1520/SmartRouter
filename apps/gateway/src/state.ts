@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { validArtifactPolicy, type ArtifactPolicy } from '../../../packages/core/src/artifacts.js';
 import { emptyContextPolicy, validateContextPolicy, type ContextPolicy } from '../../../packages/core/src/context-policy.js';
 
 export interface ProjectPrompt { before: string; after: string }
@@ -42,7 +43,7 @@ export interface KeyRecord {
 }
 
 /** 明确区分网关接口权限与 Linux 进程隔离。旧 Key 保持原行为，新增能力需手动开启。 */
-export interface KeyPolicy {
+export interface KeyPolicy extends ArtifactPolicy {
   codexWorkspaceOnly: boolean;
   host: boolean;
   files: boolean;
@@ -63,6 +64,10 @@ export function policyOf(key: Pick<KeyRecord, 'policy'>): KeyPolicy {
   if (key.policy?.nativeOnly || key.policy?.restrictReads) return {
     nativeOnly: true, host: false, native: true, codexWorkspaceOnly: true, files: key.policy.files === true,
     ...(key.policy.restrictReads ? { restrictReads: true } : key.policy.projectSkills ? { projectSkills: true } : {}),
+    ...(key.policy.artifactDownload !== undefined && { artifactDownload: key.policy.artifactDownload }),
+    ...(key.policy.artifactPreview !== undefined && { artifactPreview: key.policy.artifactPreview }),
+    ...(key.policy.artifactMaxBytes !== undefined && { artifactMaxBytes: key.policy.artifactMaxBytes }),
+    ...(!key.policy.restrictReads && key.policy.artifactCrossProject !== undefined && { artifactCrossProject: key.policy.artifactCrossProject }),
   };
   return { ...(key.policy ?? LEGACY_POLICY) };
 }
@@ -75,14 +80,19 @@ export function nativeFullAllowed(p: KeyPolicy): boolean {
 function parsePolicy(value: unknown): KeyPolicy {
   const fields = Object.keys(LEGACY_POLICY);
   if (value && typeof value === 'object') {
-    for (const k of ['nativeOnly', 'restrictReads', 'nativeFullAccess', 'projectSkills']) if (Object.hasOwn(value, k)) fields.push(k);
+    for (const k of ['nativeOnly', 'restrictReads', 'nativeFullAccess', 'projectSkills', 'artifactDownload', 'artifactPreview', 'artifactCrossProject']) {
+      if (Object.hasOwn(value, k)) fields.push(k);
+    }
   }
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      Object.keys(value).length !== fields.length ||
+      Object.keys(value).length !== fields.length + Number(Object.hasOwn(value, 'artifactMaxBytes')) ||
       fields.some((k) => typeof (value as Record<string, unknown>)[k] !== 'boolean')) {
     throw new Error('Key 策略需要完整的布尔选项');
   }
   const policy = value as KeyPolicy;
+  if (!validArtifactPolicy(policy) || (Object.hasOwn(policy, 'artifactMaxBytes') && policy.artifactMaxBytes === undefined)) {
+    throw new Error('成果传输需要开启 VPS 文件浏览；请检查跨项目权限、读取限制和单文件大小上限');
+  }
   if (policy.projectSkills && policy.restrictReads) throw new Error('限制读取时不能管理项目技能');
   if (policy.nativeFullAccess && !nativeFullAllowed(policy)) {
     throw new Error('原生完全放行要求开启原生 Codex，不得同时强制工作区、限制读取，或在仅原生模式下开启本机回连');
@@ -198,7 +208,7 @@ export class GatewayState {
   private readonly path: string;
   private data: StateFile;
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, private readonly accessChanged?: (keyId: string) => void) {
     this.path = join(stateDir, 'state.json');
     this.data = existsSync(this.path)
       ? (JSON.parse(readFileSync(this.path, 'utf8')) as StateFile)
@@ -322,6 +332,7 @@ export class GatewayState {
     }
     if (policy) key.policy = policy;
     if (patch.revoked !== undefined) key.revokedAt = patch.revoked ? (key.revokedAt ?? Date.now()) : null;
+    if (patch.revoked !== undefined || patch.providers !== undefined || policy) this.accessChanged?.(id);
     this.save();
     return { ...key };
   }
@@ -338,6 +349,7 @@ export class GatewayState {
   remove(id: string): void {
     const key = this.byId(id);
     if (!key.revokedAt) throw new Error('请先撤销再删除');
+    this.accessChanged?.(id);
     const data = { ...this.data, keys: this.data.keys.filter((k) => k.id !== id) };
     if (data.contextPolicy && Object.hasOwn(data.contextPolicy.keys, id)) {
       const policy = this.contextPolicy;
@@ -362,6 +374,7 @@ export class GatewayState {
   unassignProject(id: string, path: string): KeyRecord {
     const key = this.byId(id);
     if (!key.projects.includes(path)) return { ...key };
+    this.accessChanged?.(id);
     key.folderRevisions = { ...key.folderRevisions, [path]: this.folderRevision(id, path) + 1 };
     key.projects = key.projects.filter((p) => p !== path);
     if (key.folders) delete key.folders[path];

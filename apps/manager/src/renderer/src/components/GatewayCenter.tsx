@@ -25,6 +25,7 @@ import {
 } from 'antd';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { CloudProjectView, GatewayKeyView, GatewayLimits, GatewayStatusView, GatewayUsageView, KeyPatch, KeyPolicy, KeyProvider, KeyRuntime, ServerView, UsageTotals } from '@shared/types';
+import { ArtifactFields } from './ArtifactFields';
 import { ago } from '../format';
 import { LoadText } from './LoadText';
 import { ContextPolicyCard } from './ContextPolicyCard';
@@ -286,7 +287,7 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
             <Input.TextArea rows={8} maxLength={4000} showCount placeholder={'{{default}}\n请使用中文回复。'} value={guide?.text} onChange={ev=>guide && setGuide({...guide,text:ev.target.value})}/>
             <Button type="link" onClick={()=>guide && setGuide({...guide,text:''})}>恢复默认</Button>
           </Modal>
-          <Modal title={`Key 策略 · ${editing?.id ?? ''}`} open={!!editing} onCancel={() => setEditing(undefined)}
+          <Modal centered width={584} styles={{ body: { maxHeight: 'calc(100dvh - 160px)', overflowY: 'auto', paddingRight: 10 } }} title={`Key 策略 · ${editing?.id ?? ''}`} open={!!editing} onCancel={() => setEditing(undefined)}
             okText="保存策略" cancelText="取消" confirmLoading={busy}
             onOk={() => editing && void run(async () => {
               await api.gateway.updateKey(server.id, editing.id, { policy: editing.policy });
@@ -297,14 +298,15 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                 description="更改本机控制将断开该 Key 的连接。收紧权限前请先停止运行、取消已有定时消息，并单独核对 Claude 和 Antigravity 开关。" />
               <Checkbox checked={!!editing.policy.nativeOnly} onChange={(e) => setEditing({ id: editing.id,
                 policy: e.target.checked
-                  ? { nativeOnly: true, host: false, native: true, files: editing.policy.files, codexWorkspaceOnly: true }
+                  ? { ...editing.policy, nativeOnly: true, host: false, native: true, nativeFullAccess: undefined, codexWorkspaceOnly: true }
                   : { ...editing.policy, nativeOnly: false, restrictReads: undefined, nativeFullAccess: undefined, codexWorkspaceOnly: true },
               })}>仅限原生 Codex，隐藏兼容会话与服务器额度</Checkbox>
               {editing.policy.nativeOnly && <Alert type="info" showIcon
                 message="仅显示本 Key 创建的托管项目和原生对话。请另外确保已开通 Codex。"
                 description="切入时尝试停止该 Key 的运行和排队任务并断开连接。已有定时消息请提前取消。退出后按下方开关生效。" />}
               {editing.policy.nativeOnly && <Checkbox disabled={!!editing.policy.nativeFullAccess} checked={!!editing.policy.restrictReads}
-                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined, projectSkills: e.target.checked ? undefined : editing.policy.projectSkills } })}>
+                onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, restrictReads: e.target.checked || undefined, artifactCrossProject: e.target.checked ? undefined : editing.policy.artifactCrossProject,
+                  projectSkills: e.target.checked ? undefined : editing.policy.projectSkills } })}>
                 限制命令读取项目外文件（实验性）
               </Checkbox>}
               {editing.policy.restrictReads && <Alert type="info" showIcon message="仅请求项目和必要系统文件，禁用上传附件。"
@@ -316,7 +318,10 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                 ['native', '允许创建并运行原生 Codex 对话（预览）'],
               ] as const).map(([field, label]) => <Checkbox key={field} disabled={(editing.policy.nativeOnly && field !== 'files') || (field === 'codexWorkspaceOnly' && !!editing.policy.nativeFullAccess)} checked={editing.policy[field]}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, [field]: e.target.checked,
+                  ...(field === 'files' && !e.target.checked ? { artifactDownload: undefined, artifactPreview: undefined, artifactCrossProject: undefined } : {}),
                   ...(field === 'native' && !e.target.checked ? { nativeFullAccess: undefined } : {}) } })}>{label}</Checkbox>)}
+              <ArtifactFields supported={!!status.version && !olderVersion(status.version, '0.53.0')}
+                policy={editing.policy} update={policy => setEditing({ id: editing.id, policy })} />
               <Checkbox checked={!!editing.policy.projectSkills} disabled={!!editing.policy.restrictReads || !status.version || olderVersion(status.version, '0.49.0')}
                 onChange={(e) => setEditing({ id: editing.id, policy: { ...editing.policy, projectSkills: e.target.checked || undefined } })}>
                 允许管理 Codex 项目技能（可读取、新建和启停 VPS 项目内的技能）

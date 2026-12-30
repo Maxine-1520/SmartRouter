@@ -17,7 +17,7 @@ function fixture() {
     const win = new BrowserWindow({ show: false, width: 1180, height: 780,
       webPreferences: { offscreen: true, backgroundThrottling: false, contextIsolation: true, sandbox: true, nodeIntegration: false,
         preload: path.resolve(__dirname, '../preload/index.js') } });
-    const keys = ['Alice', 'Bob'].map((note, i) => ({ id: (i ? 'b' : 'a').repeat(16), note, projects: [] }));
+    const keys = ['Alice', 'Bob'].map((note, i) => ({ id: (i ? 'b' : 'a').repeat(16), note, projects: [], policy: { codexWorkspaceOnly: true, native: true, files: false, host: false } }));
     const fleet = ['managed', 'legacy'].map((id, i) => ({ id, index: i + 1, host: id + '.invalid', port: 22, username: 'fixture',
       ssh: { state: 'ready' }, network: { lossPercent: null, latencyMs: null, samples: 0 },
       facts: {}, resources: {}, quota: {}, codexQuota: {}, agyQuota: {}, egress: {}, gateway: {} }));
@@ -27,11 +27,19 @@ function fixture() {
     ], keys: {} } };
     ipcMain.handle('fleet:list', () => fleet);
     ipcMain.handle('app:info', () => ({ version: 'test' }));
-    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.51.0' : '0.52.0',
-      active: true, installed: true, cloudcli: true, bundledVersion: '0.52.0', keys }));
+    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.51.0' : '0.53.0',
+      active: true, installed: true, cloudcli: true, bundledVersion: '0.53.0', keys }));
     ipcMain.handle('gateway:usage', () => ({ days: 7, keys: [], unpricedModels: [], rate: 7, totals: {
       input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0, costUsd: 0, costCny: 0,
     } }));
+    ipcMain.handle('gateway:updateKey', (_, id, key, patch) => {
+      if (id !== 'managed') throw Error('旧网关不应写入');
+      const record = keys.find(k => k.id === key);
+      if (!record) throw Error('未找到 Key');
+      record.policy = patch.policy;
+      state.keyPolicy = patch.policy;
+      return record;
+    });
     ipcMain.handle('gateway:getContext', (_, id) => {
       state.reads.push(id);
       return state.policy;
@@ -156,6 +164,29 @@ async function main() {
     assert.equal(disabled.policy.enabled, false);
     assert.equal(disabled.policy.server.length, 1);
     assert.equal(disabled.policy.revision, 11);
+    await page.locator('button').filter({ hasText: /^策\s*略$/ }).first().click();
+    const files = page.getByRole('checkbox', { name: /允许只读浏览 VPS/ });
+    const download = page.getByRole('checkbox', { name: '允许下载' });
+    const previewFile = page.getByRole('checkbox', { name: '允许预览' });
+    const cross = page.getByRole('checkbox', { name: /同一 Key 跨项目/ });
+    assert.ok(await download.isDisabled());
+    await files.check();
+    await previewFile.check();
+    await cross.check();
+    await files.uncheck();
+    assert.equal(await previewFile.isChecked(), false);
+    assert.equal(await cross.isChecked(), false);
+    await files.check();
+    await download.check();
+    await previewFile.check();
+    await cross.check();
+    await field('成果单文件上限').fill('40');
+    await field('成果单文件上限').blur();
+    await button('保存策略').click();
+    await files.waitFor({ state: 'hidden' });
+    assert.deepEqual((await state()).keyPolicy, { native:true, host:false, files:true, codexWorkspaceOnly:true,
+      artifactDownload:true, artifactPreview:true, artifactCrossProject:true, artifactMaxBytes:40 * 1024 ** 2 });
+    console.log('PASS manager artifact permissions, revoked file access, cross project and max size');
     await text('#2 legacy.invalid').click();
     await page.getByText(/需要网关 0\.52\.0/).waitFor();
     assert.deepEqual((await state()).reads, ['managed', 'managed']);

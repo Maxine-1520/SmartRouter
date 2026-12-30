@@ -109,7 +109,8 @@ export interface GatewayKeyView {
 }
 
 export type KeyProvider = 'claude' | 'codex' | 'agy';
-export interface KeyPolicy {
+import type { ArtifactPolicy } from '../../../../packages/core/src/artifacts';
+export interface KeyPolicy extends ArtifactPolicy {
   codexWorkspaceOnly: boolean;
   host: boolean;
   files: boolean;

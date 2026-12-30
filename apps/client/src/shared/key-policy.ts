@@ -1,3 +1,4 @@
+import { validArtifactPolicy } from './artifacts';
 import type { Frame, KeyPolicy, SendOptions } from './types';
 
 /** 只接受完整策略，不能把缺失或类型不明的限制当成“允许”。 */
@@ -11,7 +12,7 @@ export function validKeyPolicy(input: unknown): input is KeyPolicy {
     (!p.nativeFullAccess || (p.native && !p.codexWorkspaceOnly && !p.restrictReads)) &&
     (!p.nativeOnly || (p.native && (p.codexWorkspaceOnly || !!p.nativeFullAccess) && !p.host)) &&
     (p.restrictReads === undefined || typeof p.restrictReads === 'boolean') &&
-    (!p.restrictReads || !!p.nativeOnly);
+    (!p.restrictReads || !!p.nativeOnly) && validArtifactPolicy(p as KeyPolicy);
 }
 
 export function canUseNativeFull(policy: KeyPolicy | undefined) {

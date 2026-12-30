@@ -1,6 +1,6 @@
 # 在 SmartRouter 中使用 Codex 研究工作台
 
-研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[工作台集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.9.1`，网关为 `0.52.0`，VS Code 扩展为 `0.4.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
+研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[工作台集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.9.1`，网关为 `0.53.0`，VS Code 扩展为 `0.4.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
 
 ## 先选执行位置
 
@@ -15,7 +15,7 @@
 
 ## 从测试实例开始
 
-1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。确认管理端显示网关 `0.52.0`。VS Code 要求网关提供 Key 策略。
+1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。确认管理端显示网关 `0.53.0`。VS Code 要求网关提供 Key 策略。
 2. 核对 CloudCLI 和 Codex。部署脚本 `vps/agent/agent.py` 固定 CloudCLI 1.37.7，其随附的 Codex 可以单独更新。网关默认查找 `/opt/safe-code/cloudcli/node_modules/@openai/codex/bin/codex.js`，与服务器 PATH 上的其他版本可能不同。用维护模块检查 Codex 版本、模型和当前工作账户的登录状态。离线协议测试使用 0.179.0。版本变化后请再次测试。
 3. 在“全体网关管理”中签发**测试 Key**，在“可用”里开通 Codex，打开“策略”。建议先勾选“仅限原生 Codex”，需要看文件时再启用只读浏览。保留默认工作区限制，关闭 SSH 和提权审批，暂不开启原生完全放行。自己的日常兼容 Key 可以继续使用原设置。
 4. 在 VS Code 扩展菜单选择“从 VSIX 安装”，打开 `apps/vscode/release/smartrouter-workbench.vsix`。在可信工作区打开 SmartRouter 活动栏，点击插头，输入管理端签发的 `cf2.` Key。也可使用本分支的 Windows 客户端。iPhone 网页由新版网关内嵌。Android 原生应用须从同一分支重新打包。
@@ -40,6 +40,18 @@
 - 终端从已确认目录启动，继承 Windows 当前用户权限，可以操作项目以外的内容。终端命令由使用者自行核对。
 - 预览用于本机运行的网站。先启动本机开发服务，打开预览并输入本地地址。选点后将反馈加入草稿，复核后发送。
 - Codex 项目技能由管理员在 Key 策略中开启。技能保存在 VPS 托管项目的 `.agents/skills` 下。导入只生成可检查的文本草稿。启停会修改服务器工作账户的 Codex 技能配置。仅为可信项目授权。启用了限制读取的 Key 无此入口。
+
+<a id="artifacts"></a>
+
+## 从对话获取文件（网关 0.53 起）
+
+1. 在目标 Key 的“策略”里先开启 VPS 项目文本浏览，再在“对话文件成果”选择“允许下载”或“允许预览”。按需设置单文件上限。默认 256 MiB，管理端可选 1 至 4096 MiB。预览还受 16 MiB 上限约束。预览会传出实际内容，无法防止使用者保留副本。
+2. 在原生或兼容会话中让模型把成果写入当前 VPS 托管项目，例如“把结果保存到 output/实验结果.xlsx，回复链接 `[实验结果](./output/实验结果.xlsx)`”。也可用 `[实验结果](sr-file:output/实验结果.xlsx)`。含空格或标点的文件名建议用完整 Markdown 链接。正文里的 `sandbox:/…/报告.pdf` 及 `:codex-file-citation{path="/…/报告.pdf" purpose="output"}` 同样可以点击。代码块和行内代码保留原文。
+3. 点击文件，核对名称、项目、类型和大小。跨项目要管理员另行开启，且两个项目必须属于同一 Key。用户勾选确认后才能读取。限制读取的 Key 只允许当前项目。链接只指示位置，模型供应商私有沙箱内的文件须先落到网关可访问的项目。
+4. Windows 可下载到系统下载目录或另存，默认重名自动编号。下载完成后可打开目录、复制路径，受支持的文档可确认后用本机应用打开。PDF、常见图片、文本及 CSV 可在隔离窗口预览。脚本、HTML、压缩包和类型不确定的文件不提供直接打开。确认来源可信后再处理下载内容。
+5. Android 使用[系统文档选择器](https://developer.android.com/training/data-storage/shared/documents)保存，支持系统分享和 PDF 分页预览。网页按浏览器能力提供下载、另存为或分享，大文件受设备暂存空间限制。保存和分享交给系统后请核对结果。
+
+传输只经现有 HTTPS 网关，无需 FTP 或本机 SSH。文件 ID 只在原 Key、会话、项目和文件版本内有效，五分钟内开始读取。每把 Key 最多同时传输两份，网关合计四份。修改、删除、断线或撤权可中断传输，失败后用“重新获取”核对最新文件，不支持断点续传。网关无法收回已保存或分享的副本。文件浏览原有的 256 KiB 文本上限不变。
 
 ## 管理上下文（网关 0.52 起）
 
@@ -162,6 +174,9 @@ flowchart LR
 | `codexWorkspaceOnly` | 关 | 强制兼容 Codex 请求 `acceptEdits`，原生 Codex 使用 `never` 审批策略。不会为 Claude、Antigravity 提供同等限制 |
 | `host` | 开 | 允许桌面端登记 SSH 主机。关闭后停止网关回连，既有记录里的目录名和曾授权的主机配置仍可能存在 |
 | `files` | 关 | 允许只读浏览受管 VPS 项目文本，接收原生轮次的临时差异 |
+| `artifactDownload` / `artifactPreview` | 关 | 分别允许下载与预览成果。两者均需 `files` |
+| `artifactCrossProject` | 关 | 允许从同一 Key 下其他项目获取成果。需先开放下载或预览，不能与 `restrictReads` 同用 |
+| `artifactMaxBytes` | 256 MiB | 单文件字节上限，最高 4 GiB。预览最多 16 MiB |
 | `native` | 关 | 允许新建和运行原生 Codex。关闭会中断原生执行，不清空已保存历史 |
 | `nativeOnly` | 关 | 只开放该 Key 下的托管项目和原生会话。要求 `native=true`、`host=false`，默认强制工作区。管理员明确授权原生完全放行后，仍可保持仅原生。关闭兼容会话入口和网关共享额度展示，保留单独的文件开关。仍需开通 Codex 提供方 |
 | `nativeFullAccess` | 关 | 允许此 Key 对原生会话显式申请完全放行。要求 `native=true`、`codexWorkspaceOnly=false`、未启用限制读取 |
@@ -207,6 +222,10 @@ pnpm -r --workspace-concurrency=1 test
 pnpm --filter smartrouter-workbench package
 pnpm build:manager
 pnpm build:client
+pnpm --filter @claudefans/client test:workbench
+pnpm --filter @claudefans/client test:preview
+pnpm --filter @claudefans/client test:artifacts
+pnpm --filter @claudefans/mobile test:artifacts
 pnpm --filter @claudefans/mobile build:web
 ```
 

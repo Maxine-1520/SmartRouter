@@ -1,5 +1,6 @@
 /** 客户端主进程与界面之间的数据结构。秘密（Key 本身）永不进入界面。 */
 
+import type { ArtifactClient, ArtifactPolicy } from './artifacts';
 import type { ContextEngine, EffectiveContext } from '../../../../packages/core/src/context-policy';
 export type { ContextEngine, EffectiveContext };
 export interface RunContext {
@@ -28,7 +29,7 @@ export interface HostControlState {
   alias?: string;
 }
 
-export interface KeyPolicy {
+export interface KeyPolicy extends ArtifactPolicy {
   codexWorkspaceOnly: boolean;
   host: boolean;
   files: boolean;
@@ -46,6 +47,7 @@ export interface ConnState {
   /** 已选票据的网关，用于分隔不同服务器上同名 Key 的内存状态。 */
   origin?: string;
   nativeControls?: boolean;
+  artifacts?: boolean;
   contextRevision?: number;
   policy?: KeyPolicy;
   status: ConnStatus;
@@ -145,6 +147,7 @@ export interface ModelOption {
 }
 
 export interface Me {
+  artifacts?: boolean;
   contextRevision?: number;
   policy?: KeyPolicy;
   keyId: string;
@@ -314,6 +317,7 @@ export interface PermissionAnswer {
 }
 
 export interface ClientApi {
+  artifacts?: ArtifactClient;
   /** 运行在哪：电脑客户端（Electron）或手机客户端（安卓 WebView） */
   platform: 'desktop' | 'mobile';
   /** 安卓：后台运行是否已放行（不受电池优化限制）、请用户放行、打开本应用的系统设置。其他平台没有 */

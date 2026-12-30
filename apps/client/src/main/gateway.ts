@@ -59,6 +59,7 @@ export class GatewayClient extends EventEmitter {
   private hostPort: number | undefined;
   private hostHello: unknown;
   private nativeControls = false;
+  private artifacts = false;
   private contextRevision?: number;
   private readonly permissions = new ConnectionPolicy();
   /** 回连数据流：编号（32 位十六进制）→ 本机 sshd 连接 */
@@ -82,7 +83,7 @@ export class GatewayClient extends EventEmitter {
   }
 
   state(): ConnState {
-    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, contextRevision: this.contextRevision, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
+    return { status: this.status, keyId: this.ticket.id, origin: this.ticket.origin, nativeControls: this.nativeControls, artifacts: this.artifacts, contextRevision: this.contextRevision, policy: this.permissions.current, error: this.lastError, attempts: this.attempts, outbox: this.outbox.size };
   }
 
   private setStatus(status: ConnState['status'], error?: string) {
@@ -154,6 +155,44 @@ export class GatewayClient extends EventEmitter {
       req.on('error', reject);
       req.end(payload);
     });
+  }
+
+  /** 二进制成果走同一 TLS 代理。只接受已核验的元数据，绝不跟随重定向、自动重试或缓冲完整响应。 */
+  async artifactBytes(info: import('../shared/artifacts').ArtifactInfo, preview: boolean, signal: AbortSignal) {
+    const project = encodeURIComponent(info.projectId), file = encodeURIComponent(info.fileId);
+    const url = this.ticket.origin + '/v1/projects/' + project + '/artifacts/' + file + (preview ? '/preview' : '/download');
+    const response = await new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
+      const request = httpsRequest(url, {
+        method: 'GET', agent: this.agent, timeout: 45000, signal, headers: {
+          authorization: 'Bearer ' + this.ticket.secret, 'accept-encoding': 'identity',
+          ...(info.crossProject && { 'x-sr-artifact-project': info.sourceProjectId }),
+        },
+      }, resolve);
+      request.on('timeout', () => request.destroy(new Error('文件传输超时，请重试')));
+      request.on('error', reject);
+      request.end();
+    });
+    if (response.statusCode !== 200) {
+      const parts: Buffer[] = [];
+      let length = 0;
+      for await (const part of response) {
+        length += part.length;
+        if (length > 8192) break;
+        parts.push(part);
+      }
+      let message = '无法获取文件，请核对项目权限和文件版本';
+      try {
+        const details = JSON.parse(Buffer.concat(parts).toString('utf8'))?.error;
+        if (typeof details?.message === 'string') message = details.message.slice(0, 300);
+      } catch { /* 网关以外的错误页不进入界面 */ }
+      throw new GatewayHttpError(response.statusCode ?? 0, message);
+    }
+    if (response.headers['content-length'] !== String(info.size) ||
+        !['identity', undefined].includes(response.headers['content-encoding'])) {
+      response.destroy();
+      throw Error('文件长度或编码已变化，请重新获取');
+    }
+    return response;
   }
 
   /** 上传原始字节（附件）。不自动重试，失败由用户重新上传。 */
@@ -375,6 +414,7 @@ export class GatewayClient extends EventEmitter {
     }
     if (frame.kind === 'cf_hello') {
       this.nativeControls = frame.nativeControls === true;
+      this.artifacts = frame.artifacts === true;
       for (const [id, item] of this.outbox) {
         const stopped = interruptedOnReconnect(item.frame, this.contextRevision);
         if (stopped) { this.outbox.delete(id); this.emit('frame', stopped); }

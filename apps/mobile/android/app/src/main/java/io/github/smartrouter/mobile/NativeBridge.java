@@ -1,5 +1,6 @@
 package io.github.smartrouter.mobile;
 
+import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -33,22 +34,28 @@ import org.json.JSONObject;
  */
 final class NativeBridge {
   private final Context context;
+  final ArtifactTransfers artifacts;
   private final WebView web;
   private final SecureStore store;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final Map<String, WebSocket> sockets = new ConcurrentHashMap<>();
 
-  NativeBridge(Context context, WebView web) {
+  NativeBridge(Activity context, WebView web) {
     this.context = context;
     this.web = web;
     this.store = new SecureStore(context);
+    artifacts = new ArtifactTransfers(context, this);
   }
 
   private void js(String script) {
     main.post(() -> web.evaluateJavascript(script, null));
   }
 
-  private void resolve(String id, boolean ok, String payload) {
+  void progress(String id, long received) {
+    js("window.__srNative&&window.__srNative.progress(" + JSONObject.quote(id) + "," + received + ")");
+  }
+
+  void resolve(String id, boolean ok, String payload) {
     js("window.__srNative&&window.__srNative.resolve(" + JSONObject.quote(id) + "," + ok + "," + JSONObject.quote(payload) + ")");
   }
 
@@ -88,6 +95,19 @@ final class NativeBridge {
       Diag.inflightOp = op;
       Diag.inflightSince = android.os.SystemClock.elapsedRealtime();
       switch (op) {
+        case "artifactStart":
+          try { artifacts.start(a); }
+          catch (Exception e) { return reply(false, null, "文件传输参数无效或无法建立受信连接"); }
+          return reply(true, null, null);
+        case "artifactCancel":
+          artifacts.cancel(a.getString("transferId"));
+          return reply(true, null, null);
+        case "artifactRelease":
+          artifacts.release(a.getString("transferId"));
+          return reply(true, null, null);
+        case "artifactReset":
+          artifacts.clear();
+          return reply(true, null, null);
         case "secureGet":
           return reply(true, store.get(a.getString("name")), null);
         case "secureSet":
@@ -171,12 +191,13 @@ final class NativeBridge {
           return null;
       }
     } catch (Exception e) {
-      Diag.error("备用通道出错：" + e);
+      // JSON 解析异常可能带原始请求，不能把凭据写入诊断。
+      Diag.error("备用通道出错：" + e.getClass().getSimpleName());
       return null;
     }
   }
 
-  private static Request.Builder authed(JSONObject a, String path) throws Exception {
+  static Request.Builder authed(JSONObject a, String path) throws Exception {
     String origin = a.getString("origin");
     if (!origin.startsWith("https://")) throw new IllegalArgumentException("网关地址必须是 https");
     return new Request.Builder()
@@ -200,8 +221,10 @@ final class NativeBridge {
       } else if (!method.equals("GET") && !method.equals("DELETE")) {
         body = RequestBody.create(new byte[0], null);
       }
-      Request req = authed(a, a.getString("path")).method(method, body).build();
-      Call call = PinnedClient.http().newCall(req);
+      String path = a.getString("path");
+      Request.Builder builder = authed(a, path).method(method, body);
+      if (path.endsWith("/artifacts/resolve")) builder.header("Accept-Encoding", "identity");
+      Call call = PinnedClient.http().newCall(builder.build());
       call.timeout().timeout(a.optLong("timeoutMs", 20000), TimeUnit.MILLISECONDS);
       call.enqueue(new Callback() {
         @Override public void onFailure(Call c, IOException e) {

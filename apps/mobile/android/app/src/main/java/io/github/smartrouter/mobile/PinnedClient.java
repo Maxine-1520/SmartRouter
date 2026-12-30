@@ -54,6 +54,8 @@ final class PinnedClient {
           .socketFactory(new RacingSocketFactory())
           .sslSocketFactory(RacingSocketFactory.unwrapping(ctx.getSocketFactory()), trust)
           .connectTimeout(15, TimeUnit.SECONDS)
+          .followRedirects(false)
+          .followSslRedirects(false)
           .retryOnConnectionFailure(false);
       if (longLived) {
         // 长连接：不设读超时（由界面层的心跳判断死连接），系统层每 20 秒 ping 一次

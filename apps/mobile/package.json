@@ -8,6 +8,8 @@
   "type": "module",
   "scripts": {
     "build:web": "vite build",
+    "test:artifact-io": "node scripts/test-artifact-io.mjs",
+    "test:artifacts": "pnpm --filter @claudefans/client exec vitest run --root ../mobile/test --globals",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "apk": "node scripts/build-apk.mjs",
     "apk:research": "node scripts/build-apk.mjs --research",

@@ -6,6 +6,7 @@ import markdownit from 'markdown-it';
 import texmath from 'markdown-it-texmath';
 import { diagrams } from './flowchart';
 import { useEffect, memo, useCallback, useMemo, useRef } from 'react';
+import { artifactLinks } from './artifactLinks';
 import { splitStreamText } from './streamText';
 
 // html:false —— 模型输出里的 HTML 一律按文本显示，不会被执行。
@@ -26,6 +27,7 @@ const md = markdownit({
   },
 });
 
+md.use(artifactLinks);
 md.use(texmath, {
   engine: katex,
   delimiters: ['dollars', 'brackets'],
@@ -82,19 +84,20 @@ function remember(content: string, html: string): void {
   }
 }
 
-export function renderRich(content: string): string {
-  const cached = htmlCache.get(content);
+export function renderRich(content: string, partial = false): string {
+  const key = (partial ? 'partial:' : 'final:') + content;
+  const cached = htmlCache.get(key);
   if (cached) return cached;
   const rendered = md
-    .render(preprocess(content))
+    .render(preprocess(content), { partial })
     .replace(/<pre>(<code(?: class="[^"]*")?>)/g, (_m, codeTag: string) => '<div class="code-block-wrapper"><button type="button" class="code-copy-btn">复制</button><pre>' + codeTag)
     .replace(/<\/pre>/g, '</pre></div>');
-  remember(content, rendered);
+  remember(key, rendered);
   return rendered;
 }
 
-function MessageContentImpl({ content, copyable = false, className }: { content: string; copyable?: boolean; className?: string }) {
-  const html = renderRich(content);
+function MessageContentImpl({ content, copyable = false, className, partial }: { content: string; copyable?: boolean; className?: string; partial?: boolean }) {
+  const html = renderRich(content, partial);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(()=>{if(ref.current) diagrams(ref.current)},[html]);
   const onClick = useCallback((e: React.MouseEvent) => {
@@ -128,8 +131,8 @@ function StreamingMarkdownImpl({ text }: { text: string }) {
           <div className="msg-md">
             <pre className="stream-tail-code">{tail}</pre>
           </div>
-        ) : tail.length <= TAIL_MARKDOWN_LIMIT ? (
-          <MessageContent content={tail} />
+        ) : tail.length <= TAIL_MARKDOWN_LIMIT || tail.length <= 32000 && /sandbox:|:codex-file-citation\{|sr-file:|\]\(\.\//.test(tail) ? (
+          <MessageContent content={tail} partial />
         ) : (
           <div className="stream-tail">{tail}</div>
         ))}

@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, opendir, realpath, type FileHandle } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { UpstreamError } from './cloudcli.js';
@@ -6,7 +6,7 @@ import { managedProjectPath, NotFound } from './ownership.js';
 
 const LIMIT = 256 * 1024;
 const MAX_ENTRIES = 500;
-const hidden = /^(?:node_modules|__pycache__|venv|secrets?|credentials?|id_(?:rsa|dsa|ed25519|ecdsa)|auth\.json|kubeconfig)(?:[.-]|$)|\.(?:p12|pfx|jks|pem|key|crt|keystore|kdbx|sqlite3?|db)$/i;
+const hidden = /^(?:node_modules|__pycache__|venv|secrets?|credentials?|passwords?|tokens?|access[_-]?tokens?|api[_-]?keys?|private[_-]?keys?|authorized_keys|known_hosts|id_(?:rsa|dsa|ed25519|ecdsa)|auth\.json|kubeconfig)(?:[.-]|$)|\.(?:p12|pfx|jks|pem|key|crt|der|ppk|keychain|keystore|kdbx|sqlite3?|db)$/i;
 const visible = (part: string) => part.length > 0 && part.length <= 220 && part.trim() === part &&
   !/^[.]|[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]|[.]$/u.test(part) && !hidden.test(part);
 const missing = () => new NotFound('项目文件');
@@ -33,8 +33,16 @@ export async function managedRoot(workRoot: string, keyId: string, project: stri
 const linux = process.platform === 'linux';
 const viaFd = (handle: FileHandle) => '/proc/self/fd/' + handle.fd;
 
-/** 逐级打开，Linux 上通过已打开的父目录定位子项，禁止跟随软链接。只读、限制深度和总读取量。 */
-export async function inspectFile(workRoot: string, keyId: string, project: string, relative: string) {
+type UseFile<T> = (handle: FileHandle, stat: BigIntStats) => Promise<T>;
+
+/**
+ * 文本浏览和成果下载共用同一套文件句柄检查。回调结束前保持句柄打开，不允许调用者按路径再次打开。
+ * Linux 上相对已打开的父目录逐段定位子项，拒绝链接、特殊文件和多硬链接。
+ */
+export async function withProjectFile<T>(
+  workRoot: string, keyId: string, project: string, relative: string,
+  useFile: UseFile<T>, listDirectory?: (path: string) => Promise<T>,
+): Promise<T> {
   const parts = relative ? relative.split('/') : [];
   if (parts.length > 24 || relative.length > 1600 || !parts.every(visible)) throw missing();
   const root = await managedRoot(workRoot, keyId, project);
@@ -49,7 +57,7 @@ export async function inspectFile(workRoot: string, keyId: string, project: stri
     for (const [i, name] of segments.entries()) {
       full = join(full, name);
       const file = linux ? join(viaFd(parent!), name) : full;
-      const stat = await lstat(file);
+      const stat = await lstat(file, { bigint: true });
       if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()) ||
           (i < segments.length - 1 && !stat.isDirectory())) throw missing();
       if (!linux && await realpath(full) !== full) throw missing();
@@ -59,42 +67,57 @@ export async function inspectFile(workRoot: string, keyId: string, project: stri
         const prior: FileHandle | undefined = parent;
         parent = handle;
         await prior?.close();
-        const now = await handle.stat();
+        const now = await handle.stat({ bigint: true });
         if (stat.dev !== now.dev || stat.ino !== now.ino || (linux && await realpath(viaFd(handle)) !== full)) throw missing();
         if (now.isFile()) {
-          if (now.nlink !== 1) throw missing();
-          if (now.size > LIMIT) throw tooLarge();
-          const buffer = Buffer.allocUnsafe(LIMIT + 1);
-          let len = 0;
-          while (len <= LIMIT) {
-            const { bytesRead } = await handle.read(buffer, len, buffer.length - len);
-            if (bytesRead === 0) break;
-            len += bytesRead;
-          }
-          if (len > LIMIT) throw tooLarge();
-          const data = buffer.subarray(0, len);
-          if (data.includes(0)) throw binary();
-          try {
-            return { type: 'file' as const, content: new TextDecoder('utf-8', { fatal: true }).decode(data) };
-          } catch { throw binary(); }
+          if (i !== segments.length - 1 || now.nlink !== 1n) throw missing();
+          return await useFile(handle, now);
         }
         if (!now.isDirectory()) throw missing();
       }
     }
-    const entries: { name: string; directory: boolean }[] = [];
-    let truncated = false;
-    const dir = await opendir(linux ? viaFd(parent!) : full);
-    let scanned = 0;
-    for await (const entry of dir) {
-      if (++scanned > 4000 || entries.length === MAX_ENTRIES) { truncated = true; break; }
-      if (visible(entry.name) && !entry.isSymbolicLink() && (entry.isFile() || entry.isDirectory())) {
-        entries.push({ name: entry.name, directory: entry.isDirectory() });
-      }
-    }
-    entries.sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, 'zh'));
-    return { type: 'directory' as const, entries, truncated };
+    if (!listDirectory) throw missing();
+    return await listDirectory(linux ? viaFd(parent!) : full);
   } catch (error) {
     if (error instanceof UpstreamError) throw error;
     throw missing();
   } finally { await parent?.close().catch(() => undefined); }
+}
+
+async function textFile(handle: FileHandle, now: BigIntStats) {
+  if (now.size > BigInt(LIMIT)) throw tooLarge();
+  const buffer = Buffer.allocUnsafe(LIMIT + 1);
+  let len = 0;
+  while (len <= LIMIT) {
+    const { bytesRead } = await handle.read(buffer, len, buffer.length - len);
+    if (bytesRead === 0) break;
+    len += bytesRead;
+  }
+  if (len > LIMIT) throw tooLarge();
+  const data = buffer.subarray(0, len);
+  if (data.includes(0)) throw binary();
+  try {
+    return { type: 'file' as const, content: new TextDecoder('utf-8', { fatal: true }).decode(data) };
+  } catch { throw binary(); }
+}
+
+async function directory(path: string) {
+  const entries: { name: string; directory: boolean }[] = [];
+  let truncated = false;
+  const dir = await opendir(path);
+  let scanned = 0;
+  for await (const entry of dir) {
+    if (++scanned > 4000 || entries.length === MAX_ENTRIES) { truncated = true; break; }
+    if (visible(entry.name) && !entry.isSymbolicLink() && (entry.isFile() || entry.isDirectory())) {
+      entries.push({ name: entry.name, directory: entry.isDirectory() });
+    }
+  }
+  entries.sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, 'zh'));
+  return { type: 'directory' as const, entries, truncated };
+}
+
+/** 保持原有单文件 256 KiB、UTF-8 文本浏览契约。 */
+export async function inspectFile(workRoot: string, keyId: string, project: string, relative: string) {
+  type Result = Awaited<ReturnType<typeof textFile | typeof directory>>;
+  return withProjectFile<Result>(workRoot, keyId, project, relative, textFile, directory);
 }

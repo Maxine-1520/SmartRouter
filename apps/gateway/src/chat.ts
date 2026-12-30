@@ -647,7 +647,7 @@ class Bridge implements TunnelPeer {
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {
-      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), contextRevision: ctx.state.contextRevision });
+      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision });
       this.upstreamReady();
       return;
     }
@@ -672,7 +672,7 @@ class Bridge implements TunnelPeer {
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), contextRevision: ctx.state.contextRevision, host });
+    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: this.key.id, limits: ctx.state.limits, policy: policyOf(this.key), artifacts: true, contextRevision: ctx.state.contextRevision, host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();

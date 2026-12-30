@@ -3,6 +3,8 @@
  * 原生层负责：只信任 Let's Encrypt 根证书、并核对网关 IP 的 HTTPS 与 WebSocket（OkHttp）、Android Keystore 加密保存 Key、剪贴板。
  * 异步调用用编号对应：原生层完成后调用 window.__srNative.resolve / ws 回到这里。
  */
+import type { ArtifactPlatform } from './artifacts';
+
 interface NativeInterface {
   call(json: string): string;
   request(id: string, json: string): void;
@@ -19,6 +21,7 @@ declare global {
     SRNative?: NativeInterface;
     __srNative?: {
       resolve(id: string, ok: boolean, payload: string): void;
+      progress(id: string, received: number): void;
       ws(id: string, type: string, data: string): void;
     };
   }
@@ -67,6 +70,7 @@ export interface NativeSocketHandlers {
 }
 
 window.__srNative = {
+  progress(id, received) { artifactProgress.get(id)?.(received); },
   resolve(id, ok, payload) {
     const p = pending.get(id);
     if (!p) return;
@@ -165,6 +169,52 @@ export function request(t: Endpoint, req: { method: string; path: string; body?:
     invoke('request', id, JSON.stringify({ ...t, ...req }));
   }).then((text) => JSON.parse(text) as HttpReply);
 }
+
+
+// Android 下载直接从 OkHttp 进入临时文件。JS 桥上只有进度和元数据，预览数据走 WebView 本机的一次性二进制响应。
+const artifactProgress = new Map<string, (received: number) => void>();
+function cleanupArtifact(op: string, transferId?: string) {
+  try { call(op, { transferId }); } catch { /* 原生层销毁时已经统一停止 */ }
+}
+
+export const artifactPlatform: ArtifactPlatform = {
+  saveAs: true,
+  share: true,
+  reset: () => cleanupArtifact('artifactReset'),
+  async receive({ endpoint, info, request, progress, signal }) {
+    const id = nextId(), { transferId } = request;
+    const stop = () => {
+      cleanupArtifact('artifactCancel', transferId);
+      pending.get(id)?.reject(Error('已取消传输'));
+      pending.delete(id);
+    };
+    if (signal.aborted) throw Error('已取消传输');
+    signal.addEventListener('abort', stop, { once: true });
+    artifactProgress.set(id, progress);
+    try {
+      const text = await new Promise<string>((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        call('artifactStart', {
+          id, ...endpoint, transferId, action: request.action, confirmedProjectId: request.confirmedProjectId,
+          projectId: info.projectId, sourceProjectId: info.sourceProjectId, fileId: info.fileId,
+          name: info.name, kind: info.kind, mime: info.mime, size: info.size,
+        });
+      });
+      const reply = JSON.parse(text) as { name?: string; binary?: boolean };
+      if (!reply.binary) return { name: reply.name };
+      if (request.action !== 'preview' || signal.aborted) throw Error('预览已关闭');
+      const res = await fetch('/_sr_preview', { headers: { 'X-SR-Preview': transferId },
+        signal, redirect: 'error', mode: 'same-origin', cache: 'no-store', credentials: 'omit' });
+      if (res.status !== 200 || res.headers.get('content-length') !== String(info.size)) throw Error('无法读取本机预览');
+      return { preview: await res.blob() };
+    } finally {
+      signal.removeEventListener('abort', stop);
+      artifactProgress.delete(id);
+      pending.delete(id);
+      cleanupArtifact('artifactRelease', transferId);
+    }
+  },
+};
 
 /** 打开 WebSocket；返回 send / close。 */
 export function openSocket(t: Endpoint, path: string, handlers: NativeSocketHandlers) {

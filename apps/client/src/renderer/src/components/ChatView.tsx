@@ -5,6 +5,7 @@ import { formatTime, queueText, type ChatItem, type UserAttachment } from '@shar
 import type { AppSettings, Attachment, ConnState, ModelOption, Project, Provider, SendOptions } from '@shared/types';
 import type { ChatSession } from '@shared/chat-sessions';
 import { CopyMenu } from '../rich/CopyMenu';
+import { ArtifactDialog, clickedArtifact, type ArtifactLink } from './ArtifactDialog';
 import { AttachmentThumb, rememberThumb } from './AttachmentThumb';
 import { MessageContent, StreamingMarkdown } from '../rich/MessageContent';
 import { matchesShortcut } from '@shared/shortcuts';
@@ -106,6 +107,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
     useSyncExternalStore(session.subscribe, session.snapshot);
   const { setDraft, setAttachments, setUploading, remember, dispatch } = session;
   useLayoutEffect(() => session.owner.open(session), [session]);
+  const [artifact, setArtifact] = useState<ArtifactLink>();
   const [showPatch, setShowPatch] = useState(false);
   useEffect(() => setShowPatch(false), [patch, conn.policy?.files]);
   const agy = provider === 'agy';
@@ -471,9 +473,11 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
           onDraft={(text) => { setPanel(undefined); setDraft(text); }}
           onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />
       )}
+      {artifact && <ArtifactDialog link={artifact} sessionId={sessionId} projectId={project?.projectId} conn={conn} onClose={() => setArtifact(undefined)} />}
       <div className="chat-body">
       <div
         className="chat-scroll"
+        onClick={event => { const ref = clickedArtifact(event); if (ref) setArtifact(ref); }}
         ref={scroller}
         onScroll={(e) => {
           const el = e.currentTarget;

@@ -8,6 +8,8 @@
  * - Key 存在本站的 localStorage（主屏幕上的网页 App 有自己独立的存储）。
  */
 
+export { browserArtifacts as artifactPlatform } from './artifact-browser';
+
 export interface NativeSocketHandlers {
   open(): void;
   message(text: string): void;
@@ -106,7 +108,7 @@ export async function request(t: Endpoint, req: { method: string; path: string; 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), req.timeoutMs ?? 20_000);
   try {
-    const res = await fetch(req.path, { method: req.method, headers, body, signal: controller.signal, cache: 'no-store', credentials: 'omit' });
+    const res = await fetch(req.path, { method: req.method, headers, body, signal: controller.signal, cache: 'no-store', credentials: 'omit', redirect: 'error', mode: 'same-origin' });
     return { status: res.status, body: await res.text() };
   } catch (error) {
     throw new Error(controller.signal.aborted ? '请求超时' : '无法连接网关：' + ((error as Error).message || '网络错误'));

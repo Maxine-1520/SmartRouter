@@ -24,7 +24,8 @@ import type {
 import { runningList } from '@shared/types';
 import { GatewayHttpError, MobileGateway } from './gateway';
 import { PhoneKeys } from './keys';
-import { call, keepsAliveInBackground } from './native';
+import { artifactPlatform, call, keepsAliveInBackground } from './native';
+import { MobileArtifacts } from './artifacts';
 import { parseTicket, type Ticket } from './ticket';
 
 const enc = encodeURIComponent;
@@ -34,12 +35,14 @@ const FONT_MIGRATED = 'smartrouter.mobileFont';
 const MOBILE_DEFAULTS: AppSettings = { ...DEFAULT_SETTINGS, fontSize: DEFAULT_SETTINGS.fontSize - 2 };
 
 let client: MobileGateway | undefined;
+const artifacts = new MobileArtifacts(() => client, artifactPlatform);
 const stateListeners = new Set<(s: ConnState) => void>();
 const frameListeners = new Set<(f: Frame) => void>();
 /** 保存的 Key 用不了（例如网关升级前的旧格式）时的原因，显示在连接状态里 */
 let keyError: string | undefined;
 const idle = (): ConnState => ({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0, error: keyError });
 const pushState = () => {
+  artifacts.changed();
   const s = client ? client.state() : idle();
   for (const fn of stateListeners) fn(s);
 };
@@ -68,6 +71,7 @@ function connect(ticket: Ticket) {
   c.onFrame((f) => {
     // 切换 Key 后，上一把 Key 晚到的消息不再交给界面
     if (client !== c) return;
+    if (f.kind === 'cf_projects_changed' && (f.removed || f.removedProject || f.removedSession)) artifacts.reset();
     for (const fn of frameListeners) fn(f);
   });
   c.start();
@@ -83,6 +87,7 @@ function disconnect(error?: string) {
 }
 
 async function connectSaved() {
+  artifacts.reset();
   const mine = ++turn;
   let ticket: Ticket | null;
   try {
@@ -222,6 +227,16 @@ const http = <T>(method: string, path: string, body?: unknown, timeoutMs?: numbe
 
 export const api: ClientApi = {
   platform: 'mobile',
+  // 只暴露操作，不把持有连接票据、已解析文件表和本机传输通道的实例放进 window。
+  artifacts: {
+    get saveAs() { return artifacts.saveAs; },
+    get share() { return artifacts.share; },
+    resolve: ref => artifacts.resolve(ref),
+    transfer: req => artifacts.transfer(req),
+    onProgress: cb => artifacts.onProgress(cb),
+    cancel: id => artifacts.cancel(id),
+    release: id => artifacts.release(id),
+  },
   background: keepsAliveInBackground
     ? {
         allowed: () => call<boolean>('bgAllowed'),
@@ -397,6 +412,7 @@ export const api: ClientApi = {
 /** 网络恢复、从后台回到前台：立即重连。 */
 export function installLifecycle() {
   window.addEventListener('online', () => client?.nudge());
+  window.addEventListener('pagehide', () => artifacts.reset());
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') client?.nudge(true);
   });
