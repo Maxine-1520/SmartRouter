@@ -160,7 +160,10 @@ def isolation(args, config):
         # Mount only this UID's storage at the historical path in a blank /home.
         alias = config['legacyWorkRoot']
         require(alias == f'/home/{args.gateway_user}/claudefans-projects', '旧项目根无效')
-        service[service.index('ProtectHome=yes')] = 'ProtectHome=tmpfs'
+        # systemd 249 uses mode 1777 for ProtectHome=tmpfs even on a read-only mount.
+        # Keep parent modes verifiable and hide all three home locations explicitly.
+        service[service.index('ProtectHome=yes')] = 'TemporaryFileSystem=/home:ro,mode=0755,nodev,nosuid'
+        service.append('InaccessiblePaths=-/root -/run/user')
         service += [f'BindPaths={root}/projects:{alias}:norbind', 'ReadWritePaths=' + alias]
     if 'cpuPercent' in limits:
         service += [f"CPUQuota={limits['cpuPercent']}%", 'CPUQuotaPeriodSec=100ms']

@@ -55,7 +55,9 @@ class InputsAndUnits(Offline):
         self.assertEqual(svc.plan(args)['legacyWorkRoot'], alias)
         self.assertEqual(config['legacyWorkRoot'], alias)
         unit = svc.units(args, config)['service']
-        self.assertIn('ProtectHome=tmpfs', unit)
+        self.assertNotIn('ProtectHome=', unit)
+        self.assertIn('TemporaryFileSystem=/home:ro,mode=0755,nodev,nosuid', unit)
+        self.assertIn('InaccessiblePaths=-/root -/run/user', unit)
         self.assertIn('BindPaths=' + config['root'] + '/projects:' + alias + ':norbind', unit)
         self.assertIn('ReadWritePaths=' + alias, unit)
         self.assertNotIn('BindPaths=/home/', unit)
