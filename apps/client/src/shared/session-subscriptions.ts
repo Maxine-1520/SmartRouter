@@ -19,6 +19,11 @@ export class SessionSubscriptions {
 
   has(id: string) { return this.sessions.has(id); }
 
+  clear() {
+    this.sessions.clear();
+    this.canResume = false;
+  }
+
   /** 先标记断线前的订阅，再通知界面已连接。界面在回调中新增/删除的订阅不会重复发送。 */
   open(canResume: boolean) {
     this.canResume = canResume;

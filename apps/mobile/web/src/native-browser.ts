@@ -127,11 +127,20 @@ export function openSocket(t: Endpoint, path: string, handlers: NativeSocketHand
     setTimeout(() => handlers.failure((error as Error).message || '无法连接网关'), 0);
     return { send: () => undefined, close: () => undefined };
   }
-  let done = false;
-  ws.onopen = () => handlers.open();
-  ws.onmessage = (event) => handlers.message(typeof event.data === 'string' ? event.data : '');
-  ws.onclose = (event) => {
+  let done = false, opened = false;
+  ws.onopen = () => { if (!done) { opened = true; handlers.open(); } };
+  ws.onmessage = (event) => { if (!done) handlers.message(typeof event.data === 'string' ? event.data : ''); };
+  ws.onclose = async (event) => {
     if (done) return;
+    // 浏览器把认证拒绝和普通网络故障都报告为 1006。只有同源接口明确返回 401 才清掉旧会话。
+    if (!opened && (!event.code || event.code === 1006)) {
+      const response = await request(t, { method:'GET', path:'/v1/me', timeoutMs:5000 }).catch(() => undefined);
+      if (done) return;
+      if (response?.status === 401) {
+        done = true;
+        return handlers.failure('401');
+      }
+    }
     done = true;
     handlers.closed(event.code || 1006, event.reason || '');
   };

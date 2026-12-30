@@ -228,6 +228,15 @@ export class GatewayClient extends EventEmitter {
     this.connect();
   }
 
+  private endAuthorization(reason: string) {
+    this.outbox.clear();
+    this.watched.clear();
+    this.artifacts = this.nativeControls = false;
+    this.contextRevision = undefined;
+    this.hostHello = this.hostPort = undefined;
+    this.stop(reason);
+  }
+
   stop(error?: string) {
     this.running = false;
     clearTimeout(this.retryTimer);
@@ -340,8 +349,8 @@ export class GatewayClient extends EventEmitter {
     ws.on('unexpected-response', (_req, res) => {
       if (res.statusCode === 401) {
         // Key 被撤销或无效：重试没有意义。
-        this.running = false;
-        this.setStatus('disconnected', 'Key 无效或已被撤销');
+        res.resume();
+        this.endAuthorization('Key 无效或已被撤销');
       } else {
         // 别的应答（网关正在重启等）：关掉这条，照常重连
         this.lastError = `网关暂时无法连接（${res.statusCode}）`;
@@ -357,10 +366,7 @@ export class GatewayClient extends EventEmitter {
       if (this.ws !== ws) return;
       this.ws = undefined;
       if (!this.running) return;
-      if (code === 4001) {
-        this.running = false;
-        return this.setStatus('disconnected', 'Key 已被撤销');
-      }
+      if (code === 4001 || code === 1008) return this.endAuthorization('Key 已被撤销');
       if (code === 4002) {
         // 同一把 Key 在另一台电脑上登录了：不自动重连，免得两台电脑来回把对方挤下线
         this.running = false;

@@ -129,6 +129,14 @@ export class MobileGateway {
     this.connect();
   }
 
+  private endAuthorization(reason: string) {
+    this.outbox.clear();
+    this.watched.clear();
+    this.nativeControls = false;
+    this.contextRevision = undefined;
+    this.stop(reason);
+  }
+
   stop(error?: string) {
     this.running = false;
     clearTimeout(this.retryTimer);
@@ -212,8 +220,7 @@ export class MobileGateway {
         this.socket = undefined;
         this.socketOpen = false;
         if (code === 4001 || code === 1008) {
-          this.running = false;
-          return this.setStatus('disconnected', 'Key 已被撤销');
+          return this.endAuthorization('Key 已被撤销');
         }
         this.scheduleReconnect(opened, reason || '连接已断开');
       },
@@ -222,8 +229,7 @@ export class MobileGateway {
         this.socket = undefined;
         this.socketOpen = false;
         if (/401/.test(message)) {
-          this.running = false;
-          return this.setStatus('disconnected', 'Key 无效或已被撤销');
+          return this.endAuthorization('Key 无效或已被撤销');
         }
         this.lastError = message;
         this.scheduleReconnect(opened, message);
