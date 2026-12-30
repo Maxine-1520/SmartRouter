@@ -215,7 +215,11 @@ export function grantFor(state: GatewayState, p: ExecutionProfile, catalog: () =
   const keys = state.keys().filter(k => k.userId === user.id).map(k => effectiveKey(k, p));
   const own = new Set(keys.map(k => k.id));
   const contextPolicy = state.contextPolicy;
+  // 任意 Key 开启的引擎策略会改变全服默认授权。保留该事实，不把外部用户、模型或数值交给此 UID。
+  const managed = new Set(Object.values(contextPolicy.keys).flat().map(rule => rule.engine));
   for (const id of Object.keys(contextPolicy.keys)) if (!own.has(id)) delete contextPolicy.keys[id];
+  for (const row of [...contextPolicy.server, ...Object.values(contextPolicy.keys).flat()]) managed.delete(row.engine);
+  for (const engine of managed) contextPolicy.server.push({ engine, model: '*' });
   return {
     user, keys, contextPolicy, limits: state.limits, fingerprint: workerFingerprint(p),
     catalog: keys.some(k => !k.revokedAt && policyOf(k).publicSkills) ? catalog() : { revision: 0, skills: [] },
