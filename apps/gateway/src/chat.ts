@@ -1015,6 +1015,7 @@ class Bridge implements TunnelPeer {
         const current = access();
         if (!current) {
           queueMicrotask(() => ctx.admission.release(sessionId));
+          if (waited) this.hub.giveBack(job, '项目归属或权限已变更，请检查后重新发送');
           return this.reject(frame, 'ACCESS_CHANGED', '项目归属或权限已变更，请检查后重新发送');
         }
         let context: RunContext;
@@ -1095,13 +1096,16 @@ class Bridge implements TunnelPeer {
         });
         (target ?? this).send({ kind: 'cf_dispatched', sessionId, clientMessageId });
       },
+      canceled: (reason) => this.hub.giveBack(job, reason),
       notify: (info) => this.hub.notifyWatchers(keyId, sessionId, this.hub.queuedFrame(job, info)),
     };
-    const result = ctx.admission.admit(job);
+    const result = await ctx.admission.admitAsync(job);
     if (result.status === 'queued') {
+      // 中央批准或取消可能与排队应答交错，只发布这次申请仍然有效的最新位置。
+      const current = ctx.admission.queuedOf(sessionId);
+      if (current?.job !== job) return;
       waited = true;
-      const { status: _s, ...info } = result;
-      this.hub.notifyWatchers(keyId, sessionId, this.hub.queuedFrame(job, info));
+      this.hub.notifyWatchers(keyId, sessionId, this.hub.queuedFrame(job, current.info));
     }
     if (result.status === 'rejected') this.reject({ ...frame, clientMessageId }, 'QUEUE_REJECTED', result.reason);
   }

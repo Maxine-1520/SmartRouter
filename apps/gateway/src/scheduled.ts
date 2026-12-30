@@ -200,27 +200,33 @@ export class ScheduledQueue {
     const running = await cloud.data<{ sessions: Array<{ sessionId: string }> }>('GET', '/api/providers/sessions/running');
     if (running.sessions.some((s) => s.sessionId === sessionId)) return;
     const send = await hub.gatewaySender();
-    // 校验过程中可能取消、收回权限或重新分配项目。此处至落盘并发出之间不能再 await。
     if (this.stopped || this.plans.get(plan.id) !== plan || this.ctx.busy(sessionId)) return;
-    const key = this.current(plan);
-    const host = plan.hostIdentity && key.host;
-    const folder = state.folderOf(key.id, projectPath);
-    const alias = hostSsh.alias(keyId);
-    const config = hostSsh.configPath(keyId);
-    let content = plan.content;
-    if (!content.trimStart().startsWith('/')) {
-      const local = host && folder ? { host: host.hostname, folder, ssh: 'ssh -F ' + config + ' ' + alias } : undefined;
-      const fallback = host && folder ? hostGuidance(host, folder, config, alias) : serverGuidance(Boolean(folder) && plan.mobile);
-      const guidance = guidanceFor(sessionTemplate(key, sessionId), fallback, projectPath, local);
-      content = projectInput(content + '\n\n' + guidance, key.projectPrompts?.[projectPath]);
-    }
-    const context = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: initial.contextRevision });
-    const options = sessionOptions(key, provider, plan.options);
     let sent: Promise<void> | undefined;
+    let acquired = false;
     try {
-      const started = admission.tryStart({
+      const started = await admission.tryStartAsync({
         keyId, sessionId, provider, enqueuedAt: Date.now(),
         dispatch: () => {
+          acquired = true;
+          // 等待中央名额时可能取消或撤权。最后一次同步校验、标记 sending、实际发送之间不允许 await。
+          if (this.stopped || this.plans.get(plan.id) !== plan) {
+            admission.release(sessionId);
+            return;
+          }
+          const key = this.current(plan);
+          const host = plan.hostIdentity && key.host;
+          const folder = state.folderOf(key.id, projectPath);
+          const alias = hostSsh.alias(keyId);
+          const config = hostSsh.configPath(keyId);
+          let content = plan.content;
+          if (!content.trimStart().startsWith('/')) {
+            const local = host && folder ? { host: host.hostname, folder, ssh: 'ssh -F ' + config + ' ' + alias } : undefined;
+            const fallback = host && folder ? hostGuidance(host, folder, config, alias) : serverGuidance(Boolean(folder) && plan.mobile);
+            const guidance = guidanceFor(sessionTemplate(key, sessionId), fallback, projectPath, local);
+            content = projectInput(content + '\n\n' + guidance, key.projectPrompts?.[projectPath]);
+          }
+          const context = resolveRunContext(state, keyId, provider, { ...plan.options, contextRevision: initial.contextRevision });
+          const options = sessionOptions(key, provider, plan.options);
           this.save({ ...plan, status: 'sending' });
           this.ctx.stopGuard.cancel(sessionId);
           hub.runDispatched(sessionId, keyId);
@@ -228,10 +234,10 @@ export class ScheduledQueue {
           sent = send({ type: 'chat.send', sessionId, content, options }, true);
         },
       });
-      if (!started) return; // 等待名额，仍可查看和取消
+      if (!started || !sent) return; // 等待名额时仍可查看和取消
       await sent;
     } catch (error) {
-      admission.release(sessionId);
+      if (acquired) admission.release(sessionId);
       throw error;
     }
     this.remove(plan);

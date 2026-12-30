@@ -39,9 +39,9 @@ export interface BackgroundTask {
   workflowName?: string;
 }
 
-/** key = 自己的名额用完；server = 整台服务器这一类满了；memory = 服务器内存紧张 */
+/** user = 该用户所有 Key 的合计名额用完；key = 自己的名额用完；server = 整台服务器这一类满了；memory = 服务器内存紧张 */
 export interface QueueInfo {
-  reason: 'key' | 'server' | 'memory';
+  reason: 'key' | 'server' | 'memory' | 'user';
   provider: string;
   active: number;
   max: number;
@@ -54,6 +54,7 @@ export function queueText(state: Pick<ChatState, 'queuePosition' | 'queue'>): st
   if (!q) return `排队第 ${n} 位，轮到后自动开始`;
   const name = q.provider === 'codex' ? 'Codex' : q.provider === 'agy' ? 'Antigravity' : 'Claude';
   if (q.reason === 'key') return `你已有 ${q.active} 个 ${name} 对话在运行（最多同时 ${q.max} 个），结束后自动开始`;
+  if (q.reason === 'user') return `该用户所有 Key 共有 ${q.active} 个对话运行中（上限 ${q.max} 个），排队第 ${n} 位`;
   if (q.reason === 'memory') return `服务器内存紧张，排队第 ${n} 位，内存降下来后自动开始`;
   return `服务器 ${name} 已满（${q.active}/${q.max}），排队第 ${n} 位，轮到后自动开始`;
 }
@@ -370,7 +371,7 @@ export function keepPending(local: ChatItem[], history: ChatItem[], fresh: Reado
 }
 
 const queueOf = (f: Frame): QueueInfo | undefined =>
-  f.reason === 'key' || f.reason === 'server' || f.reason === 'memory' ? { reason: f.reason, provider: String(f.provider ?? 'claude'), active: Number(f.active) || 0, max: Number(f.max) || 0 } : undefined;
+  f.reason === 'key' || f.reason === 'user' || f.reason === 'server' || f.reason === 'memory' ? { reason: f.reason, provider: String(f.provider ?? 'claude'), active: Number(f.active) || 0, max: Number(f.max) || 0 } : undefined;
 
 /** 排队中的消息还不在对话记录里：切回来、重连，或在另一台设备上打开时，由网关带来，补上它的气泡 */
 function withQueued(s: ChatState, f: Frame): ChatState {

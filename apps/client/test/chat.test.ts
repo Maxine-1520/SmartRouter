@@ -99,6 +99,8 @@ describe('chat reducer', () => {
     let s = applyFrame(emptyChat(), { kind: 'cf_queued', position: 2 });
     expect(s.queuePosition).toBe(2);
     expect(queueText(s)).toBe('排队第 2 位，轮到后自动开始'); // 旧网关不说原因
+    s = applyFrame(s, { kind: 'cf_queued', position: 3, reason: 'user', provider: 'claude', active: 2, max: 2 });
+    expect(queueText(s)).toBe('该用户所有 Key 共有 2 个对话运行中（上限 2 个），排队第 3 位');
     s = applyFrame(s, { kind: 'cf_queued', position: 1, reason: 'memory', provider: 'claude', active: 2, max: 4 });
     expect(queueText(s)).toContain('内存紧张');
     s = applyFrame(s, { kind: 'cf_queued', position: 3, reason: 'server', provider: 'codex', active: 4, max: 4 });

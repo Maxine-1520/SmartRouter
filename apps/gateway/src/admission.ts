@@ -11,6 +11,10 @@ export interface Job {
   provider?: Pool;
   enqueuedAt: number;
   nativeFullAccess?: boolean;
+  /** 执行服务的名额由其独立连接维护，不能用本地 CloudCLI 的会话列表回收。 */
+  external?: boolean;
+  authorized?(): boolean;
+  canceled?(reason: string): void;
   /** 获准运行时调用：把消息真正发给 CloudCLI */
   dispatch(): void;
   /** 排队期间保留的原消息：客户端切换对话、重连后恢复显示，取消排队时放回输入框 */
@@ -19,15 +23,15 @@ export interface Job {
   notify?(info: QueueInfo): void;
 }
 
-/** 为什么在排：key = 这把 Key 自己的名额用完；server = 整台服务器这一类满了；memory = 名额够，在等内存降下来 */
-export type QueueReason = 'key' | 'server' | 'memory';
+/** user 表示同一用户所有 Key 和引擎合计的并发上限。 */
+export type QueueReason = 'key' | 'user' | 'server' | 'memory';
 
 export interface QueueInfo {
   /** 在同类对话里排第几 */
   position: number;
   reason: QueueReason;
   provider: Pool;
-  /** 占用的名额 / 上限：reason 为 key 时是这把 Key 的，其余是整台服务器的 */
+  /** 对应范围内已用名额与上限。 */
   active: number;
   max: number;
 }
@@ -49,7 +53,12 @@ const RESERVE_BYTES = 250 * 1024 * 1024;
 
 export type AdmitResult = { status: 'started' } | ({ status: 'queued' } & QueueInfo) | { status: 'rejected'; reason: string };
 
+export type AsyncAdmitResult = AdmitResult | { status: 'canceled' };
+export interface UserLimit { userId: string; concurrency?: number }
+
 interface Active {
+  external?: boolean;
+  userId?: string;
   keyId: string;
   provider: Pool;
   startedAt: number;
@@ -73,7 +82,28 @@ export class Admission {
   private readonly told = new WeakMap<Job, string>();
 
   /** memory：读取整机内存占用；读不到时返回 undefined，不做内存保护 */
-  constructor(private limits: () => Limits, private memory: () => MemoryUse | undefined = () => undefined) {}
+  constructor(
+    private readonly limits: () => Limits,
+    private readonly memory: () => MemoryUse | undefined = () => undefined,
+    private readonly userFor?: (keyId: string) => UserLimit | undefined,
+  ) {}
+
+  /** 与管理端鉴权分别核对执行服务的用户归属。旧网关未配置用户映射时由调用方鉴权。 */
+  matchesUser(keyId: string, userId: string) {
+    return !this.userFor || this.userFor(keyId)?.userId === userId;
+  }
+
+  private userWait(keyId: string) {
+    const user = this.userFor?.(keyId);
+    if (!user || user.concurrency === undefined) return;
+    let active = 0;
+    for (const item of this.active.values()) if (item.userId === user.userId) active++;
+    if (active >= user.concurrency) return { active, max: user.concurrency };
+  }
+
+  /** 本地派发仍在当前调用栈中完成。分离的执行服务覆盖这两个入口以申请中央名额。 */
+  async admitAsync(job: Job): Promise<AsyncAdmitResult> { return this.admit(job); }
+  async tryStartAsync(job: Job): Promise<boolean> { return this.tryStart(job); }
 
   snapshot() {
     const perKey: Record<string, { active: number; queued: number }> = {};
@@ -122,7 +152,7 @@ export class Admission {
   private hasSlot(job: Job): boolean {
     const pool = poolOf(job.provider);
     const cap = this.capOf(pool);
-    return this.countFor(pool) < cap.total && this.countFor(pool, job.keyId) < cap.perKey;
+    return this.countFor(pool) < cap.total && this.countFor(pool, job.keyId) < cap.perKey && !this.userWait(job.keyId);
   }
 
   /** 内存紧张，暂不放行新的对话 */
@@ -147,6 +177,8 @@ export class Admission {
     const mine = this.countFor(provider, job.keyId);
     const position = this.positionOf(job);
     if (mine >= cap.perKey) return { position, reason: 'key', provider, active: mine, max: cap.perKey };
+    const user = this.userWait(job.keyId);
+    if (user) return { position, reason: 'user', provider, ...user };
     const active = this.countFor(provider);
     return { position, reason: active < cap.total && this.memoryTight() ? 'memory' : 'server', provider, active, max: cap.total };
   }
@@ -159,13 +191,14 @@ export class Admission {
 
   /** 这把 Key 正在排队的会话 */
   queuedSessions(keyId: string): string[] {
-    return this.queue.filter((j) => j.keyId === keyId).map((j) => j.sessionId);
+    return this.queue.filter((j) => !j.external && j.keyId === keyId).map((j) => j.sessionId);
   }
 
   /** 定时任务已有持久队列，名额不足时留在原队列，避免重启丢失或重复入队。 */
   tryStart(job: Job): boolean {
     if (this.active.has(job.sessionId) || this.isQueued(job.sessionId)) return false;
-    if (this.queue.some((j) => poolOf(j.provider) === poolOf(job.provider) || this.hasSlot(j)) || !this.canStart(job)) return false;
+    // 即使队列已满，也允许有名额的用户越过因其他 Key 或用户限额而阻塞的项。
+    if (this.queue.some((j) => this.hasSlot(j)) || !this.canStart(job)) return false;
     this.start(job);
     return true;
   }
@@ -173,11 +206,15 @@ export class Admission {
   admit(job: Job): AdmitResult {
     if (this.isQueued(job.sessionId)) return { status: 'rejected', reason: '该会话已有一条消息在排队' };
     // 同一会话已在运行：交给 CloudCLI 处理（它会回 RUN_IN_PROGRESS），不占新名额。
-    if (this.active.has(job.sessionId)) {
+    const active = this.active.get(job.sessionId);
+    if (active) {
+      if (job.external || active.external || active.keyId !== job.keyId || active.provider !== poolOf(job.provider)) {
+        return { status: 'rejected', reason: '该会话正在运行' };
+      }
       job.dispatch();
       return { status: 'started' };
     }
-    // 前面有同类的在排，或有只差内存的在等：不能插队
+    // 已有满足配额、只差内存的排队项时，不能插队。
     if (this.tryStart(job)) return { status: 'started' };
     if (this.queue.length >= this.limits().queue) return { status: 'rejected', reason: this.hasSlot(job) && this.memoryTight() ? '服务器内存紧张，排队也已满，请稍后再试' : '排队已满，请稍后再试' };
     this.queue.push(job);
@@ -189,8 +226,12 @@ export class Admission {
   }
 
   private start(job: Job) {
-    this.active.set(job.sessionId, { keyId: job.keyId, provider: poolOf(job.provider), startedAt: Date.now() });
-    job.dispatch();
+    this.markRunning(job.sessionId, job.keyId, poolOf(job.provider), job.external);
+    try { job.dispatch(); }
+    catch (error) {
+      this.active.delete(job.sessionId);
+      throw error;
+    }
   }
 
   /** 会话结束（complete/abort/错误）时释放名额并尝试启动排队项。 */
@@ -209,7 +250,7 @@ export class Admission {
 
   /** 这把 Key 正在运行的会话。 */
   activeOf(keyId: string): string[] {
-    return [...this.active].filter(([, a]) => a.keyId === keyId).map(([sessionId]) => sessionId);
+    return [...this.active].filter(([, a]) => !a.external && a.keyId === keyId).map(([sessionId]) => sessionId);
   }
 
   /** 可只取消该 Key 等待原生完全放行的消息。 */
@@ -220,12 +261,16 @@ export class Admission {
       this.queue = this.queue.filter((j) => !matches(j));
       this.notifyPositions();
     }
-    return canceled;
+    for (const job of canceled) if (job.external) job.canceled?.('用户或 Key 权限已更改，排队已取消');
+    return canceled.filter((job) => !job.external);
   }
 
   /** 把 CloudCLI 之外启动的运行（例如网页端）也计入名额，保证上限真实有效。 */
-  markRunning(sessionId: string, keyId: string, provider: Pool = 'claude'): void {
-    if (!this.active.has(sessionId)) this.active.set(sessionId, { keyId, provider, startedAt: Date.now() });
+  markRunning(sessionId: string, keyId: string, provider: Pool = 'claude', external = false): void {
+    if (this.active.has(sessionId)) return;
+    this.active.set(sessionId, { keyId, userId: this.userFor?.(keyId)?.userId, provider, external, startedAt: Date.now() });
+    const pending = this.cancelQueued(sessionId);
+    pending?.canceled?.('该会话已从其他入口启动，原消息未派发');
   }
 
   /**
@@ -235,7 +280,7 @@ export class Admission {
     const now = Date.now();
     let changed = false;
     for (const [sessionId, a] of this.active) {
-      if (!runningSessionIds.has(sessionId) && now - a.startedAt >= graceMs) {
+      if (!a.external && !runningSessionIds.has(sessionId) && now - a.startedAt >= graceMs) {
         this.active.delete(sessionId);
         changed = true;
       }
@@ -254,7 +299,11 @@ export class Admission {
     let started = false;
     for (let i = 0; i < this.queue.length; ) {
       const job = this.queue[i]!;
-      if (this.canStart(job)) {
+      if (job.authorized && !job.authorized()) {
+        this.queue.splice(i, 1);
+        job.canceled?.('用户或 Key 权限已变化，排队已取消');
+        started = true;
+      } else if (this.canStart(job)) {
         this.queue.splice(i, 1);
         this.start(job);
         started = true;
