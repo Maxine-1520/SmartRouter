@@ -64,6 +64,8 @@ export interface QuotaProbeOptions {
   codex?: () => Promise<CodexQuotaView | undefined>;
   /** 查询 Antigravity 额度；不提供或返回 undefined 表示服务器上没有 agy */
   agy?: () => Promise<AgyQuotaView | undefined>;
+  /** 独立执行服务经部署核验的 Claude 程序。旧网关沿用当前工作用户的默认安装。 */
+  claudeBin?: string;
   /** 固定的查询目录；路径过长时不用（终端一行显示不下，脚本认不出信任提示） */
   workdir?: string;
   /** 每次查询结束后调用（清理 CloudCLI 里留下的项目），失败不影响结果 */
@@ -121,8 +123,12 @@ export class QuotaProbe {
 
   private run(): Promise<QuotaView> {
     return new Promise((resolve) => {
-      const dir = this.opts.workdir && this.opts.workdir.length <= 90 ? [this.opts.workdir] : [];
-      const child = spawn('python3', ['-I', '-', ...dir], { stdio: ['pipe', 'pipe', 'ignore'] });
+      const dir = this.opts.workdir && this.opts.workdir.length <= 90 ? this.opts.workdir : '';
+      const args = ['-I', '-'];
+      // 第一个参数固定为查询目录。使用临时目录时也不能让程序路径滑到该位置。
+      if (dir || this.opts.claudeBin !== undefined) args.push(dir);
+      if (this.opts.claudeBin !== undefined) args.push(this.opts.claudeBin);
+      const child = spawn('python3', args, { stdio: ['pipe', 'pipe', 'ignore'] });
       let out = '';
       const timer = setTimeout(() => child.kill('SIGKILL'), 70_000);
       child.stdout.on('data', (d) => (out += d));

@@ -47,6 +47,9 @@ export function saveUser(dir: GatewayUsers, request: Record<string, unknown>): G
     limits: request.limits === undefined ? old?.limits ?? {} : parseUserLimits(request.limits),
     ...(request.account && { account: request.account }),
   };
+  if (!next.account && Object.keys(next.limits).some(k => k !== 'concurrency')) {
+    throw Error('CPU、内存和磁盘限制要求映射独立 Linux 账号');
+  }
   const users = old ? dir.users.map(u => u === old ? next : u) : [...dir.users, next];
   return validateUsers({ revision: dir.revision + 1, users });
 }

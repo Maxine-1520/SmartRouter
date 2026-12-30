@@ -162,6 +162,7 @@ export interface GatewayStatusView {
 }
 
 export interface CloudProjectView {
+  executionKeyId?: string;
   projectId: string;
   path: string;
   displayName: string;

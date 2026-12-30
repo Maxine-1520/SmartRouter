@@ -51,6 +51,7 @@ export class Ownership {
     private readonly workRoot: string,
     /** 不在 CloudCLI 里的会话（Antigravity 对话由网关自己记录）：所在项目与类型 */
     private readonly local?: (sessionId: string) => { path: string; provider: string; keyId?: string } | undefined,
+    private readonly register?: (key: KeyRecord, path: string) => Promise<void>,
   ) {}
 
   async allProjects(maxAgeMs = 3_000): Promise<CloudProject[]> {
@@ -90,6 +91,10 @@ export class Ownership {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const result = await this.cloud.request<{ project?: CloudProject }>('POST', '/api/projects/create-project', { path: dir, customName: name });
     if (!this.state.byDigest(key.digest)) throw new NotFound('项目');
+    if (this.register) {
+      await this.register(key, dir);
+      if (this.state.byDigest(key.digest) !== key) throw new NotFound('项目');
+    }
     this.state.assignProject(key.id, dir);
     this.invalidate();
     const created = result.project?.path === dir ? result.project : (await this.ownedProjects(key)).find((p) => p.path === dir);

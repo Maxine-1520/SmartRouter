@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -17,6 +17,36 @@ function save(name: string, patch: object = {}) {
 }
 
 describe('explicit user and credential identities', () => {
+  it('leaves no temporary state, expanded grants or phantom projects after a failed write', () => {
+    const owner = save('account');
+    const record = state.issue(digestOf('failed-write'), 'original', owner.id);
+    state.assignProject(record.id, '/kept');
+    const active = state.byId(record.id);
+    const before = structuredClone(active);
+    const revision = state.directory.revision;
+    const limits = state.limits;
+    // Fail the final rename on both Windows and Linux.
+    rmSync(join(dir, 'state.json'));
+    mkdirSync(join(dir, 'state.json'));
+    expect(() => state.update(record.id, { note: 'lost', providers: ['claude'], revoked: true })).toThrow();
+    expect(() => state.assignProject(record.id, '/new', true)).toThrow();
+    expect(() => state.unassignProject(record.id, '/kept')).toThrow();
+    expect(() => state.setLimits({ queue: 63 })).toThrow();
+    expect(() => state.setContext('session', 'signature')).toThrow();
+    expect(() => state.setPrompt(record.id, '/kept', 'before', 'after')).toThrow();
+    expect(() => state.touch(record.id)).toThrow();
+    expect(() => state.resetUsage(record.id)).toThrow();
+    expect(state.byDigest(record.digest)).toBe(active);
+    expect(active).toEqual(before);
+    expect(state.directory.revision).toBe(revision);
+    expect(state.limits).toEqual(limits);
+    expect(state.contextOf('session')).toBeUndefined();
+    expect(readdirSync(dir)).toEqual(['state.json']);
+    rmSync(join(dir,'state.json'), { recursive: true });
+    state.update(record.id, { note: 'committed' });
+    expect(active.note).toBe('committed');
+    expect(new GatewayState(dir).byId(record.id)).toEqual(active);
+  });
   it('never infers a user from a name or a project, protects old records and refuses an ambiguous move', () => {
     const old = state.issue(digestOf('old'), '同名');
     const empty = state.issue(digestOf('empty'), '待处理');
@@ -85,7 +115,7 @@ describe('explicit user and credential identities', () => {
     const u = save('甲');
     expect(() => save('甲')).toThrow();
     expect(() => save('乙', { revision: 0 })).toThrow();
-    for (const bad of [{ uid: 1 }, { home: '/tmp' }, { enabled: 1 }, { account: 'root' }, { limits: { cpuPercent: -1 } }]) {
+    for (const bad of [{ uid: 1 }, { home: '/tmp' }, { enabled: 1 }, { account: 'root' }, { account: 'sr-shared' }, { limits: { cpuPercent: -1 } }]) {
       expect(() => save('乙', bad)).toThrow();
     }
     const b = save('乙', { account: 'sr_beta' });

@@ -229,20 +229,24 @@ def usage_windows(text, complete=None):
     return windows
 
 
-def read_subscription(timeout=20, workdir=None, fallback=40):
+def read_subscription(timeout=20, workdir=None, fallback=40, *, claude_bin=None):
     # TODO: Replace this direct CLI probe with a CloudCLI-backed source and remove the launcher.
     if any(os.environ.get(name) for name in (
         'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
         'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
     )):
         raise UsageUnavailable('当前 Claude Code 使用 API 或第三方认证。')
-    cli = Path.home()/'.local/bin/claude'
+    # 独立服务只使用部署时核验的程序。明确配置的路径失效时不回退到 HOME 或 PATH。
+    cli = Path.home()/'.local/bin/claude' if claude_bin is None else Path(claude_bin)
+    if claude_bin is not None and (not cli.is_absolute() or cli.is_symlink() or not cli.is_file()):
+        raise UsageUnavailable('执行服务指定的 Claude Code 程序不可用。')
     if not os.access(cli, os.X_OK):
         raise UsageUnavailable('VPS 工作账户尚未安装 Claude Code。')
 
     deadline = time.monotonic() + timeout
     env = {**os.environ, 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8', 'DISABLE_AUTOUPDATER': '1'}
-    env['PATH'] = str(cli.parent) + ':/opt/safe-code/node/bin:' + env.get('PATH', '/usr/bin:/bin')
+    node = '/opt/safe-code/node/bin:' if claude_bin is None else ''
+    env['PATH'] = str(cli.parent) + ':' + node + env.get('PATH', '/usr/bin:/bin')
     # 网关传入固定的工作目录：Claude Code 每个目录只记一个项目，查完由网关经 CloudCLI 删掉，不会越积越多。
     # 没有传入时（旧版管理端直接调用）沿用一次性的临时目录。
     if workdir:
@@ -448,7 +452,8 @@ def query_usage(terminal, deadline, workspace):
 
 if __name__ == '__main__':
     try:
-        windows = read_subscription(workdir=sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None)
+        windows = read_subscription(workdir=sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None,
+                                    claude_bin=sys.argv[2] if len(sys.argv) > 2 else None)
         print(json.dumps({'state': 'available', 'windows': windows, 'sampled_at': int(time.time())}))
     except UsageUnavailable as error:
         print(json.dumps({'state': 'unavailable', 'windows': {}, 'reason': str(error)}))

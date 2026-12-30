@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import { unixFetch } from './unix-http.js';
 
 export class UpstreamError extends Error {
   constructor(
@@ -12,6 +13,7 @@ export class UpstreamError extends Error {
 
 export interface CloudCliOptions {
   baseUrl: string;
+  socketPath?: string;
   username: string;
   password: string;
   timeoutMs?: number;
@@ -25,13 +27,22 @@ export class CloudCli {
   private token: string | undefined;
   private login: Promise<string> | undefined;
 
-  constructor(private readonly opts: CloudCliOptions) {}
+  constructor(private readonly options?: CloudCliOptions) {}
+
+  private get opts() {
+    if (!this.options) throw new UpstreamError(503, '控制网关未启用共享执行环境', 'EXECUTION_ONLY');
+    return this.options;
+  }
+
+  private fetch(url: string, init: RequestInit) {
+    return this.opts.socketPath ? unixFetch(this.opts.socketPath, url, init) : fetch(url, init);
+  }
 
   private async authenticate(force = false): Promise<string> {
     if (this.token && !force) return this.token;
     if (!this.login) {
       this.login = (async () => {
-        const response = await fetch(this.opts.baseUrl + '/api/auth/login', {
+        const response = await this.fetch(this.opts.baseUrl + '/api/auth/login', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ username: this.opts.username, password: this.opts.password }),
@@ -52,7 +63,7 @@ export class CloudCli {
     const token = await this.authenticate();
     let response: Response;
     try {
-      response = await fetch(this.opts.baseUrl + path, {
+      response = await this.fetch(this.opts.baseUrl + path, {
         method,
         headers: { authorization: 'Bearer ' + token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -89,7 +100,7 @@ export class CloudCli {
     form.append(field, new Blob([data], { type }), name);
     let response: Response;
     try {
-      response = await fetch(`${this.opts.baseUrl}/api/assets/${field}`, { method: 'POST', headers: { authorization: 'Bearer ' + token }, body: form, signal: AbortSignal.timeout(60_000) });
+      response = await this.fetch(`${this.opts.baseUrl}/api/assets/${field}`, { method: 'POST', headers: { authorization: 'Bearer ' + token }, body: form, signal: AbortSignal.timeout(60_000) });
     } catch (error) {
       throw new UpstreamError(502, 'CloudCLI 无法连接：' + (error as Error).message, 'CLOUDCLI_UNREACHABLE');
     }
@@ -112,7 +123,7 @@ export class CloudCli {
     const timer = setTimeout(() => controller.abort(), 20_000);
     const results: Array<{ projectId?: string | null; projectName?: string; sessions?: Array<{ sessionId?: unknown; matches?: unknown }> }> = [];
     try {
-      const response = await fetch(`${this.opts.baseUrl}/api/providers/search/sessions?q=${encodeURIComponent(query)}&limit=${limit}`, {
+      const response = await this.fetch(`${this.opts.baseUrl}/api/providers/search/sessions?q=${encodeURIComponent(query)}&limit=${limit}`, {
         headers: { authorization: 'Bearer ' + token, accept: 'text/event-stream' },
         signal: controller.signal,
       });
@@ -162,7 +173,8 @@ export class CloudCli {
 
   async openSocket(): Promise<WebSocket> {
     const token = await this.authenticate();
-    const url = this.opts.baseUrl.replace(/^http/, 'ws') + '/ws?token=' + encodeURIComponent(token);
+    const origin = this.opts.socketPath ? 'ws+unix://' + this.opts.socketPath + ':' : this.opts.baseUrl.replace(/^http/, 'ws');
+    const url = origin + '/ws?token=' + encodeURIComponent(token);
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(url, { handshakeTimeout: 10_000 });
       socket.once('open', () => resolve(socket));

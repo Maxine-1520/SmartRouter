@@ -1,8 +1,34 @@
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { NativeFrame as Frame } from './codex-channel.js';
 
+/** Linux 沙箱要再次执行 Codex 本体。只授予只读访问已核实的程序文件，不放开安装树。 */
+function linuxRuntime(bin?: string | false) {
+  if (process.platform !== 'linux' || !bin) return {};
+  try {
+    let candidates = [bin];
+    if (/\.[cm]?js$/.test(bin)) {
+      const arch = process.arch === 'x64' ? 'x86_64' : process.arch === 'arm64' ? 'aarch64' : '';
+      if (!arch) return {};
+      const pkg = createRequire(bin).resolve('@openai/codex-linux-' + process.arch + '/package.json');
+      const dir = join(dirname(pkg),'vendor',arch + '-unknown-linux-musl');
+      candidates = ['bin','codex'].map(d => join(dir,d,'codex'));
+    }
+    for (const path of candidates) {
+      if (!/^\/(?:opt|usr)\/[a-zA-Z0-9@_./+-]+$/.test(path)) continue;
+      const stat = lstatSync(path, {throwIfNoEntry:false});
+      if (stat?.isFile() && stat.uid === 0 && !(stat.mode & 0o022) && (stat.mode & 0o111) && realpathSync.native(path) === path) {
+        return { [path]:'read' };
+      }
+    }
+  } catch { /* 无法定位时保留默认最小读取范围 */ }
+  return {};
+}
+
 /** 只为网关原生线程设置。计划、审阅和复制历史都不授权写入或提权。 */
-export function accessRequest(root: string, readOnly: boolean, noApproval: boolean, restrictReads = false, fullAccess = false) {
+export function accessRequest(root: string, readOnly: boolean, noApproval: boolean, restrictReads = false, fullAccess = false, codexBin?: string | false) {
   const base = {
     cwd: root, runtimeWorkspaceRoots: [root], approvalsReviewer: 'user',
     approvalPolicy: readOnly || noApproval || restrictReads ? 'never' : 'on-request',
@@ -24,6 +50,7 @@ export function accessRequest(root: string, readOnly: boolean, noApproval: boole
   const profile = {
     extends: readOnly ? ':read-only' : ':workspace',
     filesystem: {
+      ...linuxRuntime(codexBin),
       ':root': 'deny', ':minimal': 'read', ':tmpdir': 'deny', ':slash_tmp': 'deny',
       ...(readOnly ? { ':workspace_roots': { '.': 'read' } } : {}),
     },

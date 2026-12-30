@@ -9,6 +9,7 @@ import { atomicWrite, digestOf, type GatewayState, type KeyRecord } from './stat
 
 export interface UserEnvironment {
   userId: string;
+  isolated?: true;
   home: string;
   codexHome: string;
   publicRoot: string;
@@ -75,6 +76,13 @@ export class PublicCatalog {
 
   root() { return this.snapshot(this.current); }
 
+  /** 独立服务只从当前控制连接读取已授权的公共内容，不向上游回传本地文件。 */
+  mirror(catalog: PublicSkills) {
+    const value = { revision: catalog.revision, skills: catalog.skills.map(parsePublicSkill) };
+    this.snapshot(value);
+    this.current = value;
+  }
+
   private snapshot(catalog: PublicSkills): string {
     const dir = ensureDirectory(join(this.dir, '..'), 'public-skills');
     const release = digestOf(JSON.stringify(catalog));
@@ -126,7 +134,7 @@ export function userEnvironment(home: string, userId: string, publicRoot: string
 
 export class UserEnvironments {
   readonly catalog: PublicCatalog;
-  constructor(private readonly state: GatewayState, private readonly stateDir: string) {
+  constructor(private readonly state: GatewayState, private readonly stateDir: string, private readonly worker?: { userId: string; home: string }) {
     this.catalog = new PublicCatalog(stateDir);
   }
 
@@ -138,10 +146,12 @@ export class UserEnvironments {
       throw new UpstreamError(403, '用户或凭据已失效', 'USER_DISABLED');
     }
     const user = this.state.user(key.userId);
-    if (user.account) throw new UpstreamError(503, 'Linux 执行服务尚未就绪，请管理员核对映射', 'USER_UNAVAILABLE');
+    if (user.account && user.id !== this.worker?.userId) throw new UpstreamError(503, 'Linux 执行服务尚未就绪，请管理员核对映射', 'USER_UNAVAILABLE');
     try {
-      const home = ensureDirectory(this.stateDir, 'users', user.id, 'home');
-      return userEnvironment(home, user.id, this.catalog.root());
+      const home = this.worker?.home ?? ensureDirectory(this.stateDir, 'users', user.id, 'home');
+      const env = userEnvironment(home, user.id, this.catalog.root());
+      if (this.worker) env.isolated = true;
+      return env;
     } catch {
       throw new UpstreamError(503, '无法核对用户目录或公共技能，请管理员检查', 'USER_UNAVAILABLE');
     }

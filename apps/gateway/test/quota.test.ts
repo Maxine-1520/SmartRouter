@@ -1,11 +1,34 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { describe, expect, it, vi } from 'vitest';
 import type { AgyQuotaView } from '../src/agy.js';
 import { QuotaProbe, readCodexQuota, type CodexQuotaView, type QuotaView } from '../src/quota.js';
 
+vi.mock('node:child_process', { spy: true });
+
 describe('quota probe', () => {
+  it('passes the verified Claude program separately even when the working directory is omitted', async () => {
+    const cli = '/opt/qa/claude', dir = '/srv/qa';
+    for (const [opts, expected] of [
+      [{}, []], [{ workdir: dir }, [dir]],
+      [{ claudeBin: cli }, ['', cli]],
+      [{ claudeBin: cli, workdir: dir }, [dir, cli]],
+      [{ claudeBin: cli, workdir: '/srv/' + 'q'.repeat(90) }, ['', cli]],
+    ] as const) {
+      const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+      vi.mocked(spawn).mockReturnValueOnce(child as unknown as ChildProcess);
+      const result = new QuotaProbe(opts).refresh();
+      expect(spawn).toHaveBeenLastCalledWith('python3', ['-I', '-', ...expected], { stdio: ['pipe', 'pipe', 'ignore'] });
+      child.stdout.end('{"state":"available","windows":{"five_hour":{"used":15}}}');
+      child.emit('close', 0);
+      expect(await result).toMatchObject({ state: 'available', fiveHourUsed: 15 });
+    }
+  });
+
   it('only queries when refreshed by hand, keeps the last good numbers on failure, reports every read and cleans up after', async () => {
     const results: QuotaView[] = [
       { state: 'available', fiveHourUsed: 22, sevenDayUsed: 44, at: 1 },

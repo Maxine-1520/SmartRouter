@@ -31,7 +31,7 @@ export const denied = () => new UpstreamError(403, '此 Key 无权管理该来�
 
 export function granted(key: KeyRecord, project: string, scope: SkillScope) {
   const policy = policyOf(key);
-  if (policy.restrictReads || key.userId && !policy.nativeOnly) return false;
+  if (policy.restrictReads || key.userId && !policy.nativeOnly && scope !== 'repo') return false;
   if (scope === 'repo') return !!policy.projectSkills && !key.skillReview?.includes(project);
   return !!key.userId && (scope === 'user' ? policy.personalSkills : policy.publicSkills) === true;
 }
@@ -90,7 +90,7 @@ export function readSkill(path: string, expected: string) {
 export function checkEnvironment(key: KeyRecord, env?: UserEnvironment) {
   if (!key.userId && !env) return;
   if (!env || key.userId !== env.userId || !/^[a-f0-9]{16}$/.test(env.userId) ||
-      !policyOf(key).nativeOnly || !policyOf(key).native || env.env.CODEX_HOME !== env.codexHome ||
+      (!policyOf(key).nativeOnly && !env.isolated) || !policyOf(key).native || env.env.CODEX_HOME !== env.codexHome ||
       env.env.HOME !== env.home || env.env.USERPROFILE !== env.home) throw denied();
   directory(env.home);
   directory(env.codexHome);

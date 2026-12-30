@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { adminSocketPath } from './cert.js';
+import { runWorker } from './execution-worker.js';
 import { Gateway, log, type GatewayConfig } from './server.js';
 import { GATEWAY_VERSION } from './version.js';
 import { atomicWrite, digestOf, newSecret } from './state.js';
@@ -67,6 +68,23 @@ async function main() {
   if (command === 'version') {
     console.log(GATEWAY_VERSION);
     return;
+  }
+  if (command === 'host-channel') {
+    const path = option('--socket') ?? '';
+    if (!/^\/srv\/smartrouter\/users\/[a-f0-9]{16}\/home\/\.ssh\/claudefans-hosts\/[a-f0-9]{16}\/host\.sock$/.test(path)) {
+      throw Error('本机回连端点无效');
+    }
+    const channel = connect(path);
+    channel.on('error', () => process.exit(1));
+    process.stdout.on('error', () => channel.destroy());
+    channel.on('close', () => process.stdin.destroy());
+    process.stdin.pipe(channel).pipe(process.stdout);
+    return;
+  }
+  if (command === 'worker') {
+    const profile = option('--config');
+    if (!profile) throw Error('缺少用户执行服务配置');
+    return runWorker(profile);
   }
   const config = loadConfig();
   if (command === 'init') {

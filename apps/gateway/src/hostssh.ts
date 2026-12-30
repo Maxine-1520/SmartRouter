@@ -6,7 +6,20 @@ import { atomicWrite, type HostRecord } from './state.js';
 
 /** 每把 Key 一套：服务器上的 Claude 用它经回连通道 SSH 登录客户端电脑。 */
 export class HostSsh {
-  constructor(readonly root = join(homedir(), '.ssh', 'claudefans-hosts')) {}
+  constructor(readonly root = join(homedir(), '.ssh', 'claudefans-hosts'), private readonly isolated = false) {}
+
+  socket(keyId: string) {
+    const path = join(this.dir(keyId), 'host.sock');
+    if (Buffer.byteLength(path) >= 108) throw Error('回连套接字路径过长');
+    return path;
+  }
+
+  private proxy(keyId: string) {
+    if (!this.isolated) return [];
+    const args = [process.execPath, process.argv[1], this.socket(keyId)];
+    if (args.some(s => !s || !/^\/[\w/.@+-]+$/.test(s))) throw Error('回连程序路径无效');
+    return ['  ProxyCommand ' + args[0] + ' ' + args[1] + ' host-channel --socket ' + args[2]];
+  }
 
   alias(keyId: string): string {
     return 'cf-' + keyId.slice(0, 8);
@@ -53,6 +66,7 @@ export class HostSsh {
     const config = [
       `Host ${alias}`,
       '  HostName 127.0.0.1',
+      ...this.proxy(keyId),
       `  Port ${host.port}`,
       `  User "${host.username}"`,
       `  HostKeyAlias ${alias}`,

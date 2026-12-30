@@ -10,7 +10,7 @@ export function codexLauncher(bin: string | false | undefined): string[] | undef
   if (bin === false) return undefined;
   const path = bin ?? DEFAULT_CODEX_BIN;
   if (!existsSync(path)) return undefined;
-  return path.endsWith('.js') ? [process.execPath, path] : [path];
+  return /\.[cm]?js$/.test(path) ? [process.execPath, path] : [path];
 }
 
 export type CodexCall = (method: string, params: unknown) => Promise<unknown>;

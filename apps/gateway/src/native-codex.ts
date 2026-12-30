@@ -188,7 +188,7 @@ export class NativeCodex extends NativeHistory {
       }
     }
     this.requireLive(run);
-    const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads, run.fullAccess);
+    const request = accessRequest(root, command.kind === 'plan' || command.kind === 'review', policyOf(run.key).codexWorkspaceOnly, run.restrictReads, run.fullAccess, this.cfg.codexBin);
     const context = hasCodexContext(options) || Object.keys(skills.config).length ? { config: {
       ...skills.config,
       ...('config' in request ? request.config : {}),

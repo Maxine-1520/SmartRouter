@@ -211,7 +211,7 @@ export class CodexSessions {
           await checkThread(call, threadId, root);
           verify();
           if (restricted() !== restrictReads) throw new NotFound('项目');
-          const request = accessRequest(root, true, true, restrictReads);
+          const request = accessRequest(root, true, true, restrictReads, false, this.ctx.config.codexBin);
           const config = { ...skills.config, ...('config' in request ? request.config : {}) };
           const result = await call('thread/fork', { ...request, ...(Object.keys(config).length && { config }), threadId, excludeTurns: true, deferGoalContinuation: true }) as { thread?: { id?: string; cwd?: string } };
           const nextId = result?.thread?.id;

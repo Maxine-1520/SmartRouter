@@ -2,6 +2,7 @@
 import importlib.util
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('claude_usage', Path(__file__).resolve().parent.parent / 'vps/probes/claude_usage.py')
 usage = importlib.util.module_from_spec(spec)
@@ -13,6 +14,40 @@ NEW_SCREEN = (
     '\x1b[17;3HCurrent week (all models) · Up to 2x\r\x1b[B  ███\x1b[54G34% used\r\x1b[B  Resets Dec 28, 9am (Asia/Seoul) · day 2 of 7'
     '\x1b[21;3HCurrent week (Fable)\r\x1b[B  \x1b[54G0% used\x1b[26;3HRefreshing usage…'
 )
+
+
+class ProbeProgramTest(unittest.TestCase):
+    @patch.dict(usage.os.environ, {'PATH': '/usr/bin'}, clear=True)
+    def test_verified_program_used_for_auth_and_both_queries(self):
+        for configured, expected in [(None, '/srv/home/.local/bin/claude'), ('/opt/qa/claude', '/opt/qa/claude')]:
+            with self.subTest(configured=configured), \
+                    patch.object(Path, 'home', return_value=Path('/srv/home')), \
+                    patch.object(Path, 'is_file', return_value=True), patch.object(Path, 'is_symlink', return_value=False), \
+                    patch.object(usage.os, 'access', return_value=True), patch.object(usage.os, 'makedirs'), \
+                    patch.object(usage.subprocess, 'run') as auth, \
+                    patch.object(usage, 'screen_usage', side_effect=usage.UsageUnavailable('fixture')) as screen, \
+                    patch.object(usage, 'print_usage', return_value={'fixture': True}) as printed:
+                auth.return_value.stdout = b'{"loggedIn":true,"authMethod":"claude.ai"}'
+                auth.return_value.returncode = 0
+                self.assertEqual(usage.read_subscription(workdir='/srv/qa', claude_bin=configured), {'fixture': True})
+                self.assertEqual(auth.call_args.args[0], [expected, 'auth', 'status', '--json'])
+                self.assertEqual(screen.call_args.args[0], Path(expected))
+                self.assertEqual(printed.call_args.args[0], Path(expected))
+                if configured:
+                    self.assertEqual(auth.call_args.kwargs['env']['PATH'], '/opt/qa:/usr/bin')
+
+    @patch.dict(usage.os.environ, {}, clear=True)
+    def test_invalid_explicit_program_never_falls_back(self):
+        for path, exists, linked, executable in [
+            ('', True, False, True), ('relative', True, False, True), ('/opt/missing', False, False, True),
+            ('/opt/link', True, True, True), ('/opt/unavailable', True, False, False),
+        ]:
+            with self.subTest(path=path), patch.object(Path, 'home', side_effect=AssertionError('no HOME fallback')), \
+                    patch.object(Path, 'is_file', return_value=exists), patch.object(Path, 'is_symlink', return_value=linked), \
+                    patch.object(usage.os, 'access', return_value=executable), patch.object(usage.subprocess, 'run') as run:
+                with self.assertRaises(usage.UsageUnavailable):
+                    usage.read_subscription(claude_bin=path)
+                run.assert_not_called()
 
 
 class ScreenTest(unittest.TestCase):

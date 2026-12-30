@@ -1,3 +1,4 @@
+import { lstatSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
 
@@ -44,6 +45,7 @@ export class Tunnels {
     private readonly log: (message: string) => void,
     /** 监听失败（如端口被临时占用）后隔多久重试 */
     private readonly retryMs = 5_000,
+    private readonly privateSocket?: (keyId: string) => string,
   ) {}
 
   ensureListening(keyId: string, port: number, retried = false): void {
@@ -73,7 +75,16 @@ export class Tunnels {
       this.retries.set(keyId, timer);
     });
     if (retried) server.once('listening', () => this.log(`回连端口 ${port} 已恢复监听`));
-    server.listen(port, '127.0.0.1');
+    if (this.privateSocket) {
+      // 每个 UID 及 Key 有自己的私有监听端点，端口只保留为 SSH 主机标识。
+      const path = this.privateSocket(keyId);
+      const file = lstatSync(path, { throwIfNoEntry: false });
+      if (file) {
+        if (!file.isSocket() || file.uid !== process.getuid?.()) throw Error('回连端点不可用');
+        unlinkSync(path);
+      }
+      server.listen(path);
+    } else server.listen(port, '127.0.0.1');
     this.listeners.set(keyId, entry);
   }
 

@@ -51,7 +51,11 @@ export class ControlPeer {
     const frame = JSON.parse(text) as { reply?: number; seq?: number; method?: string; payload?: unknown; failed?: boolean };
     if (frame.reply !== undefined) {
       const pending = this.waiting.get(frame.reply);
-      if (!pending) throw unavailable();
+      if (!pending) {
+        // 只读请求使用奇数编号，超时后的晚到回复不再占用内存或关闭整条控制连接。
+        if (Number.isSafeInteger(frame.reply) && frame.reply > 0 && frame.reply % 2 === 1 && frame.reply <= this.serial * 2 + 1) return;
+        throw unavailable();
+      }
       this.waiting.delete(frame.reply);
       clearTimeout(pending.timer);
       if (frame.failed) pending.reject(unavailable());
@@ -79,8 +83,13 @@ export class ControlPeer {
   call(method: string, payload: unknown, timeout = 15_000) {
     return new Promise<unknown>((resolve, reject) => {
       if (this.closed || this.waiting.size >= 512) return reject(unavailable());
-      const seq = ++this.serial;
-      const timer = setTimeout(() => this.close(), timeout);
+      const read = method === 'projects' || method === 'usage' || method === 'background';
+      const seq = ++this.serial * 2 + Number(read);
+      const timer = setTimeout(() => {
+        if (!read) return this.close();
+        this.waiting.delete(seq);
+        reject(unavailable());
+      }, timeout);
       this.waiting.set(seq, { resolve, reject, timer });
       try { this.send({ seq, method, payload }); }
       catch { this.close(); }

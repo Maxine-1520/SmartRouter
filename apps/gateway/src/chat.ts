@@ -1,6 +1,7 @@
 import { hasCodexContext } from '../../../packages/core/src/codexContext.js';
 import { ContextViolation, resolveRunContext, type RunContext } from './run-context.js';
 import WebSocket from 'ws';
+import { monitorClient } from './heartbeat.js';
 import type { UploadStore } from './uploads.js';
 import { poolOf, type Admission, type Job, type QueueInfo } from './admission.js';
 import { UpstreamError, type CloudCli } from './cloudcli.js';
@@ -539,7 +540,6 @@ class Bridge implements TunnelPeer {
   /** 入站消息排在上游连接建立之后处理，保证首条消息不会被误判为"发送者已掉线" */
   private inbound: Promise<void>;
   private upstreamReady!: () => void;
-  private alive = true;
   private heartbeat: NodeJS.Timeout | undefined;
   /** 客户端已登记本机远程控制 */
   hostRegistered = false;
@@ -631,19 +631,12 @@ class Bridge implements TunnelPeer {
         this.send({ kind: 'protocol_error', code: 'GATEWAY_ERROR', error: (error as Error).message, sessionId: null });
       });
     });
-    this.client.on('pong', () => (this.alive = true));
+    this.heartbeat = monitorClient(this.client);
     this.client.on('close', () => {
-      clearInterval(this.heartbeat);
       this.upstream?.close();
       ctx.tunnels.dropPeer(this);
     });
     this.client.on('error', () => undefined);
-    // 15 秒一次心跳，两次无响应即断开：及时清理半开连接。
-    this.heartbeat = setInterval(() => {
-      if (!this.alive) return this.client.terminate();
-      this.alive = false;
-      this.client.ping();
-    }, 15_000);
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {

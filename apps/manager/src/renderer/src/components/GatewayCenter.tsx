@@ -440,11 +440,11 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
           title="CloudCLI 项目归属"
           extra={<Button onClick={() => void run(async () => setProjects(await api.gateway.projects(server.id)))}>{projects ? '刷新' : '加载项目'}</Button>}
         >
-          <Typography.Paragraph type="secondary">把项目划给某把 Key 后，用这把 Key 的客户端就能看到它，并接着里面的对话继续聊。一个项目同一时间只属于一把 Key。</Typography.Paragraph>
+          <Typography.Paragraph type="secondary">把项目划给某把 Key 后，用这把 Key 的客户端就能看到它，并接着里面的对话继续聊。一个项目同一时间只属于一把 Key。{directory.execution && '仅列出本次响应的服务。缺少项目时请先检查用户是否启用、执行服务是否在线。独立执行服务的项目只能归还原 Key，移交须先迁移。'}</Typography.Paragraph>
           {projects && (
             <Table<CloudProjectView>
               size="small"
-              rowKey="projectId"
+              rowKey={p => p.path}
               dataSource={projects}
               pagination={{ pageSize: 15, hideOnSinglePage: true }}
               columns={[
@@ -459,8 +459,14 @@ function ServerGateway({ server, status, onRefresh, onUpdateKey }: { server: Ser
                       size="small"
                       style={{ width: 220 }}
                       value={p.owner ?? '__none'}
-                      disabled={busy}
-                      options={[{ value: '__none', label: '未划拨' }, ...keys.filter((k) => !k.revokedAt || k.id === p.owner).map((k) => ({ value: k.id, label: k.note ? `${k.note}（${k.id.slice(0, 8)}）` : k.id }))]}
+                      disabled={busy || (directory.supported && !directory.ready)}
+                      options={[{ value: '__none', label: '未划拨' }, ...keys.filter((k) => {
+                        if (k.id === p.owner) return true;
+                        if (k.revokedAt) return false;
+                        if (p.executionKeyId) return p.executionKeyId === k.id;
+                        if (!k.userId) return true;
+                        return !userFor(k)?.account && p.path.replaceAll('\\', '/').split('/').at(-2) === k.id;
+                      }).map((k) => ({ value: k.id, label: k.note ? `${k.note}（${k.id.slice(0, 8)}）` : k.id }))]}
                       onChange={(next) =>
                         void run(async () => {
                           if (p.owner) await api.gateway.unassign(server.id, p.owner, p.path);

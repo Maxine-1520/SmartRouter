@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { validArtifactPolicy, type ArtifactPolicy } from '../../../packages/core/src/artifacts.js';
+import { DEFAULT_ARTIFACT_BYTES, validArtifactPolicy, type ArtifactPolicy } from '../../../packages/core/src/artifacts.js';
 import { emptyContextPolicy, validateContextPolicy, type ContextPolicy } from '../../../packages/core/src/context-policy.js';
 
 import type { GatewayUser, GatewayUsers } from '../../../packages/core/src/users.js';
@@ -24,6 +24,10 @@ export interface KeyRecord {
   projectPrompts?: Record<string, ProjectPrompt>;
   /** 显式用户映射。旧 Key 不按备注、目录或名称推断归属。 */
   userId?: string;
+  /** 即使停用和恢复都发生在执行服务离线时，也不得重投先前的任务。 */
+  executionRevision?: number;
+  /** 执行服务见过的中央项目收回次数，与本地目录绑定版本分别保存。 */
+  projectEpochs?: Record<string, number>;
   /** 项目移交后，须管理员复核该项目的技能。 */
   skillReview?: string[];
   /** 首张票据摘要的前 16 位，项目、用量和会话始终使用这个 ID。 */
@@ -95,7 +99,7 @@ export function nativeFullAllowed(p: KeyPolicy): boolean {
     !p.restrictReads && (!p.nativeOnly || p.host === false);
 }
 
-function parsePolicy(value: unknown): KeyPolicy {
+export function parsePolicy(value: unknown): KeyPolicy {
   const fields = Object.keys(LEGACY_POLICY);
   if (value && typeof value === 'object') {
     for (const k of ['nativeOnly', 'restrictReads', 'nativeFullAccess', 'projectSkills', 'personalSkills', 'publicSkills', 'artifactDownload', 'artifactPreview', 'artifactCrossProject']) {
@@ -130,6 +134,13 @@ const PROVIDER_LABEL: Record<Provider, string> = { claude: 'Claude', codex: 'Cod
 export function providersOf(key: Pick<KeyRecord, 'providers' | 'policy'>): Provider[] {
   const allowed = key.providers ? PROVIDERS.filter((p) => key.providers!.includes(p)) : [...PROVIDERS];
   return policyOf(key).nativeOnly ? allowed.filter((p) => p === 'codex') : allowed;
+}
+
+/** 管理端重新保存同一策略时保留连接、队列和计划。忽略字段顺序和缺省的关选项。 */
+export function accessIdentity(key: KeyRecord) {
+  const policy = policyOf(key);
+  const flags = Object.entries(policy).filter(([, v]) => v === true).map(([k]) => k).sort();
+  return JSON.stringify([key.revokedAt, providersOf(key), flags, policy.artifactMaxBytes ?? DEFAULT_ARTIFACT_BYTES]);
 }
 
 /** 不允许时给出原因（客户端直接显示），允许时返回 undefined。 */
@@ -168,6 +179,13 @@ export interface Limits {
   queue: number;
   /** 内存保护：整机内存占用到这个百分比后，新消息先排队（0.43.0 起）；0 = 关闭 */
   memoryPercent: number;
+}
+
+export interface ExecutionSnapshot {
+  user: GatewayUser;
+  keys: KeyRecord[];
+  limits: Limits;
+  contextPolicy: ContextPolicy;
 }
 
 interface StateFile {
@@ -212,15 +230,21 @@ export function newSecret(): string {
 
 export function atomicWrite(path: string, content: string, mode = 0o600): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  const fd = openSync(temp, 'w', mode);
+  const temp = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  const fd = openSync(temp, 'wx', mode);
   try {
-    writeSync(fd, content);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    try {
+      // writeFileSync loops on short writes, including a partially exhausted disk quota.
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, path);
+  } catch (error) {
+    try { unlinkSync(temp); } catch { /* retain initial error */ }
+    throw error;
   }
-  renameSync(temp, path);
 }
 
 /** 网关的全部持久状态。数据量很小（几十把 Key），用一个 JSON 文件原子替换即可。 */
@@ -236,7 +260,9 @@ export class GatewayState {
     if (this.data.directory !== undefined) validateUsers(this.data.directory);
     for (const key of this.data.keys) {
       if (key.userId !== undefined) {
-        if (!userId(key.userId) || !this.user(key.userId) || !parsePolicy(key.policy).nativeOnly) throw Error('Key 用户映射或策略无效');
+        if (!userId(key.userId) || !this.user(key.userId) || (!parsePolicy(key.policy).nativeOnly && !this.user(key.userId).account)) {
+          throw Error('Key 用户映射或策略无效');
+        }
       } else if (key.policy?.personalSkills || key.policy?.publicSkills) throw Error('个人及公共技能必须绑定用户');
       if (key.skillReview !== undefined && (!Array.isArray(key.skillReview) ||
           key.skillReview.some(p => typeof p !== 'string' || !key.projects.includes(p)))) throw Error('项目技能审核记录无效');
@@ -253,8 +279,21 @@ export class GatewayState {
     };
   }
 
-  private save() {
-    atomicWrite(this.path, JSON.stringify(this.data, null, 2));
+  private save(patch: Partial<StateFile>) {
+    const data = { ...this.data, ...patch };
+    atomicWrite(this.path, JSON.stringify(data, null, 2));
+    this.data = data;
+  }
+
+  /** 已有连接持有原对象。配额不足或写盘失败时，不得先行扩大它的权限。 */
+  private saveKey(next: KeyRecord, advance = false) {
+    const active = this.byId(next.id);
+    const directory = advance ? this.directory : this.data.directory;
+    if (advance && directory) directory.revision++;
+    const keys = this.data.keys.map(k => k === active ? next : k);
+    atomicWrite(this.path, JSON.stringify({ ...this.data, directory, keys }, null, 2));
+    this.data.directory = directory;
+    Object.assign(active, next);
   }
 
   get directory(): GatewayUsers {
@@ -265,6 +304,51 @@ export class GatewayState {
     const user = this.data.directory?.users.find(u => u.id === id);
     if (!user) throw Error('用户不存在');
     return structuredClone(user);
+  }
+
+  /** 中央网关持有的映射是唯一授权来源。用户进程只保留本地生成的项目设置及连接信息。 */
+  installExecution(snapshot: ExecutionSnapshot) {
+    const { user, limits, contextPolicy } = snapshot;
+    const directory = validateUsers({ users: [user], revision: 0 });
+    if (!user.enabled || !user.account || snapshot.keys.length > 500) throw Error('执行服务未获授权');
+    const old = new Map(this.data.keys.map(k => [k.id, k]));
+    const keys = snapshot.keys.map(key => {
+      if (key.userId !== user.id || !userId(key.id) || !/^[a-f0-9]{16}0{48}$/.test(key.digest)) throw Error('执行服务身份无效');
+      parsePolicy(key.policy);
+      const prev = old.get(key.id);
+      const next = { ...key };
+      if (prev?.userId === user.id && prev.createdAt === key.createdAt) {
+        next.host = prev.host;
+        next.folderRevisions = { ...prev.folderRevisions };
+        const kept = new Set(next.projects);
+        for (const path of prev.projects) {
+          if (kept.has(path) && (prev.projectEpochs?.[path] ?? 0) === (next.projectEpochs?.[path] ?? 0)) continue;
+          // 断线期间可能收回并重新分配同一条路径。旧目录、草稿版本与提示词都必须失效。
+          kept.delete(path);
+          next.folderRevisions[path] = this.folderRevision(key.id, path) + 1;
+        }
+        if (prev.folders) next.folders = Object.fromEntries(Object.entries(prev.folders).filter(([p]) => kept.has(p)));
+        if (prev.projectPrompts) next.projectPrompts = Object.fromEntries(Object.entries(prev.projectPrompts).filter(([p]) => kept.has(p)));
+      }
+      return next;
+    });
+    const data: StateFile = { version: 1, directory, keys, limits, contextPolicy: validateContextPolicy(contextPolicy), contexts: this.data.contexts };
+    atomicWrite(this.path, JSON.stringify(data, null, 2));
+    // 保留身份和权限均未变化的 Key 引用，避免编辑其他 Key 时中断本轮。
+    data.keys = data.keys.map(next => {
+      const prev = old.get(next.id);
+      if (!prev || prev.digest !== next.digest || prev.revokedAt !== next.revokedAt ||
+          prev.executionRevision !== next.executionRevision || prev.userId !== user.id ||
+          JSON.stringify(prev.projects) !== JSON.stringify(next.projects)) return next;
+      return Object.assign(prev, next);
+    });
+    this.data = data;
+  }
+
+  userLimit(id: string) {
+    const mapped = this.data.keys.find(k => k.id === id)?.userId;
+    const user = mapped && this.data.directory?.users.find(u => u.id === mapped);
+    return user ? { userId: user.id, concurrency: user.limits.concurrency } : undefined;
   }
 
   private commitUsers(directory: GatewayUsers, affected: KeyRecord[], retiredAuthIds = this.data.retiredAuthIds) {
@@ -282,12 +366,12 @@ export class GatewayState {
     if (typeof id === 'string') {
       const previous = this.user(id), user = next.users.find(u => u.id === id)!;
       const keys = this.data.keys.filter(k => k.userId === id);
-      if (user.account !== previous.account && keys.some(k => k.projects.length || k.host)) {
+      if (user.account !== previous.account && keys.some(k => k.projects.length || k.host || !policyOf(k).nativeOnly || previous.account)) {
         throw Error('用户已有项目或回连，变更 Linux 账户须先停用并完成迁移预检');
       }
       if (user.enabled !== previous.enabled || user.account !== previous.account ||
           JSON.stringify(previous.limits) !== JSON.stringify(user.limits)) {
-        affected.push(...keys.map(k => structuredClone(k)));
+        affected.push(...keys.map(k => ({ ...structuredClone(k), executionRevision: (k.executionRevision ?? 0) + 1 })));
       }
     }
     this.commitUsers(next, affected);
@@ -378,8 +462,7 @@ export class GatewayState {
       }
       if (!Number.isInteger(value) || value < (name === 'queue' ? 0 : 1) || value > 1000) throw new Error(`限额 ${name} 无效`);
     }
-    this.data.limits = merged;
-    this.save();
+    this.save({ limits: merged });
     return this.limits;
   }
 
@@ -426,16 +509,16 @@ export class GatewayState {
       atomicWrite(this.path, JSON.stringify(data, null, 2));
       this.data = data;
     } else {
-      this.data.keys.push(record);
-      this.save();
+      this.save({ keys: [...this.data.keys, record] });
     }
     return structuredClone(record);
   }
 
   update(id: string, patch: { guidanceSession?: unknown; guidanceTemplate?: unknown; note?: string; revoked?: boolean; providers?: unknown; policy?: unknown }): KeyRecord {
-    const key = this.byId(id);
+    const key = structuredClone(this.byId(id));
     const policy = patch.policy === undefined ? undefined : parsePolicy(patch.policy);
-    if (policy && key.userId && !policy.nativeOnly) throw Error('此用户暂未配置独立兼容执行服务，需保持仅原生模式');
+    if (policy && key.userId && !policy.nativeOnly && !this.user(key.userId).account) throw Error('此用户暂未配置独立兼容执行服务，需保持仅原生模式');
+    if (policy && key.userId && !policy.nativeOnly && (policy.personalSkills || policy.publicSkills)) throw Error('个人及公共技能需要开启仅原生模式');
     if (policy && !key.userId && (policy.personalSkills || policy.publicSkills)) throw Error('请先为 Key 绑定用户');
     if (patch.providers !== undefined && (!Array.isArray(patch.providers) || patch.providers.some((p) => !PROVIDERS.includes(p as Provider)))) {
       throw new Error('对话类型无效');
@@ -458,16 +541,17 @@ export class GatewayState {
     }
     if (policy) key.policy = policy;
     if (patch.revoked !== undefined) key.revokedAt = patch.revoked ? (key.revokedAt ?? Date.now()) : null;
-    if (patch.revoked !== undefined || patch.providers !== undefined || policy) this.accessChanged?.(id);
-    this.save();
+    const security = accessIdentity(key) !== accessIdentity(this.byId(id));
+    if (security && key.userId) key.executionRevision = (key.executionRevision ?? 0) + 1;
+    this.saveKey(key);
+    if (security) this.accessChanged?.(id);
     return { ...key };
   }
 
   /** 已用额度归零：之后的用量统计从此刻算起。 */
   resetUsage(id: string, now = Date.now()): KeyRecord {
-    const key = this.byId(id);
-    key.usageResetAt = now;
-    this.save();
+    const key = { ...this.byId(id), usageResetAt: now };
+    this.saveKey(key);
     return { ...key };
   }
 
@@ -498,25 +582,24 @@ export class GatewayState {
     const owner = this.ownerOfProject(path);
     if (owner && owner.id !== id) throw new Error(`该项目已属于 Key ${owner.id}`);
     if (!key.projects.includes(path)) {
-      key.projects.push(path);
-      if (review) key.skillReview = [...(key.skillReview ?? []), path];
-      if (review || this.data.directory) (this.data.directory ??= this.directory).revision++;
+      const next = { ...key, projects: [...key.projects, path] };
+      if (review) next.skillReview = [...(key.skillReview ?? []), path];
+      this.saveKey(next, review || !!this.data.directory);
     }
-    this.save();
     return { ...key };
   }
 
   unassignProject(id: string, path: string): KeyRecord {
-    const key = this.byId(id);
+    const key = structuredClone(this.byId(id));
     if (!key.projects.includes(path)) return { ...key };
-    this.accessChanged?.(id);
     key.folderRevisions = { ...key.folderRevisions, [path]: this.folderRevision(id, path) + 1 };
+    if (key.userId && this.user(key.userId).account) key.executionRevision = (key.executionRevision ?? 0) + 1;
     key.projects = key.projects.filter((p) => p !== path);
     if (key.skillReview) key.skillReview = key.skillReview.filter(p => p !== path);
-    (this.data.directory ??= this.directory).revision++;
     if (key.folders) delete key.folders[path];
     if (key.projectPrompts) delete key.projectPrompts[path];
-    this.save();
+    this.saveKey(key, true);
+    this.accessChanged?.(id);
     return { ...key };
   }
 
@@ -524,9 +607,10 @@ export class GatewayState {
     const key = this.byId(id);
     if (key.revokedAt || !key.projects.includes(path)) throw new Error('项目不属于此 Key');
     const prompt = { before: promptText(before), after: promptText(after) };
-    if (prompt.before || prompt.after) key.projectPrompts = { ...key.projectPrompts, [path]: prompt };
-    else if (key.projectPrompts) delete key.projectPrompts[path];
-    this.save();
+    const projectPrompts = { ...key.projectPrompts };
+    if (prompt.before || prompt.after) projectPrompts[path] = prompt;
+    else delete projectPrompts[path];
+    this.saveKey({ ...key, projectPrompts });
   }
 
   /** 没有版本字段的旧绑定视为首版，新项目从 0 开始。 */
@@ -565,9 +649,9 @@ export class GatewayState {
       for (let p = HOST_PORT_BASE; p <= HOST_PORT_MAX && !port; p++) if (!used.has(p)) port = p;
       if (!port) throw new Error('本机远程控制端口已用完');
     }
-    key.host = { ...host, port, updatedAt: Date.now() };
-    this.save();
-    return { ...key.host };
+    const record = { ...host, port, updatedAt: Date.now() };
+    this.saveKey({ ...key, host: record });
+    return { ...record };
   }
 
   contextOf(sessionId: string): string | undefined {
@@ -579,8 +663,7 @@ export class GatewayState {
     if (!this.data.contexts?.[sessionId]) return;
     const contexts = { ...this.data.contexts };
     delete contexts[sessionId];
-    this.data.contexts = contexts;
-    this.save();
+    this.save({ contexts });
   }
 
   setContext(sessionId: string, signature: string) {
@@ -589,8 +672,7 @@ export class GatewayState {
     contexts[sessionId] = signature;
     const ids = Object.keys(contexts);
     for (const old of ids.slice(0, Math.max(0, ids.length - MAX_CONTEXTS))) delete contexts[old];
-    this.data.contexts = contexts;
-    this.save();
+    this.save({ contexts });
   }
 
   ownerOfProject(path: string): KeyRecord | undefined {
@@ -603,8 +685,7 @@ export class GatewayState {
     if (!key) return;
     const now = Date.now();
     if (!key.lastUsedAt || now - key.lastUsedAt > 60_000) {
-      key.lastUsedAt = now;
-      this.save();
+      this.saveKey({ ...key, lastUsedAt: now });
     }
   }
 }
