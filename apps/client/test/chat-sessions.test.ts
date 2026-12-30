@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionCache } from '../src/shared/chat-sessions';
 import type { Frame, HistoryPage, RunningSession } from '../src/shared/types';
 
@@ -23,6 +23,167 @@ function fixture(limits?: ConstructorParameters<typeof SessionCache>[3]) {
   cache.setOnline(true);
   return { cache, chat, api, notice, changed };
 }
+
+describe('完成后的历史索引延迟', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  async function opened(...history: Frame[]) {
+    const f = fixture();
+    f.api.history.mockResolvedValue(page(...history));
+    const a = f.cache.get('p', 'A');
+    const close = f.cache.open(a);
+    await vi.advanceTimersByTimeAsync(0);
+    return { ...f, a, close };
+  }
+
+  it('刚结束时先返回空页，切换窗口后旧网关补出不同 ID 的正式答复，只展示一次', async () => {
+    const { a, api, cache, close } = await opened();
+    a.frame(text('live', '答复'));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.snapshot().chat).toMatchObject({ items: [{ id: 'live' }], running: false, streaming: '' });
+    close();
+    cache.open(cache.get('p', 'B'))();
+    await vi.advanceTimersByTimeAsync(0);
+    api.history.mockResolvedValue(page(text('saved', '答复')));
+    cache.open(a);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 'saved', text: '答复' }]);
+    expect(api.history.mock.calls.map(([id]) => id)).toEqual(['A', 'A', 'B', 'A']);
+  });
+
+  it('旧尾页暂不覆盖本轮，索引通知到达后立即采用新历史并停止重试', async () => {
+    const old = text('old');
+    const { a, api } = await opened(old);
+    a.frame(text('live'));
+    a.frame({ kind: 'complete', exitCode: 0 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(a.snapshot().chat.items.map(i => i.id)).toEqual(['old', 'live']);
+    api.history.mockResolvedValue(page(old, text('saved')));
+    a.frame({ kind: 'session_upserted' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.snapshot().chat.items.map(i => i.id)).toEqual(['old', 'saved']);
+    const calls = api.history.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(api.history).toHaveBeenCalledTimes(calls);
+  });
+
+  it('没有索引通知时覆盖一轮旧版轮询延迟，重试用完后服从空历史', async () => {
+    const { a, api } = await opened();
+    a.frame(text('live'));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 'live' }]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.history).toHaveBeenCalledTimes(6); // 初始、结束、四次退避
+    expect(a.snapshot().chat.items).toEqual([]);
+  });
+
+  it.each([{ aborted: true }, { exitCode: 1 }])('中止或失败不保留临时答复 %j', async flags => {
+    const { a, api } = await opened();
+    a.frame(text('live'));
+    a.frame({ kind: 'complete', ...flags });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.snapshot().chat.items).toEqual([]);
+    expect(api.history).toHaveBeenCalledTimes(2);
+  });
+
+  it('没有正式答复时清除残留的流式文字，不为已有历史发起重试', async () => {
+    const { a, api } = await opened(text('old'));
+    api.history.mockResolvedValue(page());
+    a.frame({ kind: 'stream_delta', content: '未定稿' });
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.snapshot().chat).toMatchObject({ items: [], streaming: '' });
+    expect(api.history).toHaveBeenCalledTimes(2);
+  });
+
+  it('显式重置或换线程的新历史直接取代未落盘答复', async () => {
+    const { a, api } = await opened(text('old'));
+    a.frame(text('live'));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(0);
+    api.history.mockResolvedValue(page());
+    a.frame({ kind: 'history_truncated', resetStream: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.snapshot().chat.items).toEqual([]);
+    a.frame(text('other-live'));
+    api.history.mockResolvedValue(page(text('different-thread')));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.snapshot().chat.items).toMatchObject([{ id: 'different-thread' }]);
+    expect(api.history).toHaveBeenCalledTimes(4);
+  });
+
+  it('重登后撤权，延迟返回的旧页无法恢复答复或再次发起请求', async () => {
+    const { a, api, cache, chat } = await opened();
+    const slow = pending<HistoryPage>();
+    a.frame(text('live'));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(0);
+    api.history.mockReturnValueOnce(slow.result);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.history).toHaveBeenCalledTimes(3);
+    cache.setOnline(false);
+    api.history.mockRejectedValueOnce({ status: 403 });
+    cache.setOnline(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.disposed).toBe(true);
+    slow.resolve(page(text('stale')));
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.snapshot().chat.items).toEqual([]);
+    expect(api.history).toHaveBeenCalledTimes(4);
+    expect(chat.unwatch).toHaveBeenCalledWith('A');
+  });
+
+  it('等待索引时向前翻页，当前答复保留到正式记录出现', async () => {
+    const { a, api } = await opened();
+    const old = text('old');
+    api.history.mockResolvedValue({ messages: [old], total: 2, hasMore: true });
+    await a.reload();
+    a.frame(text('live'));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(0);
+    api.history.mockResolvedValueOnce({ messages: [text('earliest')], total: 2, hasMore: false });
+    await a.older(() => {});
+    expect(a.snapshot().chat.items.map(i => i.id)).toEqual(['earliest', 'old', 'live']);
+    api.history.mockResolvedValue({ messages: [old, text('saved')], total: 3, hasMore: true });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.snapshot().chat.items.map(i => i.id)).toEqual(['earliest', 'old', 'saved']);
+    expect(a.snapshot().older.hasMore).toBe(false);
+  });
+
+  it.each(['cf_canceled', 'cf_dispatched'])('等待期间收到 %s 后丢弃旧轮次的在途响应', async kind => {
+    const { a, api } = await opened();
+    const late = pending<HistoryPage>();
+    a.frame(text('live'));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(0);
+    api.history.mockReturnValueOnce(late.result);
+    await vi.advanceTimersByTimeAsync(1000);
+    a.frame({ kind });
+    if (kind === 'cf_dispatched') a.frame({ kind: 'stream_delta', content: '下一轮' });
+    late.resolve(page(text('outdated')));
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.snapshot().chat.items.map(i => i.id)).not.toContain('outdated');
+    expect(a.snapshot().chat.streaming).toBe(kind === 'cf_dispatched' ? '下一轮' : '');
+    expect(api.history).toHaveBeenCalledTimes(3);
+  });
+
+  it('会话被关闭并移出缓存后，旧定时器不能再次读取它', async () => {
+    const { a, api, cache, close } = await opened();
+    a.frame(text('live'));
+    a.frame({ kind: 'complete' });
+    await vi.advanceTimersByTimeAsync(0);
+    close();
+    cache.remove(s => s === a);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(a.disposed).toBe(true);
+    expect(a.snapshot().chat.items).toEqual([]);
+    expect(api.history).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('跨视图会话状态', () => {
   it('100 + 后台 20，A → B → C → A 的晚到空页不覆盖输出、工具和审批', async () => {

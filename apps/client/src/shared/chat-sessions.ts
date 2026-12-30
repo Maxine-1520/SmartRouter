@@ -4,6 +4,8 @@ import type { Attachment, ClientApi, Frame, HistoryPage, Interjection, RunningSe
 
 const PAGE = 80;
 const WINDOW = 60;
+// 共享 CloudCLI 默认每 6 秒轮询文件，再防抖通知索引更新。
+const INDEX_RETRY_MS = [300, 1200, 2500, 4500];
 type Pending = Attachment & { preview?: string };
 type SetValue<T> = T | ((old: T) => T);
 type Transport = { api: Pick<ClientApi['api'], 'history' | 'interjections' | 'running'>; chat: Pick<ClientApi['chat'], 'watch' | 'unwatch'> };
@@ -69,6 +71,8 @@ export class ChatSession {
   private restored = new Set<string>();
   private generation = 0;
   private tailPending = false;
+  private receivedReply?: string;
+  private indexWait?: { attempt: number; until: number; timer?: ReturnType<typeof setTimeout> };
   private dirty = true;
   private initialized = false;
   private publishTimer?: ReturnType<typeof setTimeout>;
@@ -124,6 +128,7 @@ export class ChatSession {
   dispatch = (action: { type: 'user'; text: string; id: string; attachments?: UserAttachment[]; interject?: boolean }) => {
     if (this.disposed || this.restored.has(action.id)) return;
     this.lastFrame = Date.now();
+    if (!action.interject) this.stopIndexWait();
     this.patch({ chat: addUserMessage(this.value.chat, action.text, action.id, action.attachments, action.interject) });
   };
   sent(draft: string, attachments?: Pending[]) {
@@ -176,10 +181,6 @@ export class ChatSession {
       changes.steps = [];
     }
     if (f.kind === 'cf_codex_plan' && Array.isArray(f.plan)) changes.steps = f.plan;
-    if (f.kind === 'complete') {
-      changes.steps = [];
-      this.listed = false;
-    }
     if (typeof f.clientMessageId === 'string' && (f.kind === 'protocol_error' || f.kind === 'cf_canceled' && f.restore === true)) {
       this.restore(f.clientMessageId, f);
     }
@@ -193,12 +194,53 @@ export class ChatSession {
     const chat = applyFrame(f.kind === 'history_truncated' && f.resetStream
       ? { ...before, items: before.items.filter(i => i.type !== 'thinking' || this.persisted.has(i.id)) }
       : before, f);
+    if (f.kind === 'history_truncated' || f.kind === 'cf_canceled' || f.kind === 'cf_dispatched' ||
+        !before.running && chat.running) this.stopIndexWait();
+    if (f.kind === 'text') {
+      const item = chat.items.at(-1);
+      if (item?.type === 'assistant' && item !== before.items.at(-1) && item.text.trim()) this.receivedReply = item.id;
+    }
+    if (f.kind === 'complete') {
+      changes.steps = [];
+      this.listed = false;
+      const reply = this.receivedReply;
+      this.stopIndexWait();
+      if (reply && !this.persisted.has(reply) && !f.aborted && !f.exitCode) {
+        this.indexWait = { attempt: 0, until: Date.now() + 10_000 };
+      }
+    }
     this.patch({ ...changes, chat: chat.needsReload ? { ...chat, needsReload: false } : chat }, f.kind === 'stream_delta' || f.kind === 'thinking' || f.seq != null);
     if (chat.needsReload && !(f.kind === 'session_upserted' && this.tailPending && !this.value.loading)) {
       this.dirty = true;
       if (this.opened || this.initialized) void this.reload();
       if (f.kind === 'complete') this.owner.changed();
     }
+  }
+
+  private stopIndexWait() {
+    clearTimeout(this.indexWait?.timer);
+    this.indexWait = undefined;
+    this.receivedReply = undefined;
+  }
+
+  /** 只有已收到正式答复，而历史仍是空页或已知末页时才短暂等待。换线程或内容变化立即采用新页。 */
+  private waitForIndex(page: HistoryPage) {
+    const wait = this.indexWait;
+    if (!wait) return false;
+    const delay = INDEX_RETRY_MS[wait.attempt++];
+    const start = this.raw.length - page.messages.length;
+    const unchanged = !page.messages.length ? !page.total && !page.hasMore : page.messages.every((m, i) => {
+      const old = this.raw[start + i];
+      return m.id != null && old?.id === m.id && old.kind === m.kind && old.role === m.role && old.content === m.content;
+    });
+    if (!unchanged || delay == null || Date.now() >= wait.until) {
+      this.stopIndexWait();
+      return false;
+    }
+    wait.timer = setTimeout(() => {
+      if (this.indexWait === wait) void this.reload();
+    }, Math.min(delay, wait.until - Date.now()));
+    return true;
   }
 
   private merge(page: HistoryPage, atStart: ChatItem[], position: number, older: boolean) {
@@ -242,6 +284,8 @@ export class ChatSession {
   /** 较新的重读、断线、淘汰和撤权均使旧请求失效，分页不能跨过换页或重读边界。 */
   async reload() {
     if (!this.owner.online || this.disposed) return;
+    const waiting = this.indexWait;
+    clearTimeout(waiting?.timer);
     const request = ++this.generation;
     const atStart = this.value.chat.items;
     const position = this.receiverPosition;
@@ -254,7 +298,12 @@ export class ChatSession {
         this.owner.cf.api.history(this.id, { limit: PAGE, offset: 0 }),
         this.owner.cf.api.interjections(this.id).catch(() => this.interjections),
       ]);
-      if (request !== this.generation) return;
+      if (request !== this.generation || waiting && waiting !== this.indexWait) return;
+      if (this.waitForIndex(page)) {
+        this.patch({ loading: false });
+        this.owner.trim();
+        return;
+      }
       // 离开期间新增超过一页时向前补到已加载边界。若文件被替换或出现分页漂移，退回最新连续页。
       let { messages, hasMore } = page;
       if (this.raw.length && hasMore && page.total > this.value.older.total && mergeTail(this.raw, messages).reset) {
@@ -279,6 +328,7 @@ export class ChatSession {
       this.merge({ ...page, messages, hasMore }, atStart, position, false);
     } catch (error) {
       if (request !== this.generation || this.denied(error)) return;
+      if (this.indexWait) this.stopIndexWait();
       this.dirty = true;
       this.patch({ loading: false });
       if (this.opened) this.owner.notify('error', '读取对话记录失败', error);
@@ -303,7 +353,8 @@ export class ChatSession {
       const page = await this.owner.cf.api.history(this.id, { limit: PAGE, offset: this.raw.length });
       if (request !== this.generation) return;
       keep();
-      this.merge(page, chat.items, position, true);
+      // 向前翻页不能抢先清除尚未出现在末页的本轮答复。
+      this.merge(page, this.indexWait ? [] : chat.items, position, true);
     } catch (error) {
       if (request !== this.generation || this.denied(error)) return;
       this.patch({ loadingOlder: false });
@@ -320,6 +371,7 @@ export class ChatSession {
     if (this.opened && this.dirty && !this.tailPending) void this.reload();
   }
   suspend() {
+    this.stopIndexWait();
     this.generation++;
     this.tailPending = false;
     this.dirty = true;
