@@ -1,4 +1,4 @@
-import type { CloudCli } from './cloudcli.js';
+import { UpstreamError, type CloudCli } from './cloudcli.js';
 import type { NativeHistory } from './native-history.js';
 import type { CloudProject } from './ownership.js';
 
@@ -39,7 +39,7 @@ export class ProjectSessions {
   }
 
   private snapshot(p: CloudProject, size: number) {
-    const threads = this.native.threadCount(p.path);
+    const threads = this.native.threadCount();
     const cached = this.previews.get(p);
     if (cached && cached.threads === threads && cached.size >= size) return cached.read;
     const read = this.collect(p, threads, size);
@@ -51,10 +51,24 @@ export class ProjectSessions {
     return read;
   }
 
-  async preview(p: CloudProject, local: Item[]): Promise<CloudProject> {
+  /** 采集首屏或多页摘要期间也可能登记新线程。旧快照不能把已收录的原生入口交还客户端。 */
+  private async stable<T>(read: () => Promise<T>) {
+    for (let i = 0; i < 3; i++) {
+      const threads = this.native.threadCount();
+      const value = await read();
+      if (threads === this.native.threadCount()) return value;
+    }
+    throw new UpstreamError(503, '会话列表正在更新，请稍后重试', 'SESSIONS_CHANGED');
+  }
+
+  preview(p: CloudProject, local: Item[]) {
+    return this.stable(() => this.readPreview(p, local));
+  }
+
+  private async readPreview(p: CloudProject, local: Item[]): Promise<CloudProject> {
     const original = Array.isArray(p.sessions) ? p.sessions as Item[] : [];
     const shown = original.filter(s => !this.native.isThread(s.id));
-    const threads = this.native.threadCount(p.path);
+    const threads = this.native.threadCount();
     if (!local.length && !threads && original.length === shown.length) return p;
     const size = Math.max(20, original.length);
     const count = p.sessionMeta?.total ?? original.length;
@@ -66,8 +80,12 @@ export class ProjectSessions {
     return { ...p, sessions, sessionMeta: { total, hasMore: total > sessions.length } };
   }
 
-  async page(p: CloudProject, local: Item[], offset: number, limit: number) {
-    if (!local.length && !this.native.threadCount(p.path)) return this.fetch(p, limit, offset);
+  page(p: CloudProject, local: Item[], offset: number, limit: number) {
+    return this.stable(() => this.readPage(p, local, offset, limit));
+  }
+
+  private async readPage(p: CloudProject, local: Item[], offset: number, limit: number) {
+    if (!local.length && !this.native.threadCount()) return this.fetch(p, limit, offset);
     const end = offset + limit;
     const page = await this.snapshot(p, Math.max(20, end));
     const total = page.total + local.length;

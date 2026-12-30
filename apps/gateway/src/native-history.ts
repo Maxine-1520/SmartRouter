@@ -29,7 +29,6 @@ export class NativeHistory {
   // CloudCLI 会扫描同一 HOME 下的原生 rollout，并以内部线程 ID 生成另一条记录。
   // 归档后也必须保留这个标识，防止另一条入口重新公开已归档的历史。
   private readonly threads = new Set<string>();
-  private readonly projectsWithThreads = new Map<string, number>();
 
   constructor(stateDir: string, private readonly historyIndex = true) {
     this.dir = join(stateDir, 'native-codex');
@@ -39,13 +38,12 @@ export class NativeHistory {
   }
 
   private rememberThread(s: NativeSession) {
-    if (!s.threadId || this.threads.has(s.threadId)) return;
-    this.threads.add(s.threadId);
-    this.projectsWithThreads.set(s.projectPath, this.threadCount(s.projectPath) + 1);
+    if (s.threadId) this.threads.add(s.threadId);
   }
 
   isThread(id: string) { return this.threads.has(id); }
-  threadCount(path: string) { return this.projectsWithThreads.get(path) ?? 0; }
+  // 旧索引可能把原生线程列在另一个项目。摘要、分页和失效判断须使用整个执行环境的线程集合。
+  threadCount() { return this.threads.size; }
 
   get(id: string): NativeSession | undefined {
     return /^cx-[0-9a-f-]{36}$/.test(id) ? this.sessions[id] : undefined;

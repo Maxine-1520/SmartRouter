@@ -5,7 +5,7 @@ import { ProjectSessions } from '../src/project-sessions.js';
 
 const item = (id: string, index: number) => ({ id, lastActivity: new Date(1_800_000_000_000 - index * 1000).toISOString() });
 
-function fixture(size: number, aliases: string[]) {
+function fixture(size: number, aliases: string[], foreign: string[] = []) {
   const all = Array.from({length:size}, (_, i) => item('row-' + i, i));
   const p: CloudProject = { path:'/project', projectId:'p1', displayName:'fixture', sessions:all.slice(0,20),
     sessionMeta:{total:size, hasMore:size>20} };
@@ -16,7 +16,8 @@ function fixture(size: number, aliases: string[]) {
     return { sessions:all.slice(offset,offset+limit), total:size, hasMore:offset+limit<size };
   });
   const pages = new ProjectSessions({request} as unknown as CloudCli, {
-    isThread: id => aliases.includes(id), threadCount: () => aliases.length,
+    isThread: id => aliases.includes(id) || foreign.includes(id),
+    threadCount: () => aliases.length + foreign.length,
   });
   return { all, p, request, pages };
 }
@@ -60,4 +61,65 @@ it('uses direct cloud pagination for ordinary projects and retries a failed snap
   request.mockRejectedValueOnce(Error('offline'));
   await expect(pages.preview(p,[])).rejects.toThrow('offline');
   expect((await pages.preview(p,[])).sessionMeta?.total).toBe(509);
+});
+
+it.each<{ position: number; own: string[] }>([
+  { position:17, own:[] },
+  { position:409, own:[] },
+  { position:409, own:['row-3'] },
+])('excludes an alias indexed under another project at row $position, own aliases $own', async ({position, own}) => {
+  // A stale upstream index can list an archived thread from another project, even if
+  // the current project has no native history. Its summary must never get a second route.
+  const foreign = ['row-' + position];
+  const { all, p, pages } = fixture(433, own, foreign);
+  const visible = all.filter(row=> !foreign.includes(row.id) && !own.includes(row.id));
+  const first = await pages.preview(p, []);
+  expect.soft(first.sessionMeta).toEqual({total:visible.length, hasMore:true});
+  expect.soft(first.sessions).toEqual(visible.slice(0,20));
+  for (const offset of [0,position-1,visible.length-2]) {
+    const part = await pages.page(p,[],offset,3);
+    expect.soft(part.total).toBe(visible.length);
+    expect.soft(part.sessions).toEqual(visible.slice(offset,offset+3));
+    expect.soft(part.hasMore).toBe(offset+3<visible.length);
+  }
+});
+
+it('invalidates a cached summary if another project registers a previously visible thread', async () => {
+  const foreign: string[] = [];
+  const { all, p, pages } = fixture(430, ['row-410'], foreign);
+  expect((await pages.preview(p,[])).sessions).toContainEqual(all[1]);
+  foreign.push('row-1');
+  const fresh = await pages.preview(p,[]);
+  expect(fresh.sessions).not.toContainEqual(all[1]);
+  expect(fresh.sessionMeta?.total).toBe(428);
+  expect((await pages.page(p,[],1,1)).sessions).toEqual([all[2]]);
+});
+
+it.each([
+  { blockedOffset:0, own:[] as string[] },
+  { blockedOffset:200, own:['row-411'] },
+])('rechecks registrations while the upstream page at offset $blockedOffset is pending', async ({blockedOffset, own}) => {
+  const foreign: string[] = [];
+  const { all, p, pages, request } = fixture(500, own, foreign);
+  const upstream = request.getMockImplementation()!;
+  let started!: () => void, resume!: () => void;
+  const entered = new Promise<void>(resolve=>{ started = resolve; });
+  const paused = new Promise<void>(resolve=>{ resume = resolve; });
+  request.mockImplementation(async (method, url) => {
+    if (Number(new URL(url, 'https://fixture.invalid').searchParams.get('offset')) === blockedOffset) {
+      started();
+      await paused;
+    }
+    return upstream(method,url);
+  });
+  // With no known threads, the first request used to return the raw page. With a known
+  // thread on the last page, an earlier alias could have been collected before registration.
+  const pending = pages.page(p,[],0,20);
+  await entered;
+  foreign.push('row-5');
+  resume();
+  const visible = all.filter(row=>!foreign.includes(row.id) && !own.includes(row.id));
+  const expected = {sessions:visible.slice(0,20),total:visible.length,hasMore:true};
+  expect(await pending).toEqual(expected);
+  expect(await pages.page(p,[],0,20)).toEqual(expected);
 });
