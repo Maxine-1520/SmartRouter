@@ -1,13 +1,14 @@
 """Linux-only offline tests. Every system command, account and kernel quota is fake."""
 import importlib.util
 import json
+import io
 import os
 import stat
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as Entry
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 source = Path(__file__).resolve().parents[1] / 'vps/gateway/execution_service.py'
 spec = importlib.util.spec_from_file_location('execution_service', source)
@@ -18,6 +19,7 @@ ID = '0123456789abcdef'
 ARGS = ['--user-id', ID, '--account', 'sr_a', '--gateway-user', 'workspace']
 LIMITS = ['--cpu-percent', '125', '--memory-mib', '256', '--disk-mib', '512', '--tasks-max', '200']
 ENGINE = ['--verified-engine', 'native', '--codex-bin', '/opt/llm/codex.js']
+SDK = '/opt/safe-code/cloudcli/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex'
 OWNER = {'account': 'workspace', 'uid': 1000, 'gid': 1000}
 
 
@@ -57,13 +59,13 @@ class InputsAndUnits(Offline):
                 svc.options(ARGS + extra)
 
     def test_exact_gateway_contract_and_unit_isolation(self):
-        args = svc.options(ARGS + LIMITS + ENGINE + ['--verified-engine', 'codex'])
+        args = svc.options(ARGS + LIMITS + ['--verified-engine', 'native', '--verified-engine', 'codex', '--codex-bin', SDK])
         config = svc.worker_config(args, Entry(pw_uid=303, pw_gid=304), 305)
         self.assertEqual(config, {'version': 1, 'userId': ID, 'account': 'sr_a', 'uid': 303, 'gid': 304,
                          'sharedGid': 305, 'root': '/srv/smartrouter/users/' + ID,
                          'socket': '/run/smartrouter/' + ID + '.sock', 'limits': {
                              'cpuPercent': 125, 'memoryMiB': 256, 'diskMiB': 512},
-                         'engines': ['codex', 'native'], 'codexBin': '/opt/llm/codex.js',
+                         'engines': ['codex', 'native'], 'codexBin': SDK,
                          'cloudcliEntry': svc.CLOUDCLI})
         units = svc.units(args, config)
         socket, service = units['socket'], units['service']
@@ -89,6 +91,15 @@ class InputsAndUnits(Offline):
         for forbidden in ('workspace', 'SSH_AUTH_SOCK', 'NODE_OPTIONS', 'EnvironmentFile=', 'PassEnvironment=',
                           'CAP_NET_', 'ExecStartPre=+', '/root/', '/home/admin'):
             self.assertNotIn(forbidden, service)
+
+    def test_compatibility_codex_requires_real_sdk_native_binary(self):
+        for path in ['/opt/bin/codex.js', '/opt/bin/codex.mjs', '/opt/bin/codex.cjs', '/opt/bin/codex',
+                     SDK.replace('x86_64', 'aarch64'), SDK.replace('/bin/', '/other/')]:
+            self.assertEqual(svc.options(ARGS + ['--verified-engine', 'native', '--codex-bin', path]).bins['codexBin'], path)
+            with self.assertRaisesRegex(RuntimeError, 'SDK'):
+                svc.options(ARGS + ['--verified-engine', 'codex', '--codex-bin', path])
+        arm = SDK.replace('x64/', 'arm64/').replace('x86_64', 'aarch64')
+        self.assertEqual(svc.options(ARGS + ['--verified-engine', 'codex', '--codex-bin', arm]).bins['codexBin'], arm)
 
     def test_untrusted_path_component_or_hardlink(self):
         for mode, uid, count in ((stat.S_IFLNK | 0o755, 0, 1), (stat.S_IFDIR | 0o775, 0, 1),
@@ -124,6 +135,102 @@ class InputsAndUnits(Offline):
         self.patch(svc.os, 'getxattr', return_value=svc.default_acl(5))
         with self.assertRaises(RuntimeError):
             svc.private_dir(10, 'home', 22, 23, False)
+
+
+class Login(Offline):
+    def request(self, engine='codex', action='login', *extra):
+        return svc.auth_options(ARGS + ['--engine', engine, '--action', action, *extra])
+
+    def test_auth_plan_is_pure_and_only_official_verbs_are_available(self):
+        self.patch(svc, 'trusted', side_effect=AssertionError)
+        self.patch(svc, 'controller', side_effect=AssertionError)
+        self.patch(svc.os, 'getuid', side_effect=AssertionError)
+        for engine, login, status in [('native', 'codex login --device-auth', 'codex login status'),
+                                      ('codex', 'codex login --device-auth', 'codex login status'),
+                                      ('claude', 'claude auth login', 'claude auth status --text'),
+                                      ('agy', 'agy login --no-browser', 'agy login --status')]:
+            for verb, command in [('login', login), ('status', status)]:
+                result = svc.execute(self.request(engine, verb))
+                self.assertEqual(result['mode'], 'auth-plan')
+                self.assertEqual(result['command'], command.split())
+                self.assertNotIn('Bin', str(result))
+        with patch('sys.stderr', new=io.StringIO()):
+            for extra in (['--apply'], ['--node', '/usr/bin/sh'], ['--engine', 'shell'], ['--action', 'logout'],
+                          ['--run'], ['--with-api-key'], ['--verified-engine', 'native'], ['--', '-c', 'exit']):
+                with self.assertRaises(SystemExit):
+                    self.request('native', 'login', *extra)
+
+    def test_independent_login_uses_only_trusted_binaries(self):
+        self.patch(svc, 'trusted')
+        with patch('builtins.open', mock_open(read_data=b'\x7fELF')):
+            self.assertEqual(svc.auth_command('codex', 'login', {'codexBin': SDK}), [SDK, 'login', '--device-auth'])
+            self.assertEqual(svc.auth_command('native', 'status', {'codexBin': '/opt/bin/codex'}),
+                             ['/opt/bin/codex', 'login', 'status'])
+        with patch('builtins.open', mock_open(read_data=b'#!/bin/sh')), self.assertRaisesRegex(RuntimeError, '原生'):
+            svc.programs({'cloudcliEntry': svc.CLOUDCLI, 'codexBin': SDK, 'engines': ['codex']}, svc.NODE)
+        for invalid in (None, '/opt/cli/codex.js', '/usr/bin/bash', '/home/workspace/codex', '/opt/a/../codex'):
+            with self.assertRaises(RuntimeError):
+                svc.auth_command('native', 'login', {'codexBin': invalid})
+        with patch('builtins.open', mock_open(read_data=b'#!/bin/sh')), self.assertRaisesRegex(RuntimeError, '原生'):
+            svc.auth_command('agy', 'login', {'agyBin': '/opt/bin/agy'})
+        with self.assertRaises(RuntimeError):
+            svc.auth_command('native', 'shell')
+
+    def test_transient_unit_inherits_full_isolation_and_never_takes_client_arguments(self):
+        args = svc.options(ARGS + LIMITS + ['--codex-bin', SDK])
+        config = svc.worker_config(args, Entry(pw_uid=22, pw_gid=23), 24)
+        login = svc.auth_unit(args, config, 'native', 'login')
+        status = svc.auth_unit(args, config, 'native', 'status')
+        self.assertEqual(login[:4], ['/usr/bin/systemd-run', '--quiet', '--wait', '--collect'])
+        self.assertIn('--pty', login)
+        self.assertNotIn('--pty', status)
+        self.assertNotIn('--pipe', login)
+        self.assertIn('--property=StandardOutput=null', status)
+        self.assertIn('--property=StandardError=null', status)
+        self.assertIn('--property=RuntimeMaxSec=600s', login)
+        for item in svc.isolation(args, config):
+            self.assertIn('--property=' + item, login)
+            self.assertIn('--property=' + item, status)
+            self.assertIn(item, svc.units(args, config)['service'].splitlines())
+        name = svc.service_name(ID)
+        self.assertIn('--property=Conflicts=' + name + '.socket ' + name + '.service', login)
+        self.assertEqual(login[login.index('--') + 1:], ['/usr/bin/env', '-i', '/usr/bin/python3', '-ISB',
+                         '/etc/smartrouter/guards/' + ID + '.py', '--check-login', ID, '200', svc.NODE, 'native', 'login'])
+        for arg in ('--shell', '--scope', 'journal', 'SSH_AUTH_SOCK', 'NODE_OPTIONS', 'workspace', SDK):
+            self.assertNotIn(arg, str(login))
+
+    def test_unprivileged_login_guard_drops_environment_and_enforces_runtime_checks(self):
+        args = svc.options(ARGS + LIMITS + ['--codex-bin', SDK])
+        cfg = svc.worker_config(args, Entry(pw_uid=300, pw_gid=301), 302)
+        runtime = self.patch(svc, 'runtime_check', return_value=cfg)
+        self.patch(svc, 'trusted')
+        self.patch(svc.os, 'chdir')
+        self.patch(Path, 'mkdir')
+        self.patch(Path, 'lstat', return_value=Entry(st_uid=300, st_gid=301, st_mode=stat.S_IFDIR | 0o700))
+        self.patch(svc.os, 'isatty', return_value=True)
+        self.patch(svc.termios, 'tcgetattr', return_value=[0, 0, 0, 0xffff])
+        attrs = self.patch(svc.termios, 'tcsetattr')
+        execute = self.patch(svc.os, 'execve')
+        status = self.patch(Path, 'read_text', return_value='NoNewPrivs:\t1\nCapEff:\t00\nCapPrm:\t00\nCapBnd:\t00\nCapAmb:\t00')
+        with (patch.dict(os.environ, {'HOME': '/home/admin', 'TEST_PRIVATE_ENV': 'forbidden'}),
+             patch('builtins.open', mock_open(read_data=b'\x7fELF'))):
+            svc.login_guard(ID, 200, svc.NODE, 'codex', 'login')
+        runtime.assert_called_once_with(ID, 200, svc.NODE, auth=True)
+        self.assertFalse(attrs.call_args.args[2][3] & (svc.termios.ECHO | svc.termios.ECHONL))
+        binary, argv, env = execute.call_args.args
+        self.assertEqual(binary, SDK)
+        self.assertEqual(argv, [SDK, 'login', '--device-auth'])
+        self.assertEqual(env['HOME'], cfg['root'] + '/home')
+        self.assertEqual(env['CODEX_HOME'], cfg['root'] + '/home/.codex')
+        self.assertEqual(env['HISTFILE'], '/dev/null')
+        self.assertEqual(env['TMPDIR'], cfg['root'] + '/home/tmp')
+        self.assertEqual(env['XDG_RUNTIME_DIR'], cfg['root'] + '/tmp')
+        self.assertNotIn('TEST_PRIVATE_ENV', env)
+        self.assertNotIn('/home/admin', str(env))
+        status.return_value = 'NoNewPrivs:\t0'
+        with self.assertRaisesRegex(RuntimeError, '权限'):
+            svc.login_guard(ID, 200, svc.NODE, 'codex', 'login')
+        self.assertEqual(execute.call_count, 1)
 
 
 class Resources(Offline):
@@ -230,6 +337,7 @@ class Deployment(Offline):
         self.config = svc.ETC / 'workers' / (ID + '.json')
         self.override = ''
         self.activation_failure = False
+        self.socket_active, self.socket_disabled = False, True
 
     def command(self, *argv, **kwargs):
         self.events.append(' '.join(argv[:2]))
@@ -251,7 +359,12 @@ class Deployment(Offline):
             path = svc.UNITS / argv[2]
             if not path.exists():
                 return 'LoadState=not-found'
-            return f'LoadState=loaded\nActiveState=inactive\nFragmentPath={path}\nDropInPaths={self.override}'
+            if '--property=UnitFileState' in argv:
+                return 'disabled' if self.socket_disabled else 'enabled'
+            state = 'active' if self.socket_active and path.suffix == '.socket' else 'inactive'
+            return f'LoadState=loaded\nActiveState={state}\nFragmentPath={path}\nDropInPaths={self.override}'
+        elif argv[:2] == ('systemctl', 'disable'):
+            self.socket_active, self.socket_disabled = False, True
         elif argv[:2] == ('systemctl', 'enable') and self.activation_failure:
             raise RuntimeError('activation failed')
         elif argv[0] not in ('systemctl', 'systemd-analyze'):
@@ -314,6 +427,99 @@ class Deployment(Offline):
             self.deploy('--user-id', 'f' * 16)
         self.assertNotIn('systemctl enable', self.events)
         self.assertNotIn('systemctl stop', self.events)
+
+    def prepare_auth(self, action='status'):
+        self.deploy(*LIMITS, '--codex-bin', SDK)
+        self.events.clear()
+        self.patch(svc, 'controller', return_value=OWNER)
+        self.patch(svc.os, 'geteuid', return_value=0)
+        self.patch(svc, 'auth_command', return_value=[SDK, 'login', 'status'])
+        svc.subprocess.run.side_effect = lambda *a, **k: self.events.append('auth') or Entry(returncode=0)
+        return svc.auth_options(ARGS + ['--engine', 'codex', '--action', action, '--run-auth'])
+
+    def test_auth_requires_current_registered_installation_and_repeated_verification(self):
+        request = self.prepare_auth()
+        registry = json.loads(svc.REGISTRY.read_bytes())
+        row = registry['users'][ID]
+        self.assertEqual((row['node'], row['tasksMax']), (svc.NODE, 200))
+        saved = self.config.read_bytes()
+        for field, value in [('tasksMax', 37), ('node', '/opt/alt/node'), ('account', 'new')]:
+            changed = dict(row, **{field: value})
+            svc.REGISTRY.write_bytes(svc.json_data(dict(registry, users={ID: changed})))
+            with self.assertRaises(RuntimeError):
+                svc.execute(request)
+        svc.REGISTRY.write_bytes(svc.json_data(registry))
+        self.config.write_bytes(saved + b'\n')
+        with self.assertRaises(RuntimeError):
+            svc.execute(request)
+        self.config.write_bytes(saved)
+        guard = svc.ETC / 'guards' / (ID + '.py')
+        guard.write_text('# outdated guard')
+        with self.assertRaises(RuntimeError):
+            svc.execute(request)
+        self.assertNotIn('auth', self.events)
+        self.assertNotIn('systemctl disable', self.events)
+
+    def test_old_registration_must_upgrade_explicitly(self):
+        request = self.prepare_auth()
+        registry = json.loads(svc.REGISTRY.read_bytes())
+        registry['users'][ID].pop('tasksMax')
+        registry['users'][ID].pop('node')
+        svc.REGISTRY.write_bytes(svc.json_data(registry))
+        with self.assertRaisesRegex(RuntimeError, '更新部署'):
+            svc.execute(request)
+        with self.assertRaisesRegex(RuntimeError, 'replace'):
+            self.deploy(*LIMITS, '--codex-bin', SDK)
+        self.assertEqual(self.deploy(*LIMITS, '--codex-bin', SDK, '--replace'), 'installed')
+        self.assertEqual(svc.auth_deployment(request).tasks_max, 200)
+        self.assertNotIn('auth', self.events)
+
+    def test_auth_disables_active_socket_and_never_changes_engine_authorizations(self):
+        request = self.prepare_auth()
+        self.socket_active = True
+        original = self.config.read_bytes()
+        before = svc.REGISTRY.read_bytes()
+        for _ in range(2):
+            self.assertEqual(svc.execute(request)['status'], 'signed-in')
+            self.assertEqual(self.config.read_bytes(), original)
+            self.assertEqual(svc.REGISTRY.read_bytes(), before)
+            self.assertEqual(json.loads(original)['engines'], [])
+            self.assertFalse(self.socket_active)
+        self.assertEqual(self.events.count('systemctl disable'), 1)
+        self.assertLess(self.events.index('systemctl stop'), self.events.index('auth'))
+        self.assertNotIn('systemctl enable', self.events)
+        opts = svc.subprocess.run.call_args.kwargs
+        for fd in ('stdin', 'stdout', 'stderr'):
+            self.assertEqual(opts[fd], svc.subprocess.DEVNULL)
+        self.assertEqual(set(opts['env']), {'PATH', 'LANG', 'TERM'})
+        self.assertTrue(opts['close_fds'])
+        self.assertNotIn('shell', opts)
+
+    def test_auth_refuses_pipes_or_socket_that_can_be_reactivated(self):
+        request = self.prepare_auth('login')
+        tty = self.patch(svc.os, 'isatty', return_value=False)
+        with self.assertRaisesRegex(RuntimeError, '终端'):
+            svc.execute(request)
+        tty.return_value = True
+        self.socket_disabled = False
+        with self.assertRaisesRegex(RuntimeError, '激活'):
+            svc.execute(request)
+        self.socket_disabled = True
+        (svc.SOCKETS / (ID + '.sock')).touch()
+        with self.assertRaisesRegex(RuntimeError, '激活'):
+            svc.execute(request)
+        self.assertNotIn('auth', self.events)
+
+    def test_login_failure_never_restarts_worker(self):
+        request = self.prepare_auth('login')
+        self.socket_active = True
+        self.patch(svc.os, 'isatty', return_value=True)
+        svc.subprocess.run.side_effect = lambda *a, **k: Entry(returncode=1)
+        with self.assertRaisesRegex(RuntimeError, '未通过'):
+            svc.execute(request)
+        self.assertFalse(self.socket_active)
+        self.assertNotIn('systemctl enable', self.events)
+        self.assertEqual(json.loads(self.config.read_bytes())['engines'], [])
 
     def test_two_accounts_share_only_supplementary_group(self):
         self.deploy()

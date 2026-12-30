@@ -2,7 +2,7 @@
 """Prepare one SmartRouter worker. The default plan has no side effects.
 
 Run as documented in docs/EXECUTION-SERVICE.md, never with client-supplied paths.
-Only the read-only --check-runtime entry point runs inside the worker unit.
+The worker and temporary login unit run dedicated checks without root privileges.
 """
 import argparse
 import ctypes
@@ -16,6 +16,7 @@ import stat
 import struct
 import subprocess
 import sys
+import termios
 import tempfile
 from pathlib import Path
 
@@ -52,6 +53,20 @@ def check_path(path):
             and not {'.', '..'}.intersection(path.split('/')), '程序须为 /usr 或 /opt 下规范绝对路径')
 
 
+def require_sdk_binary(path):
+    # The gateway additionally resolves the actual vendor package and compares dev/ino at startup.
+    require(any(path.endswith(f'/@openai/codex-linux-{arch}/vendor/{cpu}-unknown-linux-musl/bin/codex')
+                for arch, cpu in [('x64', 'x86_64'), ('arm64', 'aarch64')]),
+            'CloudCLI Codex 须使用 SDK 安装的 Linux 原生二进制，不能用脚本或其他启动器')
+
+
+def check_identity_args(args):
+    check_id(args.user_id)
+    for name in (args.account, args.gateway_user):
+        require(re.fullmatch('[a-z][a-z0-9_-]{0,30}', name) and name not in RESERVED, '无效的 Linux 账号')
+    require(args.account != args.gateway_user, '执行账号不得与控制网关账号相同')
+
+
 def options(argv):
     parser = argparse.ArgumentParser(description='默认仅打印执行服务部署计划', allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -71,10 +86,7 @@ def options(argv):
         parser.add_argument('--' + option, type=int, dest=key)
     parser.add_argument('--tasks-max', type=int, default=512)
     args = parser.parse_args(argv)
-    check_id(args.user_id)
-    for name in (args.account, args.gateway_user):
-        require(re.fullmatch('[a-z][a-z0-9_-]{0,30}', name) and name not in RESERVED, '无效的 Linux 账号')
-    require(args.account != args.gateway_user, '执行账号不得与控制网关账号相同')
+    check_identity_args(args)
     args.limits = {key: vars(args)[key] for key in LIMITS if vars(args)[key] is not None}
     for key, value in args.limits.items():
         low, high = LIMITS[key]
@@ -84,6 +96,8 @@ def options(argv):
     args.bins = {key: vars(args)[key] for key in sorted(set(BINS.values())) if vars(args)[key]}
     for engine in args.engines:
         require(BINS[engine] in args.bins, f'{engine} 尚未指定 {BINS[engine]}')
+    if 'codex' in args.engines:
+        require_sdk_binary(args.bins['codexBin'])
     for path in [args.node, args.cloudcli_entry, *args.bins.values()]:
         check_path(path)
     return args
@@ -109,27 +123,20 @@ def service_name(user_id):
     return 'smartrouter-worker-' + user_id
 
 
-def units(args, config):
-    uid, root, limits = args.user_id, config['root'], config['limits']
-    name = service_name(uid)
+def worker_environment(account, root, node):
     home, tmp = root + '/home', root + '/tmp'
-    env = {'HOME': home, 'USER': args.account, 'LOGNAME': args.account,
-           'PATH': str(Path(args.node).parent) + ':/usr/bin:/bin',
+    return {'HOME': home, 'USER': account, 'LOGNAME': account,
+           'PATH': str(Path(node).parent) + ':/usr/bin:/bin',
            'LANG': 'C.UTF-8', 'TMPDIR': tmp, 'TMP': tmp, 'TEMP': tmp,
            'CODEX_HOME': home + '/.codex', 'XDG_RUNTIME_DIR': tmp,
            'XDG_CACHE_HOME': home + '/.cache', 'XDG_CONFIG_HOME': home + '/.config',
            'XDG_DATA_HOME': home + '/.local/share', 'XDG_STATE_HOME': home + '/.local/state'}
-    command = ['/usr/bin/env', '-i', *(k + '=' + v for k, v in env.items()),
-               args.node, GATEWAY, 'worker', '--config', f'{ETC}/workers/{uid}.json']
-    socket = [
-        '[Unit]', 'Description=SmartRouter worker socket ' + uid, '', '[Socket]',
-        'ListenStream=' + config['socket'], 'SocketUser=' + args.gateway_user,
-        'SocketMode=0600', 'DirectoryMode=0755', 'Accept=no', 'RemoveOnStop=yes',
-        'Service=' + name + '.service', '', '[Install]', 'WantedBy=sockets.target', '',
-    ]
+
+
+def isolation(args, config):
+    root, limits = config['root'], config['limits']
+    tmp = root + '/tmp'
     service = [
-        '[Unit]', 'Description=SmartRouter worker ' + uid, 'Requires=' + name + '.socket',
-        'After=' + name + '.socket', 'PartOf=' + name + '.socket', '', '[Service]',
         'Type=exec', 'User=' + args.account, 'Group=' + args.account, 'SupplementaryGroups=' + SHARED,
         'WorkingDirectory=' + root, 'UMask=0077', 'NoNewPrivileges=yes',
         'CapabilityBoundingSet=', 'AmbientCapabilities=', 'ProtectSystem=strict', 'ProtectHome=yes',
@@ -142,8 +149,7 @@ def units(args, config):
         'BindPaths=' + tmp + ':/tmp:norbind', 'ReadWritePaths=/tmp',
         'InaccessiblePaths=-/var/tmp -/dev/shm -/run/smartrouter -/run/dbus -/run/systemd/private',
         'InaccessiblePaths=-/etc/claudefans -/var/lib/claudefans -/var/lib/safe-code -/mnt/safe-code',
-        'StandardInput=null', 'StandardOutput=null', 'StandardError=journal', 'LimitCORE=0',
-        'LogRateLimitIntervalSec=30s', 'LogRateLimitBurst=40', 'KillMode=control-group',
+        'LimitCORE=0', 'KillMode=control-group',
         'TimeoutStopSec=20s', 'SendSIGKILL=yes', 'Restart=no', 'OOMPolicy=kill',
         'TasksMax=' + str(args.tasks_max),
     ]
@@ -151,6 +157,28 @@ def units(args, config):
         service += [f"CPUQuota={limits['cpuPercent']}%", 'CPUQuotaPeriodSec=100ms']
     if 'memoryMiB' in limits:
         service += [f"MemoryMax={limits['memoryMiB']}M", 'MemorySwapMax=0']
+    return service
+
+
+def units(args, config):
+    uid = args.user_id
+    name = service_name(uid)
+    env = worker_environment(args.account, config['root'], args.node)
+    command = ['/usr/bin/env', '-i', *(k + '=' + v for k, v in env.items()),
+               args.node, GATEWAY, 'worker', '--config', f'{ETC}/workers/{uid}.json']
+    socket = [
+        '[Unit]', 'Description=SmartRouter worker socket ' + uid, '', '[Socket]',
+        'ListenStream=' + config['socket'], 'SocketUser=' + args.gateway_user,
+        'SocketMode=0600', 'DirectoryMode=0755', 'Accept=no', 'RemoveOnStop=yes',
+        'Service=' + name + '.service', '', '[Install]', 'WantedBy=sockets.target', '',
+    ]
+    service = [
+        '[Unit]', 'Description=SmartRouter worker ' + uid, 'Requires=' + name + '.socket',
+        'After=' + name + '.socket', 'PartOf=' + name + '.socket', '', '[Service]',
+        *isolation(args, config),
+        'StandardInput=null', 'StandardOutput=null', 'StandardError=journal',
+        'LogRateLimitIntervalSec=30s', 'LogRateLimitBurst=40',
+    ]
     # The guard runs as the worker without privileges. env execs Node in place, preserving fd 3.
     service += [f'ExecStartPre=/usr/bin/env -i /usr/bin/python3 -ISB {ETC}/guards/{uid}.py '
                 f'--check-runtime {uid} {args.tasks_max} {args.node}', 'ExecStart=' + ' '.join(command), '']
@@ -215,6 +243,12 @@ def json_data(value):
     return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
 
 
+def trusted_binary(path):
+    trusted(Path(path), access=5)
+    with open(path, 'rb') as source:
+        require(source.read(4) == b'\x7fELF', '须使用 Linux 原生二进制')
+
+
 def programs(config, node):
     paths = {'node': node, 'gateway': GATEWAY, 'cloudcliEntry': config['cloudcliEntry']}
     for key in set(BINS.values()):
@@ -222,6 +256,10 @@ def programs(config, node):
             paths[key] = config[key]
     for key, path in paths.items():
         check_path(path)
+        if key == 'codexBin' and 'codex' in config.get('engines', []):
+            require_sdk_binary(path)
+            trusted_binary(path)
+            continue
         script = key in {'gateway', 'cloudcliEntry'} or (
             key == 'codexBin' and path.endswith(('.js', '.mjs', '.cjs')))
         trusted(Path(path), access=4 if script else 5)
@@ -352,7 +390,7 @@ def cgroup_limits(directory, limits, tasks):
                 'MemoryMax 或 MemorySwapMax 未生效')
 
 
-def runtime_check(user_id, tasks, node):
+def runtime_check(user_id, tasks, node, *, auth=False):
     check_id(user_id)
     path = ETC / 'workers' / (user_id + '.json')
     trusted(path, mode=0o644)
@@ -365,10 +403,12 @@ def runtime_check(user_id, tasks, node):
     programs(config, node)
     directories(config, False)
     cgroup = Path('/proc/self/cgroup').read_text().strip()
-    require(cgroup.startswith('0::/') and cgroup.endswith('/' + service_name(user_id) + '.service'),
+    unit = auth_name(user_id) if auth else service_name(user_id)
+    require(cgroup.startswith('0::/') and cgroup.endswith('/' + unit + '.service'),
             '执行服务须运行在专属 cgroup v2 中')
     cgroup_limits(CGROUP / cgroup[4:], config['limits'], tasks)
     disk_limit(config)
+    return config
 
 
 def run(*args, missing_ok=False):
@@ -496,12 +536,156 @@ def verify_socket(name, config, owner):
             '控制 socket 权限或归属不符')
 
 
-def deploy(args, owner):
+# Only documented one-shot authentication verbs. No shell, arbitrary arguments, API keys or tokens.
+AUTH = {
+    'native': ('codex', ('login', '--device-auth'), ('login', 'status')),
+    'codex': ('codex', ('login', '--device-auth'), ('login', 'status')),
+    'claude': ('claude', ('auth', 'login'), ('auth', 'status', '--text')),
+    'agy': ('agy', ('login', '--no-browser'), ('login', '--status')),
+}
+
+
+def auth_name(user_id):
+    return 'smartrouter-login-' + user_id
+
+
+def auth_options(argv):
+    parser = argparse.ArgumentParser(description='默认只预览独立登录或状态检查', allow_abbrev=False)
+    parser.add_argument('--user-id', required=True)
+    parser.add_argument('--account', required=True)
+    parser.add_argument('--gateway-user', required=True)
+    parser.add_argument('--engine', required=True, choices=tuple(AUTH))
+    parser.add_argument('--action', required=True, choices=('login', 'status'))
+    parser.add_argument('--run-auth', action='store_true', help='确认已在管理端停用此用户，停服并执行所选单次操作')
+    args = parser.parse_args(argv)
+    check_identity_args(args)
+    return args
+
+
+def auth_command(engine, action, config=None):
+    require(engine in AUTH and action in ('login', 'status'), '登录动作无效')
+    program, login, status = AUTH[engine]
+    path = program
+    if config is not None:
+        path = config.get(BINS[engine])
+        require(path and Path(path).name == program, f'请先配置 root 维护的 {program} 独立二进制')
+        check_path(path)
+        if engine == 'codex':
+            require_sdk_binary(path)
+        trusted_binary(path)
+    return [path, *(login if action == 'login' else status)]
+
+
+def auth_deployment(request):
+    # No caller-controlled roots, binaries or extra CLI arguments. Reconstruct the full
+    # target from root-owned files and verify it against the same deployment code.
+    path = ETC / 'workers' / (request.user_id + '.json')
+    trusted(REGISTRY, mode=0o600)
+    row = json.loads(REGISTRY.read_bytes())['users'].get(request.user_id)
+    require(row and row['account'] == request.account, '用户尚未登记或账号不符')
+    require('node' in row and 'tasksMax' in row, '请先用当前脚本更新部署，再尝试独立登录')
+    trusted(path, mode=0o644)
+    config = json.loads(path.read_bytes())
+    argv = ['--verify', '--user-id', request.user_id, '--account', request.account,
+            '--gateway-user', request.gateway_user, '--node', row['node'], '--tasks-max', str(row['tasksMax']),
+            '--cloudcli-entry', config['cloudcliEntry']]
+    for name in ('codex', 'claude', 'agy'):
+        if name + 'Bin' in config:
+            argv.extend(['--' + name + '-bin', config[name + 'Bin']])
+    for engine in config['engines']:
+        argv.extend(['--verified-engine', engine])
+    for option, key in zip(('cpu-percent', 'memory-mib', 'disk-mib'), LIMITS):
+        if key in row['limits']:
+            argv.extend(['--' + option, str(row['limits'][key])])
+    return options(argv)
+
+
+def auth_unit(args, config, engine, action):
+    name = service_name(args.user_id)
+    conflicts = name + '.socket ' + name + '.service'
+    settings = [*isolation(args, config), 'Conflicts=' + conflicts, 'Before=' + conflicts, 'RuntimeMaxSec=600s']
+    if action == 'status':
+        settings.extend(['StandardInput=null', 'StandardOutput=null', 'StandardError=null'])
+    return ['/usr/bin/systemd-run', '--quiet', '--wait', '--collect', '--unit=' + auth_name(args.user_id),
+            *(['--pty'] if action == 'login' else []), *('--property=' + prop for prop in settings),
+            '--', '/usr/bin/env', '-i', '/usr/bin/python3', '-ISB', f'{ETC}/guards/{args.user_id}.py',
+            '--check-login', args.user_id, str(args.tasks_max), args.node, engine, action]
+
+
+def require_paused(name, config):
+    for suffix in ('socket', 'service'):
+        require(unit_status(name + '.' + suffix) == 'inactive', '必须先完全停止用户服务和 socket')
+    enabled = run('systemctl', 'show', name + '.socket', '--property=UnitFileState', '--value')
+    require(enabled == 'disabled' and not exists(Path(config['socket'])), '用户派发仍可能被激活，拒绝登录')
+
+
+def run_auth(args, config, owner, request):
+    name = service_name(args.user_id)
+    login = auth_name(args.user_id) + '.service'
+    auth_command(request.engine, request.action, config)
+    unit_status(login, absent=True)
+    interactive = request.action == 'login'
+    if interactive:
+        require(all(os.isatty(n) for n in range(3)), '请在独占、无录制的终端执行登录，禁止管道或重定向')
+    if unit_status(name + '.socket') == 'active':
+        verify_socket(name, config, owner)
+        stop_worker(name)
+    require_paused(name, config)
+    io = {} if interactive else dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        result = subprocess.run(auth_unit(args, config, request.engine, request.action),
+                                cwd='/', timeout=650, close_fds=True, check=False, **io,
+                                env={'PATH': SYSTEM_PATH, 'LANG': 'C.UTF-8', 'TERM': 'dumb'})
+    except (KeyboardInterrupt, subprocess.TimeoutExpired):
+        # Even if the relay vanishes, RuntimeMaxSec and KillMode terminate the full unit.
+        if run('systemctl', 'show', login, '--property=Transient', '--value') == 'yes':
+            run('systemctl', 'stop', login)
+        raise RuntimeError('独立登录已中断，请核对单元已停止') from None
+    require_paused(name, config)
+    require(result.returncode == 0, '登录或状态检查未通过，请保持引擎关闭。用户服务未自动恢复。')
+    return 'login-completed' if interactive else 'signed-in'
+
+
+def auth_environment(config, node):
+    env = worker_environment(config['account'], config['root'], node)
+    # Mirror userEnvironment() in the gateway. The first login can precede worker activation.
+    home = env['HOME']
+    tmp = home + '/tmp'
+    Path(tmp).mkdir(mode=0o700, exist_ok=True)
+    st = Path(tmp).lstat()
+    require(stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700 and
+            (st.st_uid, st.st_gid) == (config['uid'], config['gid']), '用户临时目录不安全')
+    env.update({'USERPROFILE': home, 'TMPDIR': tmp, 'TEMP': tmp, 'TMP': tmp,
+                'APPDATA': home + '/AppData/Roaming', 'LOCALAPPDATA': home + '/AppData/Local',
+                'TERM': 'dumb', 'NO_COLOR': '1', 'HISTFILE': '/dev/null', 'BROWSER': '/usr/bin/false'})
+    return env
+
+
+def login_guard(user_id, tasks, node, engine, action):
+    # Invoked by systemd in the target UID and mount namespace. Verify live kernel
+    # settings before passing the independent terminal to the root-maintained CLI.
+    config = runtime_check(user_id, tasks, node, auth=True)
+    status = Path('/proc/self/status').read_text()
+    require(re.search(r'^NoNewPrivs:\s+1$', status, re.M) and
+            all(re.search('^' + field + r':\s+0+$', status, re.M)
+                for field in ('CapEff', 'CapPrm', 'CapBnd', 'CapAmb')), '独立登录进程权限异常')
+    command = auth_command(engine, action, config)
+    if action == 'login':
+        require(all(os.isatty(n) for n in range(3)), '缺少隔离终端')
+        attrs = termios.tcgetattr(0)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(0, termios.TCSANOW, attrs)
+    env = auth_environment(config, node)
+    os.chdir('/')  # Do not load project-specific login settings.
+    os.execve(command[0], command, env)
+
+
+def deploy(args, owner, *, auth=None):
     uid = args.user_id
     name = service_name(uid)
     paths = [ETC / 'workers' / (uid + '.json'), ETC / 'guards' / (uid + '.py'),
              UNITS / (name + '.service'), UNITS / (name + '.socket')]
-    programs({'cloudcliEntry': args.cloudcli_entry, **args.bins}, args.node)
+    programs({'cloudcliEntry': args.cloudcli_entry, 'engines': args.engines, **args.bins}, args.node)
     require({'cpu', 'memory', 'pids'} <= set((CGROUP / 'cgroup.controllers').read_text().split()),
             '需要包含 cpu、memory 和 pids 的 cgroup v2')
     registry, config = enroll(args, owner, paths)
@@ -516,11 +700,14 @@ def deploy(args, owner):
         else:
             current.append(None)
     existing = 'limits' in row or any(value is not None for value in current)
-    same = current == blobs and row.get('limits') == config['limits']
+    settings = {'limits': config['limits'], 'node': args.node, 'tasksMax': args.tasks_max}
+    same = current == blobs and all(row.get(k) == value for k, value in settings.items())
     if args.verify or (same and not args.replace):
         require(same, '已安装配置与完整目标参数不符')
         directories(config, False)
         disk_limit(config)
+        if auth is not None:
+            return run_auth(args, config, owner, auth)
         verify_socket(name, config, owner)
         return 'verified'
     require(not existing or args.replace, '修改现有配置须带 --replace，停机并重设所有引擎和限制')
@@ -534,7 +721,7 @@ def deploy(args, owner):
     # Record the verified quota even if a later step fails, so a retry can safely reconcile it.
     for path, blob in zip(paths, blobs):
         write_file(path, blob)
-    row['limits'] = config['limits']
+    row.update(settings)
     write_file(REGISTRY, json_data(registry), 0o600)
     run('systemd-analyze', 'verify', '--man=no', str(paths[2]), str(paths[3]))
     run('systemctl', 'daemon-reload')
@@ -550,20 +737,30 @@ def deploy(args, owner):
 
 
 def execute(args):
-    if not (args.apply or args.verify):
+    auth = args if hasattr(args, 'run_auth') else None
+    if auth is not None and not auth.run_auth:
+        return {'mode': 'auth-plan', 'userId': auth.user_id, 'account': auth.account,
+                'engine': auth.engine, 'action': auth.action, 'command': auth_command(auth.engine, auth.action),
+                'notice': '未读取主机或凭据。请先在管理端停用用户。--run-auth 会停服，完成后不会自动恢复或授权引擎。'}
+    if auth is None and not (args.apply or args.verify):
         return plan(args)
+    apply = auth is None and args.apply
     require(sys.platform == 'linux' and os.geteuid() == 0, '应用或核验须在目标 Linux 上由 root 执行')
     owner = controller(args)
-    if args.apply:
+    if apply:
         os.umask(0o077)
-    root_directory(ETC, 0o755, args.apply)
+    root_directory(ETC, 0o755, apply)
     lock = os.open(ETC, READ_DIR)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         trusted(UNITS, directory=True)
         for path, mode in [(REGISTRY.parent, 0o700), (ETC / 'workers', 0o755), (ETC / 'guards', 0o755),
                            (DATA, 0o755), (USERS, 0o711), (SOCKETS, 0o755)]:
-            root_directory(path, mode, args.apply)
+            root_directory(path, mode, apply)
+        if auth is not None:
+            result = deploy(auth_deployment(auth), owner, auth=auth)
+            return {'userId': auth.user_id, 'engine': auth.engine, 'status': result,
+                    'notice': '用户服务维持停用。请独立核验登录、权限和订阅范围，再按完整配置恢复部署。'}
         return {'userId': args.user_id, 'status': deploy(args, owner),
                 'notice': '仅确认部署和 socket。实际 cgroup 于启动前校验，引擎须另行验收。'}
     finally:
@@ -574,7 +771,11 @@ def main(argv):
     if len(argv) == 4 and argv[0] == '--check-runtime':
         runtime_check(argv[1], int(argv[2]), argv[3])
         return
-    print(json.dumps(execute(options(argv)), ensure_ascii=False, indent=2))
+    if len(argv) == 6 and argv[0] == '--check-login':
+        login_guard(argv[1], int(argv[2]), argv[3], argv[4], argv[5])
+        return
+    request = auth_options(argv[1:]) if argv[:1] == ['auth'] else options(argv)
+    print(json.dumps(execute(request), ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

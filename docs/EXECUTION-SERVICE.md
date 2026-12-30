@@ -2,7 +2,7 @@
 
 本页面向负责目标 Linux 服务器的管理员。脚本 [execution_service.py](../vps/gateway/execution_service.py) 为每个 SmartRouter 用户准备独立 Linux 账号和执行服务。同一用户的多把 Key 共享 UID、HOME 和用户限额。项目仍按 Key 校验归属，但同一 UID 的命令具备相同的系统文件权限。需要互相隔离的两人应分配两个用户。
 
-当前结果来自临时目录里的离线测试。没有在目标服务器创建真实账号或验证模型登录。上线前必须完成下方双用户验收。
+当前结果来自隔离的 Linux 进程与离线模型测试。没有在目标服务器创建真实账号或验证模型登录。上线前必须完成下方双用户验收。
 
 ## 准备工作
 
@@ -20,18 +20,19 @@
 ```sh
 python3 -ISB vps/gateway/execution_service.py \
   --user-id 0123456789abcdef --account sr_alice --gateway-user workspace \
-  --cpu-percent 125 --memory-mib 2048 --disk-mib 4096 --tasks-max 512
+  --cpu-percent 125 --memory-mib 2048 --disk-mib 4096 --tasks-max 512 \
+  --codex-bin /opt/safe-code/cloudcli/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
 ```
 
 1. 确认计划后由 root 用相同参数加 `--apply`。首次登记必须关闭全部引擎。脚本使用 [useradd](https://manpages.debian.org/bookworm/passwd/useradd.8.en.html) 创建锁定密码、禁止交互登录的系统账号及私有主组，只允许一个附加组 `sr-shared`。已有同名账号、组和未登记的目录或单元都不能直接接管。多次运行同一配置只做核验。
 2. 用原参数将 `--apply` 换成 `--verify`，检查账号、组、文件归属、默认 ACL、硬配额、单元来源和 socket。该检查需要 root 读取登记表，不会创建身份、启动服务或连接模型。配置通过不代表引擎可用。
-3. 由该用户在管理员监督下完成供应商允许的独立登录和验证。使用受控的一次性登录流程，确保进程已切换到专属 UID、私有主组和唯一公共附加组，清空管理端环境，使用同一私有 HOME、CODEX_HOME 和临时目录。不可为此开启交互式 shell、复制管理员配置、导入管理员登录凭据或让用户使用控制网关账号。没有合法、可验证的独立登录方式时，该引擎保持关闭。
+3. 按[独立登录流程](EXECUTION-LOGIN.md)由该用户在管理员监督下完成供应商允许的登录和验证。使用受控的一次性登录流程，确保进程已切换到专属 UID、私有主组和唯一公共附加组，清空管理端环境，使用同一私有 HOME、CODEX_HOME 和临时目录。不可为此开启交互式 shell、复制管理员配置、导入管理员登录凭据或让用户使用控制网关账号。没有合法、可验证的独立登录方式时，该引擎保持关闭。
 4. 进入维护窗口，等待请求排空并在管理端停用该用户。使用完整原参数加 `--apply --replace` 及下表中已验证的引擎参数。重复指定 `--verified-engine` 可启用多项。成功后重新核验，验收通过再恢复该用户。
 
 | 引擎 | 经独立验证后追加的参数 |
 | --- | --- |
-| 原生 Codex | `--verified-engine native --codex-bin /opt/llm/codex.js` |
-| CloudCLI Codex | `--verified-engine codex --codex-bin /opt/llm/codex.js` |
+| 原生 Codex | `--verified-engine native`，保留原 `--codex-bin` |
+| CloudCLI Codex | `--verified-engine codex`，保留原 `--codex-bin`，需匹配 SDK |
 | Claude | `--verified-engine claude --claude-bin /opt/llm/claude` |
 | Antigravity | `--verified-engine agy --agy-bin /opt/llm/agy` |
 
@@ -45,6 +46,49 @@ python3 -ISB vps/gateway/execution_service.py \
 - CPU 百分比以一个逻辑内核为 100%，125 对应最多约 1.25 个核心。内存和磁盘以 MiB 计。线程和进程共用默认 512 的 `TasksMax`，不等同于对话并发。脚本配置 [systemd 资源控制](https://man7.org/linux/man-pages/man5/systemd.resource-control.5.html)，并在 worker 启动前以实际 UID 检查组、路径、ACL、cgroup 文件和磁盘硬配额。前置检查失败会阻止启动。
 - 更新使用完整参数加 `--apply --replace`。脚本先停用 socket、停止服务并确认停止，再写入配额和配置。省略的引擎将关闭，省略的旧限制将移除。只修改管理端硬资源值会导致配置不匹配。升级本脚本也要按该流程同步各用户的核验副本。
 - 核验失败时维持停用，先用 `systemctl status smartrouter-worker-<用户 ID>.socket smartrouter-worker-<用户 ID>.service` 核查，再排查本机账户、目录权限、配额及 systemd 覆盖文件。配置或配额更新异常时不要绕过检查、手工启动 worker 或退回管理账号。确认现场没有其他 UID 或进程占用后，按已核准的旧完整参数重设并验收。首次创建中断留下的未登记账号或文件须由管理员单独核实，不做自动删除或接管。
+
+## 控制网关和兼容性
+
+网关 0.55.0 开始支持分开部署。控制端和每个执行服务须使用**同一版本、同一份已核对的网关包**。普通安装仍可运行旧 Key。将独立用户和旧 Key 放在同一控制网关时，老工作用户仍有控制网关的权限。只在受信环境保留这条过渡路径。
+
+专用实例可在维护窗口将控制端配置文件的 `executionOnly` 设为 `true` 并移除 `cloudcli` 凭据。此时网关只接收已登记 Linux 账号的用户，不派发旧 Key，不启动共享账户的探测、插话、定时派发和 CloudCLI 查询。旧 Key 和项目记录仍在。先备份、排空运行与计划，停掉原 CloudCLI 中的独立计划。切换配置不会终止外部程序已经接受的任务。使用旧安装器升级之前请先核对[迁移和回退要求](WORKBENCH-DESIGN.md#stage-10)。
+
+- 控制端持有 TLS、票据摘要、策略、并发名额和项目归属。HTTPS 与 WSS 经已登记的 Unix socket 代理。控制端丢弃客户端携带的内部身份头，不把 Bearer、浏览器子协议或 Cookie 传给 worker。公网设备和内部连接分别探活。控制连接断开或身份核对失败后，用户服务停止派发并退出。
+- 每个服务使用私有 CloudCLI 1.37.7 和 SQLite 数据库。网关在该子进程加载前把约定的监听调用定向到私有 `state/cloud.sock`，保留 CloudCLI 自己的登录、项目、消息和附件逻辑。版本、入口或监听格式不符会停止启动。服务里的 SSH 回连用私有 Unix socket，同一用户多把 Key 仍分别校验主机登记。安装包和依赖升级后要重新验证。
+- 用户的 CPU、内存或磁盘上限与本机部署不一致时暂停派发，管理员修正后重新核对。按用户并发横跨所有 Key、引擎和客户端，排队仍受服务器与 Key 的限制。用量由各用户进程按 Key 汇总，上报按日、模型和引擎的计数，不上传会话正文或原始账本。离线、停用或数据不完整时标记缺失，不将零值当作完整用量。轮换 Key 不影响用户限额。手工重置已用额度只改变统计起点。
+- 管理端“用户与执行环境”可查看当前执行状态。创建或修改独立用户后，先签发该用户的 Key，再核对服务上线、UID 和引擎。未核准的引擎不可用。收回项目再分配时，旧文件夹绑定、提示词和待发任务失效。保留历史需要同一稳定身份和原工作路径。
+- 公共技能由控制端管理，仅将获授权的目录快照发给用户服务。服务按清单复核版本和内容。同一 UID 的完全放行进程可以访问个人配置和本地副本，无法改写控制端清单及其他 UID 的私有数据。不要用公用目录保存秘密。
+
+## 模型登录与验证范围
+
+独立登录操作见[执行用户登录](EXECUTION-LOGIN.md)。SmartRouter 的 Key 只授权访问网关。供应商账号、席位、额度和允许的用途由相应提供方管理。此版本不提供管理员订阅转借、凭据分发或多用户共用个人登录的通道。没有核实许可和隔离条件时，不要启用该引擎。
+
+| 引擎 | 独立运行方式 | 本次验证 | 上线前仍需确认 |
+| --- | --- | --- | --- |
+| 原生 Codex | 以用户自己的 `CODEX_HOME` 运行 [App Server](https://learn.chatgpt.com/docs/app-server)，按 [Codex 登录说明](https://learn.chatgpt.com/docs/auth)选择个人获准的登录方式 | 实际 Linux CLI 连接隔离的固定响应模型，覆盖工具、技能、重连和权限收紧 | 本人账号与工作区授权、真实上下文和用量。参阅 [OpenAI 账号使用要求](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) |
+| CloudCLI Codex | 私有 CloudCLI + 同用户 SDK 与安装包。兼容引擎需单独核准 | 真实 Linux CLI、SDK、SQLite 和固定响应模型，含重启后的定时投递 | 独立登录、兼容会话实际模型和计费，强制上下文策略仍保持拒绝 |
+| Claude Code | 私有 CloudCLI 使用管理员指定的 Claude 程序，账号须符合 [Claude Code 登录要求](https://code.claude.com/docs/en/authentication) | 离线协议、程序选择和用量探测夹具 | 实际独立登录、适用的组织许可、模型、额度和停止行为 |
+| Antigravity | 独立 UID 下的 `agy` 及私有登录材料，见 [CLI 登录](https://antigravity.google/docs/install/) | 模拟 ACP 和策略限制 | 受限系统服务里的凭据存储、登录、额度和实际会话。依赖不可用的共享密钥环时保持关闭 |
+
+CloudCLI 兼容 Codex 通过自己的 `@openai/codex-sdk` 定位 Linux 可执行文件。`--codex-bin` 必须与其实际选择的文件一致，包含平台包里的 `codex-package.json`、`bin/codex` 和配套资源。仅替换 PATH 或指向另一份 `codex.js` 无法通过核验。原生与兼容同时启用时应使用同一文件。
+
+## 离线 Linux 复验
+
+[测试入口](../apps/gateway/scripts/linux-execution.py)只用于受控、可丢弃的 x86_64 Linux 开发环境。测试需要 mount、net、ipc、pid 命名空间、用户命名空间、POSIX ACL、tmpfs、Python、OpenSSL、iproute2、util-linux 和受信项目源码。宿主系统不创建账号或启停服务。控制器、用户临时文件、模拟身份、回环模型和一次性证书均位于测试环境。实验中的 fd 3 由监督程序提供，磁盘耗尽用每名用户 128 MiB 的独立 tmpfs 复现。它不能代替实际 systemd、ext4 配额、CPU 和内存的目标机验收。
+
+1. 在项目根准备网关构建。Linux 原生准备脚本需要普通用户的 npm、node-gyp 和 C++ 工具链。首次从官方 npm 源下载固定的主要依赖，使用 `.cf-local/toolchains/sr-linux`。已有环境只运行 `--check`。不要对来历不明的源码、依赖或 tar 包执行下一步。
+2. 在受信隔离开发机上，管理员仅为最后一条命名空间命令提供所需权限。所有构建和准备以普通用户执行。WSL 可按本机开发交接的同等方式指定工作目录、临时目录和发行版。
+
+```sh
+pnpm --filter @claudefans/gateway build
+bash apps/gateway/scripts/prepare-linux-execution.sh
+bash apps/gateway/scripts/prepare-linux-execution.sh --check
+mkdir -p .cf-local/tmp
+sudo env TMPDIR="$PWD/.cf-local/tmp" unshare --mount --net --ipc --pid --fork --propagation private \
+  python3 -ISB apps/gateway/scripts/linux-execution.py
+```
+
+3. 核对进程退出码为零，最后打印模型请求数、独立数据库与文件属主检查。运行期间无外部网络，工具调用由测试模型固定生成。WSL 实测使用 Node 24.11.1、Codex 0.179.0 Linux x64、CloudCLI 1.37.7 及其 Codex SDK 0.156.1。Linux CLI 与数据库为真实程序，远程提供方登录和模型响应未参与本轮。
 
 ## 目标 Linux 双用户验收
 
