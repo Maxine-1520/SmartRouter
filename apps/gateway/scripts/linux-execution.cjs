@@ -1,4 +1,4 @@
-// Runs only inside linux-execution.py's disposable guest.
+// Runs only inside the disposable guests built by linux-execution.py and systemd-vm.py.
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -9,7 +9,13 @@ const crypto = require('node:crypto');
 const { execFileSync, spawn } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const WebSocket = require('/opt/cloud/node_modules/ws');
-assert.equal(process.getuid(), 58000);
+if (process.argv[2] === 'systemd') {
+  assert.equal(process.getuid(), 1000);
+  assert.equal(fs.readFileSync('/sys/class/dmi/id/product_name', 'utf8').trim(), 'SR-Offline-Test');
+  assert.deepEqual(fs.readdirSync('/sys/class/net'), ['lo']);
+} else {
+  assert.equal(process.getuid(), 58000);
+}
 const A = 'a'.repeat(16), B = 'b'.repeat(16);
 const ca = fs.readFileSync('/control/state/cert.pem');
 const origin = 'https://127.0.0.1:28801';
@@ -291,6 +297,11 @@ async function verifyMigration(key,sameUser,otherUser) {
 
 async function test() {
   await new Promise(done => model.listen(28802,'127.0.0.1',done));
+  if (process.argv[2] === 'systemd') return require('./systemd-test.cjs')({
+    admin, issue, connect, ready, create, thread, wait, A, B,
+    tool: command => (call = { command }),
+    clear: () => { call = undefined; },
+  });
   if (process.argv[2]==='seed') return seed(process.argv[3]);
   await start();
   const migrated = JSON.parse(fs.readFileSync('/control/migrated.json','utf8'));
