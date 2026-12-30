@@ -41,6 +41,8 @@ const busyElsewhere = new Set<string>();
 const deletedProjects: string[] = [];
 /** 向 CloudCLI 要过对话记录的会话 */
 const historyAsked: string[] = [];
+const awaitingIndex = new Set<string>();
+let onHistoryRead: (() => void) | undefined;
 const claudeProjectsDir = mkdtempSync(join(tmpdir(), 'cfgw-projects-'));
 /** 每个会话当前这一轮的事件（订阅时补发） */
 const runEvents = new Map<string, Frame[]>();
@@ -156,7 +158,13 @@ function fakeCloudCli(): Promise<Server> {
     if (m) {
       const path = sessions.get(m[1]!);
       if (!path) return send(404, { error: 'nope' });
-      if (m[2]) historyAsked.push(m[1]!);
+      if (m[2]) {
+        historyAsked.push(m[1]!);
+        onHistoryRead?.();
+        if (awaitingIndex.has(m[1]!)) return send(200, { success: true, data: {
+          messages: [], total: 0, hasMore: false, tokenUsage: { used: 0, total: 200000 },
+        } });
+      }
       if (m[2] && url.searchParams.get('limit') === '7') {
         // 大段工具输出：网关只转发界面会显示的前 4000 字左右
         const big = 'x'.repeat(50_000);
@@ -2136,6 +2144,52 @@ describe('gateway', () => {
     const again = (await api(secretA, 'GET', `/v1/sessions/${sessionA}/messages?limit=9`)).body as typeof page;
     expect(again.messages[0]!.images[0]!.path).toMatch(/^cf-history\/[0-9a-f]{16}-[0-9a-f]{64}\.png$/);
     expect(again.messages[0]!.images[0]!.name).toBe('图片');
+  });
+
+  it('reads only the current Claude transcript while CloudCLI is waiting to index the first response', async () => {
+    const dir = join(claudeProjectsDir, encodeProjectDir(sessions.get(sessionA)!));
+    const provider = 'prov-' + sessionA;
+    const file = join(dir, provider + '.jsonl');
+    mkdirSync(dir, { recursive: true });
+    const line = (id: string, sessionId = provider) => JSON.stringify({
+      type: 'assistant', sessionId, uuid: id, timestamp: '2026-10-10T01:02:03Z',
+      message: { role: 'assistant', model: 'claude-sonnet-4-6', content: id, usage: { input_tokens: 32, output_tokens: 5 } },
+    }) + '\n';
+    const read = (offset = 0, secret = secretA) => api(secret, 'GET', '/v1/sessions/' + sessionA + '/messages?limit=1&offset=' + offset);
+    awaitingIndex.add(sessionA);
+    try {
+      expect((await read()).body.total).toBe(0);
+      writeFileSync(file, line('one') + line('foreign', 'another-thread') + line('two'));
+      expect((await read()).body).toMatchObject({
+        messages: [{ id: 'two', content: 'two', sessionId: sessionA }], total: 2, hasMore: true, tokenUsage: { used: 37 },
+      });
+      expect((await read(1)).body).toMatchObject({ messages: [{ id: 'one' }], hasMore: false });
+      expect((await read(2)).body.messages).toEqual([]);
+      expect((await read(0, secretB)).status).toBe(404);
+      noThread.add(sessionA);
+      expect((await read()).body.total).toBe(0);
+      noThread.delete(sessionA);
+      // A positive cloud page always wins for a small file, even after a local fallback.
+      awaitingIndex.delete(sessionA);
+      expect((await read()).body.messages[0].content).toBe('hello');
+    } finally {
+      awaitingIndex.delete(sessionA);
+      noThread.delete(sessionA);
+      rmSync(file, { force: true });
+    }
+  });
+
+  it('discards a compatible history page when access changes during the upstream read', async () => {
+    const id = gateway.state.byDigest(digestOf(secretA))!.id;
+    onHistoryRead = () => { gateway.state.update(id, { revoked: true }); };
+    try {
+      const res = await api(secretA, 'GET', '/v1/sessions/' + sessionA + '/messages');
+      expect(res.status).toBe(404);
+      expect(res.body.messages).toBeUndefined();
+    } finally {
+      onHistoryRead = undefined;
+      gateway.state.update(id, { revoked: false });
+    }
   });
 
   it('reads huge Claude conversations itself instead of asking CloudCLI', async () => {

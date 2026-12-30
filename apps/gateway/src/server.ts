@@ -5,10 +5,10 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, dirname, extname, join, resolve as resolvePath } from 'node:path';
-import { readdir, readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { WebSocketServer } from 'ws';
 import { Admission, poolOf, type MemoryUse, type Pool } from './admission.js';
-import { BIG_TRANSCRIPT_BYTES, BigHistory, sizeOf, type HistoryPage } from './bighistory.js';
+import { BIG_TRANSCRIPT_BYTES, BigHistory, type HistoryPage } from './bighistory.js';
 import { systemMemory } from './memory.js';
 import { CpuTamer } from './cputame.js';
 import { ChatHub } from './chat.js';
@@ -381,28 +381,54 @@ export class Gateway {
   }
 
   /**
-   * 超大 Claude 对话的一页记录：网关自己从文件末尾读（见 bighistory.ts）。不是超大对话返回 undefined，照常交给 CloudCLI。
-   * 确认是超大对话后读不了就报错，不再转给 CloudCLI：它会把整个文件读进内存，可能崩掉、中断所有人的任务。
+   * CloudCLI 对小文件的正常结果优先。它在创建线程和登记 JSONL 之间可能暂时返回零条。
+   * 超大文件直接从尾部读，避免上游读入整个文件。每次只检查当前线程，不遍历项目目录。
    */
-  private async bigPage(sessionId: string, limit: number, offset: number): Promise<HistoryPage | undefined> {
-    if ((await this.ownership.sessionProvider(sessionId)) !== 'claude') return undefined;
-    const project = await this.ownership.sessionPath(sessionId);
-    if (!project) return undefined;
-    const min = this.config.bigTranscriptBytes ?? BIG_TRANSCRIPT_BYTES;
-    const dir = join(this.config.claudeProjectsDir ?? join(homedir(), '.claude', 'projects'), encodeProjectDir(project));
-    const names = (await readdir(dir).catch(() => [] as string[])).filter((n) => n.endsWith('.jsonl'));
-    const big = (await Promise.all(names.map(async (n) => ((await sizeOf(join(dir, n))) >= min ? n : '')))).filter(Boolean);
-    if (!big.length) return undefined; // 绝大多数项目到这里为止，不多问 CloudCLI
-    // 每次都问：续聊、改消息后对应的记录文件可能换成新的
-    const providerSessionId = (await this.cloud.data<{ sessionId?: string }>('GET', `/api/providers/sessions/${encodeURIComponent(sessionId)}/provider-id`))?.sessionId;
-    if (!providerSessionId || !big.includes(`${providerSessionId}.jsonl`)) return undefined;
+  private async cloudPage(sessionId: string, limit: number, offset: number, upstream?: () => Promise<HistoryPage>) {
+    const own = this.ownership;
+    if (await own.sessionProvider(sessionId) !== 'claude') return upstream?.();
+    const project = await own.sessionPath(sessionId);
+    if (!project) return upstream?.();
+    const root = this.config.claudeProjectsDir ?? join(homedir(), '.claude', 'projects');
+    const dir = join(root, encodeProjectDir(project));
+    const stat = async (path: string) => lstat(path).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    const folder = await stat(dir);
+    if (!folder) return upstream?.();
+    const invalid = () => new UpstreamError(503, '无法读取当前会话记录，请稍后重试', 'HISTORY_UNAVAILABLE');
+    if (!folder.isDirectory()) throw invalid();
+    const current = async () => {
+      try {
+        const url = `/api/providers/sessions/${encodeURIComponent(sessionId)}/provider-id`;
+        const id = (await this.cloud.data<{ sessionId?: string }>('GET', url))?.sessionId;
+        if (id && (typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id))) throw invalid();
+        return id;
+      } catch (error) {
+        if (error instanceof UpstreamError && error.code === 'PROVIDER_SESSION_ID_NOT_AVAILABLE') return;
+        throw error;
+      }
+    };
+    const providerSessionId = await current();
+    if (!providerSessionId) return upstream?.();
+    const file = join(dir, providerSessionId + '.jsonl');
+    const info = await stat(file);
+    if (!info) return upstream?.();
+    if (!info.isFile() || info.nlink !== 1) throw invalid();
+    if (info.size < (this.config.bigTranscriptBytes ?? BIG_TRANSCRIPT_BYTES)) {
+      const page = await upstream?.();
+      // 仅在上游判定整段历史为空时补读。空的更早一页、编辑后切换的线程都不能借用原记录。
+      if (!page || page.total !== 0 || page.hasMore || !Array.isArray(page.messages) || page.messages.length ||
+          !info.size || await current() !== providerSessionId) return page;
+    }
     try {
-      // Opus、Sonnet 的上下文是 100 万，Haiku 是 20 万；到自动压缩的长度就会压缩，以小的为准
+      // 历史中的模型标识只用于估算圆环，不能作为模型实报或受管窗口。
       const contextWindow = (model: string | undefined) => Math.min(/haiku/i.test(model ?? '') ? 200_000 : 1_000_000, this.compactWindow() ?? Infinity);
-      return await this.bigHistory.page(join(dir, `${providerSessionId}.jsonl`), { sessionId, providerSessionId }, limit, offset, contextWindow);
+      return await this.bigHistory.page(file, { sessionId, providerSessionId }, limit, offset, contextWindow);
     } catch (error) {
-      log(`读取超大对话记录失败：${(error as Error).message}`);
-      throw new UpstreamError(503, '这段对话的记录很大，这次没有读出来，请稍后重试', 'HISTORY_UNAVAILABLE');
+      log(`读取会话记录失败：${(error as Error).message}`);
+      throw invalid();
     }
   }
 
@@ -1163,12 +1189,20 @@ export class Gateway {
           const path = this.historyImages.stash(key.id, type, base64, digest);
           return path ? { path } : undefined;
         };
-        const loaded = (await this.bigPage(sessionId, limit ? Math.min(500, Number(limit) || 50) : 500, offset)) ?? (await this.cloud.data('GET', `/api/providers/sessions/${sessionId}/messages?${qs}`));
+        const loaded = await this.cloudPage(sessionId, limit ? Math.min(500, Number(limit) || 50) : 500, offset,
+          () => this.cloud.data<HistoryPage>('GET', `/api/providers/sessions/${sessionId}/messages?${qs}`));
         const page = capContextWindow(slimHistory(loaded, image), this.compactWindow());
-        return json(res, 200, await this.codexContext(sessionId, page));
+        const result = await this.codexContext(sessionId, page);
+        await own.assertSession(key, sessionId);
+        return json(res, 200, result);
       }
-      if (method === 'GET' && sub === '/token-usage') return json(res, 200, (await this.bigPage(sessionId, 1, 0))?.tokenUsage ?? await this.cloud.data('GET', `/api/providers/sessions/${sessionId}/token-usage`));
-      if (method === 'GET' && !sub) return json(res, 200, await this.cloud.data('GET', `/api/providers/sessions/${sessionId}`));
+      if (method === 'GET' && (sub === '/token-usage' || !sub)) {
+        const result = sub ? (await this.cloudPage(sessionId, 1, 0))?.tokenUsage ??
+          await this.cloud.data('GET', `/api/providers/sessions/${sessionId}/token-usage`)
+          : await this.cloud.data('GET', `/api/providers/sessions/${sessionId}`);
+        await own.assertSession(key, sessionId);
+        return json(res, 200, result);
+      }
       if (method === 'PUT' && !sub) {
         const body = await readBody(req);
         await own.assertSession(key, sessionId);

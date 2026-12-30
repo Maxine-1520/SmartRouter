@@ -9,7 +9,8 @@
  * 小于阈值的对话仍由 CloudCLI 读取，两边的结果必须一致：升级 CloudCLI 后要拿同一份记录重新核对。
  * 客户端用不到的子代理时间线、工作流详情、toolUseResult 不返回。
  */
-import { open, stat, type FileHandle } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 
 /** 记录文件到这个大小就由网关读取 */
 export const BIG_TRANSCRIPT_BYTES = 128 * 1024 * 1024;
@@ -627,7 +628,7 @@ export class BigHistory {
   }
 
   private async read(path: string, ids: { sessionId: string; providerSessionId: string }, limit: number, offset: number, contextWindow: (model: string | undefined) => number): Promise<HistoryPage> {
-    const file = await open(path, 'r');
+    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
       const w = await this.windowOf(path, file, ids.providerSessionId);
       let t = transcript(w.rows, w.start === 0);
@@ -656,7 +657,9 @@ export class BigHistory {
 
   /** 已读过的部分接上新增的几行；没读过、或文件被改写过就从末尾重新开始 */
   private async windowOf(path: string, file: FileHandle, providerSessionId: string): Promise<Window> {
-    const { ino, size } = await file.stat();
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('记录文件无效');
+    const { ino, size } = stat;
     let w = this.windows.get(path);
     if (w && (w.ino !== ino || size < w.end || size - w.end > MAX_STEP || !(await readAt(file, w.end - w.mark.length, w.end)).equals(w.mark))) w = undefined;
     if (!w) w = { ino, start: size, end: size, mark: Buffer.alloc(0), rows: [], weight: 0, usedAt: 0 };
@@ -739,6 +742,3 @@ function completeLength(buf: Buffer): number {
     return nl;
   }
 }
-
-/** 文件大小；不存在返回 0 */
-export const sizeOf = (path: string): Promise<number> => stat(path).then((s) => (s.isFile() ? s.size : 0), () => 0);
