@@ -5,7 +5,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, dirname, extname, join, resolve as resolvePath } from 'node:path';
-import { lstat, readFile } from 'node:fs/promises';
+import { lstat, opendir, readFile } from 'node:fs/promises';
 import { WebSocketServer } from 'ws';
 import { Admission, poolOf, type MemoryUse, type Pool } from './admission.js';
 import { BIG_TRANSCRIPT_BYTES, BigHistory, type HistoryPage } from './bighistory.js';
@@ -382,7 +382,7 @@ export class Gateway {
 
   /**
    * CloudCLI 对小文件的正常结果优先。它在创建线程和登记 JSONL 之间可能暂时返回零条。
-   * 超大文件直接从尾部读，避免上游读入整个文件。每次只检查当前线程，不遍历项目目录。
+   * 超大文件直接从尾部读，避免上游读入整个文件。有 provider-id 接口时只检查当前线程。
    */
   private async cloudPage(sessionId: string, limit: number, offset: number, upstream?: () => Promise<HistoryPage>) {
     const own = this.ownership;
@@ -399,6 +399,7 @@ export class Gateway {
     if (!folder) return upstream?.();
     const invalid = () => new UpstreamError(503, '无法读取当前会话记录，请稍后重试', 'HISTORY_UNAVAILABLE');
     if (!folder.isDirectory()) throw invalid();
+    const min = this.config.bigTranscriptBytes ?? BIG_TRANSCRIPT_BYTES;
     const current = async () => {
       try {
         const url = `/api/providers/sessions/${encodeURIComponent(sessionId)}/provider-id`;
@@ -407,25 +408,38 @@ export class Gateway {
         return id;
       } catch (error) {
         if (error instanceof UpstreamError && error.code === 'PROVIDER_SESSION_ID_NOT_AVAILABLE') return;
+        if (error instanceof UpstreamError && error.status === 404 && error.code === 'UPSTREAM_ERROR') return null;
         throw error;
       }
     };
     const providerSessionId = await current();
+    if (providerSessionId === null) {
+      // 旧版没有 provider-id 接口。不能确认目标线程时，只在未发现超大或异常记录时转给上游。
+      for await (const entry of await opendir(dir)) {
+        if (!entry.name.endsWith('.jsonl')) continue;
+        const file = await stat(join(dir, entry.name));
+        if (file && (!file.isFile() || file.nlink !== 1 || file.size >= min)) throw invalid();
+      }
+    }
     if (!providerSessionId) return upstream?.();
     const file = join(dir, providerSessionId + '.jsonl');
     const info = await stat(file);
     if (!info) return upstream?.();
     if (!info.isFile() || info.nlink !== 1) throw invalid();
-    if (info.size < (this.config.bigTranscriptBytes ?? BIG_TRANSCRIPT_BYTES)) {
+    if (info.size < min) {
       const page = await upstream?.();
       // 仅在上游判定整段历史为空时补读。空的更早一页、编辑后切换的线程都不能借用原记录。
       if (!page || page.total !== 0 || page.hasMore || !Array.isArray(page.messages) || page.messages.length ||
-          !info.size || await current() !== providerSessionId) return page;
+          !info.size) return page;
+      if (await current() !== providerSessionId) throw invalid();
     }
     try {
       // 历史中的模型标识只用于估算圆环，不能作为模型实报或受管窗口。
       const contextWindow = (model: string | undefined) => Math.min(/haiku/i.test(model ?? '') ? 200_000 : 1_000_000, this.compactWindow() ?? Infinity);
-      return await this.bigHistory.page(file, { sessionId, providerSessionId }, limit, offset, contextWindow);
+      const page = await this.bigHistory.page(file, { sessionId, providerSessionId }, limit, offset, contextWindow);
+      // 解析队列等待期间，改发可能已将同一会话指向新线程。
+      if (await current() !== providerSessionId) throw invalid();
+      return page;
     } catch (error) {
       log(`读取会话记录失败：${(error as Error).message}`);
       throw invalid();

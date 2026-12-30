@@ -12,6 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import WebSocket, { WebSocketServer } from 'ws';
 import { connect, createServer as createTcpServer } from 'node:net';
 import { Gateway } from '../src/server.js';
+import type { BigHistory } from '../src/bighistory.js';
 import { adminSocketPath } from '../src/cert.js';
 import { emptyContextPolicy, type ContextPolicy, type ContextRule } from '../../../packages/core/src/context-policy.js';
 import { digestOf, newSecret } from '../src/state.js';
@@ -41,6 +42,8 @@ const busyElsewhere = new Set<string>();
 const deletedProjects: string[] = [];
 /** 向 CloudCLI 要过对话记录的会话 */
 const historyAsked: string[] = [];
+const usageAsked: string[] = [];
+const providerOverrides = new Map<string, string | null>(); // null 模拟旧版没有 provider-id 接口
 const awaitingIndex = new Set<string>();
 let onHistoryRead: (() => void) | undefined;
 const claudeProjectsDir = mkdtempSync(join(tmpdir(), 'cfgw-projects-'));
@@ -123,7 +126,13 @@ function fakeCloudCli(): Promise<Server> {
     const pid = url.pathname.match(/^\/api\/providers\/sessions\/([\w-]+)\/provider-id$/);
     if (pid && noThread.has(pid[1]!)) return send(409, { error: { code: 'PROVIDER_SESSION_ID_NOT_AVAILABLE' } });
     if (pid && createdProviders.get(pid[1]!) === 'codex') writeFileSync(join(codexHome, 'prov-' + pid[1]), sessions.get(pid[1]!)!);
-    if (pid) return send(200, { success: true, data: { sessionId: 'prov-' + pid[1] } });
+    if (pid && providerOverrides.get(pid[1]!) === null) return send(404, { error: 'Not Found' });
+    if (pid) return send(200, { success: true, data: { sessionId: providerOverrides.get(pid[1]!) ?? 'prov-' + pid[1] } });
+    const usage = url.pathname.match(/^\/api\/providers\/sessions\/([\w-]+)\/token-usage$/);
+    if (usage) {
+      usageAsked.push(usage[1]!);
+      return send(200, { success: true, data: { used: 42 } });
+    }
     const fork = url.pathname.match(/^\/api\/providers\/sessions\/([\w-]+)\/fork$/);
     if (fork && req.method === 'POST') {
       const source = fork[1]!;
@@ -2176,6 +2185,81 @@ describe('gateway', () => {
       awaitingIndex.delete(sessionA);
       noThread.delete(sessionA);
       rmSync(file, { force: true });
+    }
+  });
+
+  it.each(['small', 'huge', 'usage'])('rejects a queued Claude %s read if edit-and-resend replaces the provider thread', async (mode) => {
+    const dir = join(claudeProjectsDir, encodeProjectDir(sessions.get(sessionA)!));
+    mkdirSync(dir, { recursive: true });
+    const provider = 'prov-' + sessionA;
+    const file = join(dir, provider + '.jsonl');
+    const next = join(dir, provider + '-new.jsonl');
+    const line = (sessionId: string, content: string) => JSON.stringify({
+      type: 'assistant', sessionId, uuid: 'a1', timestamp: '2026-10-10T01:02:03Z',
+      message: { role: 'assistant', content, usage: { input_tokens: 32, output_tokens: 5 } },
+    }) + '\n';
+    const history = (gateway as unknown as { bigHistory: BigHistory }).bigHistory;
+    const page = history.page.bind(history);
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => { enter = resolve; });
+    const proceed = new Promise<void>((resolve) => { release = resolve; });
+    const paused = vi.spyOn(history, 'page').mockImplementationOnce(async (...args) => {
+      enter();
+      await proceed;
+      return page(...args);
+    });
+    awaitingIndex.add(sessionA);
+    historyAsked.length = 0;
+    try {
+      writeFileSync(file, line(provider, mode === 'small' ? 'obsolete' : 'obsolete'.repeat(3000)));
+      writeFileSync(next, line(provider + '-new', 'replacement'));
+      const url = '/v1/sessions/' + sessionA;
+      const pending = api(secretA, 'GET', url + (mode === 'usage' ? '/token-usage' : '/messages?limit=1'));
+      await Promise.race([entered, pending]);
+      expect(paused).toHaveBeenCalledOnce();
+      providerOverrides.set(sessionA, provider + '-new');
+      release();
+      expect(await pending).toMatchObject({ status: 503, body: { error: { code: 'HISTORY_UNAVAILABLE' } } });
+      expect(historyAsked).toEqual(mode === 'small' ? [sessionA] : []);
+      expect((await api(secretA, 'GET', url + '/messages?limit=1')).body.messages).toMatchObject([{ content: 'replacement' }]);
+    } finally {
+      release();
+      paused.mockRestore();
+      providerOverrides.delete(sessionA);
+      awaitingIndex.delete(sessionA);
+      rmSync(file, { force: true });
+      rmSync(next, { force: true });
+    }
+  });
+
+  it('uses legacy CloudCLI without provider-id only when every Claude transcript is small', async () => {
+    const dir = join(claudeProjectsDir, encodeProjectDir(sessions.get(sessionA)!));
+    mkdirSync(dir, { recursive: true });
+    const small = join(dir, 'prov-' + sessionA + '.jsonl');
+    const huge = join(dir, 'different-thread.jsonl');
+    const read = (suffix: string) => api(secretA, 'GET', '/v1/sessions/' + sessionA + suffix);
+    providerOverrides.set(sessionA, null);
+    historyAsked.length = 0;
+    usageAsked.length = 0;
+    try {
+      writeFileSync(small, '{}\n');
+      expect((await read('/messages?limit=1')).body.messages).toMatchObject([{ content: 'hello' }]);
+      expect((await read('/token-usage')).body.used).toBe(42);
+      expect(historyAsked).toEqual([sessionA]);
+      expect(usageAsked).toEqual([sessionA]);
+
+      // 无法确认线程时，哪怕同目录里另一份记录很大，也不能冒险交回上游整读。
+      writeFileSync(huge, Buffer.alloc(20_000));
+      for (const endpoint of ['/messages?limit=1', '/token-usage']) {
+        expect(await read(endpoint)).toMatchObject({ status: 503, body: { error: { code: 'HISTORY_UNAVAILABLE' } } });
+      }
+      expect(historyAsked).toEqual([sessionA]);
+      expect(usageAsked).toEqual([sessionA]);
+    } finally {
+      providerOverrides.delete(sessionA);
+      rmSync(small, { force: true });
+      rmSync(huge, { force: true });
     }
   });
 
