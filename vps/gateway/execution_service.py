@@ -21,7 +21,7 @@ from pathlib import Path
 
 ETC = Path('/etc/smartrouter')
 REGISTRY = ETC / 'deployment/registry.json'
-DATA = Path('/var/lib/smartrouter')
+DATA = Path('/srv/smartrouter')
 USERS = DATA / 'users'
 SOCKETS = Path('/run/smartrouter')
 UNITS = Path('/etc/systemd/system')
@@ -139,7 +139,8 @@ def units(args, config):
         'LockPersonality=yes', 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK',
         'TemporaryFileSystem=' + str(USERS) + ':ro,mode=0711,nodev,nosuid',
         'BindPaths=' + root + ':' + root + ':norbind', 'ReadWritePaths=' + root,
-        'InaccessiblePaths=/tmp -/var/tmp -/dev/shm -/run/smartrouter -/run/dbus -/run/systemd/private',
+        'BindPaths=' + tmp + ':/tmp:norbind', 'ReadWritePaths=/tmp',
+        'InaccessiblePaths=-/var/tmp -/dev/shm -/run/smartrouter -/run/dbus -/run/systemd/private',
         'InaccessiblePaths=-/etc/claudefans -/var/lib/claudefans -/var/lib/safe-code -/mnt/safe-code',
         'StandardInput=null', 'StandardOutput=null', 'StandardError=journal', 'LimitCORE=0',
         'LogRateLimitIntervalSec=30s', 'LogRateLimitBurst=40', 'KillMode=control-group',

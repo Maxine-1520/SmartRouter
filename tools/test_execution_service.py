@@ -44,7 +44,7 @@ class InputsAndUnits(Offline):
         self.assertEqual(plan['mode'], 'plan')
         self.assertEqual(plan['engines'], [])
         self.assertEqual(plan['limits'], {})
-        self.assertEqual(plan['root'], '/var/lib/smartrouter/users/' + ID)
+        self.assertEqual(plan['root'], '/srv/smartrouter/users/' + ID)
 
     def test_invalid_options(self):
         for extra in (['--user-id', '../destination'], ['--account', 'workspace'], ['--account', 'root'],
@@ -60,7 +60,7 @@ class InputsAndUnits(Offline):
         args = svc.options(ARGS + LIMITS + ENGINE + ['--verified-engine', 'codex'])
         config = svc.worker_config(args, Entry(pw_uid=303, pw_gid=304), 305)
         self.assertEqual(config, {'version': 1, 'userId': ID, 'account': 'sr_a', 'uid': 303, 'gid': 304,
-                         'sharedGid': 305, 'root': '/var/lib/smartrouter/users/' + ID,
+                         'sharedGid': 305, 'root': '/srv/smartrouter/users/' + ID,
                          'socket': '/run/smartrouter/' + ID + '.sock', 'limits': {
                              'cpuPercent': 125, 'memoryMiB': 256, 'diskMiB': 512},
                          'engines': ['codex', 'native'], 'codexBin': '/opt/llm/codex.js',
@@ -78,8 +78,9 @@ class InputsAndUnits(Offline):
                      'MemoryMax=256M', 'MemorySwapMax=0', 'TasksMax=200', 'PrivateDevices=yes',
                      'LimitCORE=0', 'Restart=no'):
             self.assertIn(line, service.splitlines())
-        for fragment in ('TemporaryFileSystem=/var/lib/smartrouter/users:ro', 'BindPaths=' + config['root'],
-                         'InaccessiblePaths=/tmp -/var/tmp -/dev/shm -/run/smartrouter',
+        for fragment in ('TemporaryFileSystem=/srv/smartrouter/users:ro', 'BindPaths=' + config['root'],
+                         'BindPaths=' + config['root'] + '/tmp:/tmp:norbind', 'ReadWritePaths=/tmp',
+                         'InaccessiblePaths=-/var/tmp -/dev/shm -/run/smartrouter',
                          'ExecStartPre=/usr/bin/env -i /usr/bin/python3 -ISB ', '--check-runtime ' + ID,
                          'ExecStart=/usr/bin/env -i HOME=' + config['root'] + '/home ',
                          'TMPDIR=' + config['root'] + '/tmp', 'CODEX_HOME=' + config['root'] + '/home/.codex',
