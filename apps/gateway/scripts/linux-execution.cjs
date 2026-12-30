@@ -504,6 +504,7 @@ async function test() {
   }
   await admin({op:'context.update',policy:{...policy,revision:both.revision}});
   await Promise.all([ready(A),ready(B)]);
+  await require('./linux-claude.cjs')({a1,a2,pa,pa2,api,admin,ready,connect,wait,edit});
   const skillUrl = (project, id='') => 'skills'+(id ? '/'+id : '')+'?projectId='+project.projectId;
   for (const key of [a1,a2,b]) {
     await edit(key,{policy:{...key.policy,personalSkills:true,projectSkills:true,publicSkills:true}});

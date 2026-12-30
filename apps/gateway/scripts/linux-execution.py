@@ -77,7 +77,10 @@ def install(guest):
     (guest / 'tmp').chmod(0o1777)
     run('mount', '-t', 'proc', '-o', 'nosuid,nodev,noexec,hidepid=2', 'proc', guest / 'proc')
     run('tar', '-xf', TOOLS / 'linux-cloud.tar', '--no-same-owner', '--no-same-permissions', '-C', guest / 'opt/cloud')
+    run('tar','-xzf',TOOLS / 'claude-sdk.tgz','-C',guest / 'opt','--strip-components=1','package/claude')
+    (guest / 'opt/claude').chmod(0o755)
     for src, dst in [(GATEWAY, 'gateway.mjs'), (TOOLS / 'node/bin/node', 'node'),
+                     (TEST.with_name('linux-claude.cjs'), 'linux-claude.cjs'),
                      (TOOLS / 'bin/codex', 'codex'), (TOOLS / 'bin/rg', 'rg'), (TOOLS / 'bin/bwrap', 'bwrap'), (TEST, 'test.cjs')]:
         shutil.copyfile(src, guest / 'opt' / dst)
         (guest / 'opt' / dst).chmod(0o755)
@@ -143,6 +146,11 @@ def restrict(uid):
     return drop
 
 
+CLAUDE_SETTINGS = dict(autoCompactWindow=150000,env=dict(
+    ANTHROPIC_BASE_URL='http://127.0.0.1:28891', ANTHROPIC_API_KEY='test-offline-only',
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', DISABLE_AUTOUPDATER='1', DISABLE_TELEMETRY='1'))
+
+
 def provision(dep):
     sockets, profiles = {}, {}
     accounts = []
@@ -162,6 +170,9 @@ def provision(dep):
                    socket=path, engines=['native', 'codex'], limits={},
                    codexBin='/opt/cloud/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex',
                    cloudcliEntry='/opt/cloud/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
+        if uid == 58001:
+            cfg['claudeBin'] = '/opt/claude'
+            cfg['engines'].append('claude')
         if uid == 58002:
             cfg['legacyWorkRoot'] = ALIAS
             cfg['engines'] = []
@@ -170,6 +181,10 @@ def provision(dep):
         dep.directories(cfg, True)
         home = root / 'home'
         file(home / 'owner', user, uid, 0o600)
+        if uid == 58001:
+            file(home / '.claude/settings.json', json.dumps(CLAUDE_SETTINGS), uid, 0o600)
+            os.chown(home / '.claude',uid,uid)
+            (home / '.claude').chmod(0o700)
         file(home / '.codex/config.toml',
              'model = "gpt-5.4"\nmodel_provider = "local_fixture"\ncheck_for_update_on_startup = false\n'
              '[model_providers.local_fixture]\nname = "local_fixture"\nbase_url = "http://127.0.0.1:28802/v1"\n'
@@ -383,6 +398,23 @@ def supervise(dep, migration):
                 observed[marker] = sum(row.get('type') == 'compacted' for row in events)
     assert observed == expected, observed
     print('PASS native and CloudCLI Codex compaction at configured 80000, below / above on the same model',flush=True)
+    claude = sessions.parents[1] / '.claude'
+    settings = json.loads((claude / 'settings.json').read_text())
+    # The gateway registers its interjection hooks once. No turn may change the settings underneath them.
+    assert settings.pop('hooks', None)
+    assert settings == CLAUDE_SETTINGS
+    compactions = {}
+    for path in (claude / 'projects').rglob('*.jsonl'):
+        body = path.read_text()
+        for window in (180000,100000):
+            if f'SR_CLAUDE_{window}_TURN_3' not in body:
+                continue
+            assert window not in compactions and f'SR_CLAUDE_{window}_TURN_0' in body
+            rows = [json.loads(line) for line in body.splitlines() if line]
+            compactions[window] = [r.get('compactMetadata',{}).get('trigger') for r in rows
+                                   if r.get('subtype') == 'compact_boundary']
+    assert compactions == {180000:[],100000:['auto']}, compactions
+    print('PASS Claude real auto compact boundary at 100000 vs 180000, user compaction and environment intact', flush=True)
     check_migration(*migrated)
     assert Path('/home/control/owner').read_text() == 'test-control-only'
     assert not Path(ALIAS).exists()
