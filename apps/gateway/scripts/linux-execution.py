@@ -3,19 +3,24 @@
 Linux tools in .cf-local/toolchains/sr-linux are prepared separately. No useradd, systemd changes,
 external requests, real server configuration, or persistent credentials. All guest files live in tmpfs.
 """
+from contextlib import closing
 import ctypes
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
 import select
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
 TOOLS = ROOT / '.cf-local/toolchains/sr-linux'
@@ -159,6 +164,7 @@ def provision(dep):
                    cloudcliEntry='/opt/cloud/node_modules/@cloudcli-ai/cloudcli/dist-server/server/index.js')
         if uid == 58002:
             cfg['legacyWorkRoot'] = ALIAS
+            cfg['engines'] = []
         profiles[uid] = f'/etc/smartrouter/workers/{name}.json'
         file(profiles[uid], json.dumps(cfg))
         dep.directories(cfg, True)
@@ -170,7 +176,7 @@ def provision(dep):
              'wire_api = "responses"\nrequires_openai_auth = false\n', uid, 0o600)
         os.chown(home / '.codex',uid,uid)
         (home / '.codex').chmod(0o700)
-        accounts.append(dict(id=name, name=user, account=user, enabled=True, createdAt=100, limits={'concurrency':1}))
+        accounts.append(dict(id=name, name=user, account=user, enabled=uid != 58002, createdAt=100, limits={'concurrency':1}))
     file('/control/state/state.json', json.dumps(dict(version=1, keys=[], directory={'users':accounts,'revision':1},
          limits={'total':2,'perKey':2,'memoryPercent':0,'queue':9})), CENTRAL, 0o600)
     file('/control/owner', 'admin-test-only', CENTRAL, 0o600)
@@ -180,8 +186,149 @@ def provision(dep):
     return sockets, profiles
 
 
-def supervise(dep):
+def migrate_guest(migration, profile_path):
+    """Capture two real Codex rollouts, then migrate only their metadata and private files."""
+    profile = json.loads(Path(profile_path).read_text())
+    uid, user = profile['uid'], profile['userId']
+    assert profile['engines'] == [] and profile['legacyWorkRoot'] == ALIAS
+    ticket = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(ticket.encode()).hexdigest()
+    # A previously rotated key's stable project ID differs from its current authentication ID.
+    previous = secrets.token_urlsafe(32)
+    key = hashlib.sha256(previous.encode()).hexdigest()[:16]
+    mapping = migration.validate_map(dict(version=1, batchId=uuid4().hex, gatewayUser='control',
+                                          userId=user, keyIds=[key]), required=True)
+    image = Path('/migration-image')
+    image.mkdir(mode=0o700)
+    file(image / '.sr-offline-image', 'SmartRouter fixture v1\n')
+    layout = migration.Layout(mapping, image=image)
+    project = f'{ALIAS}/{key}/name-123abc'
+    folder = r'C:\迁移 验收'
+    contents = 'SmartRouter 迁移字节检验\n'
+    native, cloud, project_id = 'cx-' + str(uuid4()), str(uuid4()), str(uuid4())
+    for name in ('', 'home', 'projects', 'state', 'tmp'):
+        path = layout.target / name
+        path.mkdir(mode=0o700, parents=True)
+        os.chown(path, uid, uid)
+    file(layout.profile, json.dumps(profile))
+    file(layout.cfg, json.dumps(dict(stateDir=layout.logical(layout.state), workRoot=ALIAS, executionOnly=True)),
+         CENTRAL, 0o600)
+    file(layout.installed, json.dumps(dict(user='control', home='/home/control', version='0.56.0',
+                                         bundle=migration.BUNDLE, config=layout.logical(layout.cfg), executionOnly=True)))
+    layout.bundle.parent.mkdir(parents=True)
+    shutil.copyfile(BUNDLE, layout.bundle)
+    state_file = Path('/control/state/state.json')
+    state = json.loads(state_file.read_text())
+    assert not next(row['enabled'] for row in state['directory']['users'] if row['id'] == user)
+    state['keys'] = [dict(id=key, digest=digest, projects=[project], note='migration', createdAt=100,
+                          revokedAt=None, lastUsedAt=None, providers=['codex'],
+                          policy=dict(native=True, nativeOnly=False, host=True, files=True, codexWorkspaceOnly=True),
+                          folders={project: folder}, folderRevisions={project: 4},
+                          projectPrompts={project: dict(before='SR_OLD_PROJECT', after='')})]
+    file(layout.json, json.dumps(state), CENTRAL, 0o600)
+    file(layout.path(project) / '旧文件.txt', contents, CENTRAL, 0o600)
+    destination = Path(profile['root'])
+    file(layout.home / '.codex/config.toml', (destination / 'home/.codex/config.toml').read_text(), CENTRAL, 0o600)
+    for path in (layout.home, layout.state, layout.work, layout.home / '.codex', layout.path(project)):
+        os.chown(path, CENTRAL, CENTRAL)
+        path.chmod(0o700)
+
+    def legacy_control():
+        # Only the seeding process sees the image's old HOME at its historic absolute path.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.unshare(0x00020000) or libc.mount(os.fsencode(layout.home), b'/home/control', None, 4096, None):
+            raise OSError(ctypes.get_errno(), 'legacy image mount failed')
+        restrict(CENTRAL)()
+
+    run(NODE, '/opt/test.cjs', 'seed', project, cwd='/control', preexec_fn=legacy_control, timeout=60,
+        env=dict(PATH='/opt:/usr/bin:/bin', HOME='/home/control', CODEX_HOME='/home/control/.codex',
+                 TMPDIR='/tmp', LANG='C.UTF-8'))
+    traces = {}
+    for path in (layout.home / '.codex/sessions').rglob('rollout-*.jsonl'):
+        body = path.read_text()
+        meta = json.loads(body.splitlines()[0])['payload']
+        assert meta['cwd'] == project and 'SR_LOCAL_OK' in body
+        tags = [tag for tag in ('NATIVE', 'CLOUD') if 'SR_BEFORE_' + tag in body]
+        assert len(tags) == 1 and tags[0] not in traces
+        traces[tags[0]] = (meta['id'], path)
+    assert len(traces) == 2 and traces['NATIVE'][0] != traces['CLOUD'][0]
+    local = layout.state / 'native-codex'
+    now = int(time.time() * 1000)
+    file(local / 'sessions.json', json.dumps({native: dict(id=native, keyId=key, threadId=traces['NATIVE'][0],
+         projectPath=project, title='Before migration', createdAt=now, updatedAt=now)}), CENTRAL, 0o600)
+    frames = [dict(id=str(uuid4()), sessionId=native, kind='text', role=role, content=text, provider='codex',
+                   timestamp='2026-01-01T00:00:00.000Z')
+              for role, text in (('user', 'SR_BEFORE_NATIVE'), ('assistant', 'SR_LOCAL_OK'))]
+    file(local / (native + '.jsonl'), ''.join(json.dumps(row) + '\n' for row in frames), CENTRAL, 0o600)
+    layout.db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(layout.db)) as db:
+        db.executescript(migration.SCHEMA + 'CREATE TABLE scheduled_messages(id TEXT, session_id TEXT, status TEXT);')
+        db.execute('INSERT INTO projects(project_id, project_path, custom_project_name) VALUES(?,?,?)',
+                   (project_id, project, 'Migration fixture'))
+        # Old CloudCLI's scanner could already have imported the native rollout under its thread ID.
+        for tag, session_id in (('CLOUD', cloud), ('NATIVE', traces['NATIVE'][0])):
+            thread, transcript = traces[tag]
+            db.execute('INSERT INTO sessions(session_id, provider, provider_session_id, project_path, jsonl_path, model) '
+                       'VALUES(?,?,?,?,?,?)', (session_id, 'codex', thread, project,
+                                                layout.logical(transcript), 'gpt-5.4'))
+        db.commit()
+    os.chown(layout.db, CENTRAL, CENTRAL)
+    report = migration.operate(layout, 'plan')
+    fingerprint = report['fingerprint']
+    assert fingerprint and not report['conflicts'], report['conflicts']
+    assert report['totals']['nativeIndexAliases'] == 1
+    selected, = report['keys']
+    assert selected['projects'] == selected['cloudSessions'] == selected['nativeSessions'] == 1
+    for mode in ('stage', 'verify', 'switch'):
+        result = migration.operate(layout, mode, fingerprint)
+        assert result['fingerprint'] == fingerprint and result['routesChanged'] == (mode == 'switch')
+    assert result['enabled'] is False and not layout.lock.exists()
+    assert json.loads(layout.profile.read_text())['engines'] == []
+    with closing(migration.database(layout.target / 'state/cloud.db')) as db:
+        assert [row[0] for row in db.execute('SELECT session_id FROM sessions')] == [cloud]
+    # Transfer the verified image tree into the existing per-user tmpfs. The only pre-existing
+    # files here are the guest's local model configuration and ownership sentinel.
+    for source in sorted(layout.target.rglob('*')):
+        target = destination / source.relative_to(layout.target)
+        if source.is_dir():
+            target.mkdir(exist_ok=True)
+        else:
+            assert source.is_file() and not target.exists()
+            shutil.copy2(source, target)
+        os.chown(target, uid, uid)
+        target.chmod(source.stat().st_mode & 0o777)
+    file(state_file, layout.json.read_text(), CENTRAL, 0o600)
+    file('/control/migrated.json', json.dumps(dict(id=key, secret=ticket, previous=previous,
+         project=project, projectId=project_id, threads={tag: item[0] for tag, item in traces.items()},
+         folder=folder, contents=contents, sessions=dict(NATIVE=native, CLOUD=cloud))), CENTRAL, 0o600)
+    # Explicit administrator approval after switch, before users.save enables this account.
+    file(profile_path, json.dumps({**profile, 'engines': ['native', 'codex']}))
+    print('PASS real Codex threads, deduplicated old CloudCLI index, plan/stage/verify/switch, inactive target', flush=True)
+    return destination, project, native, cloud, {tag: item[0] for tag, item in traces.items()}
+
+
+def check_migration(destination, project, native, cloud, threads):
+    """Verify that resume appended to exactly the original rollouts on disk."""
+    sessions = json.loads((destination / 'state/native-codex/sessions.json').read_text())
+    assert sessions[native]['threadId'] == threads['NATIVE'] and sessions[native]['projectPath'] == project
+    with closing(sqlite3.connect((destination / 'state/cloud.db').as_uri() + '?mode=ro', uri=True)) as db:
+        thread, cwd, record = db.execute('SELECT provider_session_id, project_path, jsonl_path FROM sessions '
+                                         'WHERE session_id=?', (cloud,)).fetchone()
+    assert thread == threads['CLOUD'] and cwd == project
+    for tag, thread in threads.items():
+        path, = (destination / 'home/.codex/sessions').rglob('rollout-*' + thread + '.jsonl')
+        if tag == 'CLOUD':
+            assert Path(record) == path
+        body = path.read_text()
+        assert 'SR_BEFORE_' + tag in body and 'SR_AFTER_' + tag in body
+        contexts = [row['payload']['cwd'] for row in map(json.loads, body.splitlines()) if row['type'] == 'turn_context']
+        assert len(contexts) >= 2 and all(cwd == project for cwd in contexts)
+    print('PASS original rollout IDs, CloudCLI private DB pointer and cwd across resumed turns', flush=True)
+
+
+def supervise(dep, migration):
     sockets, profiles = provision(dep)
+    migrated = migrate_guest(migration, profiles[58002])
     active = {}
     env = dict(PATH='/opt:/usr/bin:/bin', HOME='/control', LANG='C.UTF-8', TMPDIR='/control')
     client = subprocess.Popen([NODE,'/opt/test.cjs'], cwd='/control', preexec_fn=restrict(CENTRAL), env=env)
@@ -223,6 +370,7 @@ def supervise(dep):
         # The CLI creates symlinks to its root-owned binaries. Check owners of the links themselves.
         foreign = [str(file.relative_to(base)) for file in base.rglob('*') if file.lstat().st_uid != uid]
         assert not foreign, foreign[:8]
+    check_migration(*migrated)
     assert Path('/home/control/owner').read_text() == 'test-control-only'
     assert not Path(ALIAS).exists()
     print('PASS historical project paths exist only in the intended private mount',flush=True)
@@ -239,6 +387,9 @@ def main():
     spec = importlib.util.spec_from_file_location('execution_service',SERVICE)
     dep = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dep)
+    spec = importlib.util.spec_from_file_location('migrate_workbench', SERVICE.with_name('migrate_workbench.py'))
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
     guest = Path(tempfile.mkdtemp(dir=TEMP,prefix='sr-worker-'))
     try:
         run('mount','-t','tmpfs','-o','nosuid,mode=0755,size=3g','tmpfs',guest)
@@ -260,7 +411,7 @@ def main():
                     if libc.umount2(b'/.previous',2):
                         raise OSError(ctypes.get_errno(), 'old root still mounted')
                     os.rmdir('/.previous')
-                    supervise(dep)
+                    supervise(dep, migration)
                 except BaseException:
                     import traceback
                     traceback.print_exc()

@@ -6,7 +6,7 @@ const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
 const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const WebSocket = require('/opt/cloud/node_modules/ws');
 assert.equal(process.getuid(), 58000);
@@ -179,15 +179,128 @@ async function probe(key, project, uid, other, full, restricted = false) {
   console.log('PASS workspace write and foreign read denial',uid,full?'full':restricted?'restricted':'workspace');
 }
 
+async function seed(project) {
+  const codex = execFileSync('/opt/codex',['--version'],{encoding:'utf8'}).trim();
+  const cloud = require('/opt/cloud/node_modules/@cloudcli-ai/cloudcli/package.json').version;
+  assert.match(codex,/\b0\.179\.0\b/);
+  assert.equal(cloud,'1.37.7');
+  console.log('PASS Linux fixtures',codex,'CloudCLI',cloud);
+  for (const tag of ['NATIVE','CLOUD']) {
+    const prompt = 'SR_BEFORE_'+tag;
+    const child = spawn('/opt/codex',['exec','--json','--skip-git-repo-check','-C',project,prompt],
+      {cwd:project,stdio:['ignore','pipe','pipe']});
+    let output = '', errors = '';
+    child.stdout.on('data',chunk=>output+=chunk);
+    child.stderr.on('data',chunk=>errors+=chunk);
+    const status = await new Promise((resolve,reject)=>child.once('error',reject).once('close',resolve));
+    assert.equal(status,0,errors.slice(-1000));
+    assert(output.includes('SR_LOCAL_OK') && lastInput.includes(prompt));
+  }
+}
+
+async function activateMigration(key) {
+  await api(key,'me',undefined,401);
+  const directory = await admin({op:'users.list'});
+  const user = directory.users.find(u=>u.id===B);
+  assert.equal(user.enabled,false);
+  await admin({op:'users.save',userId:B,revision:directory.revision,account:user.account,
+    name:user.name,enabled:true,limits:user.limits});
+  await ready(B);
+  assert.equal(key.id,digest(key.previous).slice(0,16));
+  assert.notEqual(key.id,digest(key.secret).slice(0,16));
+  await api({secret:key.previous},'me',undefined,401);
+  console.log('PASS migrated rotated key, retired credential rejected');
+}
+
+async function migratedProject(key,granted) {
+  const projects = (await api(key,'projects')).projects;
+  assert.deepEqual(projects.map(p=>p.path),[key.project]);
+  const project = projects[0];
+  assert.equal(project.projectId,key.projectId);
+  // CloudCLI scans Codex's session tree on startup. A native rollout may get a second,
+  // upstream index entry, but must have just its cx-* route in every gateway view.
+  const expected = Object.values(key.sessions).sort();
+  assert.deepEqual(project.sessions.map(s=>s.id).sort(),expected);
+  assert.equal(project.sessionMeta.total,2);
+  const url = 'projects/'+key.projectId+'/sessions';
+  const page = await api(key,url);
+  assert.deepEqual(page.sessions.map(s=>s.id).sort(),expected);
+  assert.equal(page.total,2);
+  assert.equal(page.hasMore,false);
+  for (const offset of [0,1]) {
+    const part = await api(key,url+'?limit=1&offset='+offset);
+    assert.deepEqual(part.sessions.map(s=>s.id),[page.sessions[offset].id]);
+    assert.equal(part.total,2);
+    assert.equal(part.hasMore,offset===0);
+  }
+  const hits = await api(key,'search?q=SR_BEFORE_NATIVE');
+  assert.deepEqual(hits.results.flatMap(p=>p.sessions.map(s=>s.sessionId)),[key.sessions.NATIVE]);
+  await api(key,'sessions/'+key.threads.NATIVE+'/messages',undefined,404);
+  assert.equal(project.folderRevision,5);
+  assert.equal(project.localFolder,granted ? key.folder : null);
+  assert.equal(project.projectPrompt?.before,'SR_OLD_PROJECT');
+}
+
+async function migratedHistory(key,resumed) {
+  for (const [tag,sid] of Object.entries(key.sessions)) {
+    const history = JSON.stringify(await api(key,'sessions/'+sid+'/messages'));
+    assert(history.includes('SR_BEFORE_'+tag),tag+' missing previous user input');
+    assert(history.includes('SR_LOCAL_OK'),tag+' missing previous assistant response');
+    assert.equal(history.includes('SR_AFTER_'+tag),resumed);
+    assert(!history.includes('SR_BEFORE_'+(tag==='CLOUD' ? 'NATIVE' : 'CLOUD')));
+  }
+}
+
+async function verifyMigration(key,sameUser,otherUser) {
+  await migratedProject(key,false);
+  await migratedHistory(key,false);
+  const art = 'projects/'+key.projectId+'/artifacts/';
+  await api(key,art+'resolve',{sessionId:key.sessions.NATIVE,path:'旧文件.txt'},403);
+  await admin({op:'keys.update',id:key.id,providers:['codex'],policy:{native:true,nativeOnly:false,
+    host:true,files:true,artifactDownload:true,codexWorkspaceOnly:true}});
+  await ready(B);
+  await migratedProject(key,true);
+  await migratedHistory(key,false);
+  for (const [tag,sid] of Object.entries(key.sessions)) {
+    const file = await api(key,art+'resolve',{sessionId:sid,path:key.project+'/旧文件.txt'});
+    assert.deepEqual(await api(key,art+file.fileId+'/download'),Buffer.from(key.contents));
+    for (const foreign of [sameUser,otherUser]) {
+      await api(foreign,'sessions/'+sid+'/messages',undefined,404);
+      await api(foreign,art+file.fileId+'/download',undefined,410);
+      assert(!(await api(foreign,'projects')).projects.some(project=>project.path===key.project));
+    }
+    const peer = await connect(key,true);
+    const probe = ['import os,pathlib','assert os.getuid()==58002','assert os.getcwd()=='+JSON.stringify(key.project),
+      'assert pathlib.Path("旧文件.txt").read_bytes() == '+JSON.stringify(key.contents)+'.encode()',
+      'print("SR_CONFIRMED_" + str(os.getuid()))'].join('; ');
+    call = {command:'python3 -ISB -c \''+probe+'\''};
+    const before = modelRequests;
+    peer.run(sid,{folderRevision:5},'SR_AFTER_'+tag);
+    await peer.next(f=>f.kind==='complete');
+    assert(modelRequests>before && lastInput.includes('SR_BEFORE_'+tag) && lastInput.includes('SR_AFTER_'+tag),
+      tag+' failed to resume original conversation');
+    assert(String(call.result).includes('SR_CONFIRMED_58002'),tag+' cwd or bytes: '+String(call.result).slice(-500));
+    call = undefined;
+    peer.ws.close();
+    await wait(async()=>JSON.stringify(await api(key,'sessions/'+sid+'/messages')).includes('SR_AFTER_'+tag));
+    console.log('PASS migrated '+tag+' history, private UID and cwd, same-key bytes, foreign-key denial, WSS resume');
+  }
+  await migratedHistory(key,true);
+}
+
 async function test() {
   await new Promise(done => model.listen(28802,'127.0.0.1',done));
+  if (process.argv[2]==='seed') return seed(process.argv[3]);
   await start();
+  const migrated = JSON.parse(fs.readFileSync('/control/migrated.json','utf8'));
+  await activateMigration(migrated);
   await assert.rejects(admin({op:'keys.issue',digest:digest(secret())}),/Linux/);
   await assert.rejects(admin({op:'quota',refresh:true}),/共享/);
   assert(!fs.existsSync('/control/.claude/settings.json'));
   const a1 = await issue(A), a2 = await issue(A), b = await issue(B);
   await Promise.all([ready(A),ready(B)]);
   console.log('PASS two private workers online');
+  await verifyMigration(migrated,b,a1);
   const pa = await create(a1,'First'), pb = await create(b,'Second');
   const pa2 = await create(a2,'Third');
   assert(pa.path.startsWith('/srv/smartrouter/users/'+A+'/projects/'+a1.id+'/'));
@@ -332,6 +445,9 @@ async function test() {
   assert(await history());
   assert(JSON.stringify(await api(a2,path+'/messages')).includes('fixture scheduled after restart'));
   console.log('PASS controller and user service restart, scheduled message delivered exactly once');
+  await migratedProject(migrated,true);
+  await migratedHistory(migrated,true);
+  console.log('PASS migrated project folder, revision, prompt and resumed histories survive restart');
   const skillUrl = (project, id='') => 'skills'+(id ? '/'+id : '')+'?projectId='+project.projectId;
   for (const key of [a1,a2,b]) {
     await edit(key,{policy:{...key.policy,personalSkills:true,projectSkills:true,publicSkills:true}});
