@@ -137,17 +137,17 @@ describe('管理端上下文编辑与预览', () => {
       { engine: 'codex', model: '*', maxWindow: '150000', defaultWindow: '128000', defaultCompact: '90000' },
     ], keys: { [a]: [{ engine:'codex', model:'*', allowWindow:true }] } });
     expect(previewContext(policy, a, 'codex', 'one').reason).toContain('不支持');
-    expect(previewContext(policy, a, 'codex', 'one', true)).toMatchObject({
+    expect(previewContext(policy, a, 'codex', 'one', {codexContext:true})).toMatchObject({
       windowSupported:true, compactSupported:true, canWindow:true, canCompact:false, compactMax:115200,
     });
-    expect(previewContext(policy, b, 'codex', 'one', true)).toMatchObject({ canWindow:false, canCompact:false });
-    expect(previewContext(emptyContextPolicy(), a, 'codex', 'one', true)).toMatchObject({ managed:false, canWindow:false, canCompact:false });
+    expect(previewContext(policy, b, 'codex', 'one', {codexContext:true})).toMatchObject({ canWindow:false, canCompact:false });
+    expect(previewContext(emptyContextPolicy(), a, 'codex', 'one', {codexContext:true})).toMatchObject({ managed:false, canWindow:false, canCompact:false });
   });
 
   it('覆盖未选中的 Key 和引擎，警示不支持强制的字段与限定模型范围', () => {
     const policy = compilePolicy({
       ...emptyContextPolicy(),
-      server: [{ engine: 'claude', model: 'claude-test', defaultCompact: '2000' }, { engine: 'agy', model: '*', defaultCompact: '10000' }],
+      server: [{ engine: 'claude', model: 'claude-test', defaultCompact: '100000' }, { engine: 'agy', model: '*', defaultCompact: '10000' }],
       keys: { [b]: [{ engine: 'codex', model: '*', maxWindow: '1234' }, { engine: 'agy', model: 'agy-test', defaultWindow: '55555' }] },
     });
     const { blocked, restricted } = policyImpact(policy);

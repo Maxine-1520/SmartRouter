@@ -27,6 +27,18 @@ describe('工作台上下文偏好', () => {
     expect(cleanOverrides(cloud, JSON.stringify({ modelContextWindow: 100000, modelAutoCompactTokenLimit: 90001 })))
       .toEqual({ changed: true, value: { modelContextWindow: 100000 } });
   });
+  it('Claude 只接受受管的自动压缩窗口，撤权或低于最小值时清除偏好', () => {
+    const e = { ...legacyContext('claude', 'sonnet', true), revision: 27, managed: true,
+      compactSupported: true, canCompact: true, defaultCompact: 150000 };
+    expect(checkEffective(e, 'claude', 'sonnet', 27)).toBe(e);
+    for (const patch of [{ windowSupported: true }, { managed: false }, { compactSupported: false }, { canWindow: true }]) {
+      expect(() => checkEffective({ ...e, ...patch }, 'claude', 'sonnet', 27)).toThrow('不符');
+    }
+    const saved = JSON.stringify({ modelAutoCompactTokenLimit: 100000 });
+    expect(cleanOverrides(e, saved).changed).toBe(false);
+    expect(cleanOverrides({ ...e, canCompact: false }, saved)).toEqual({ changed: true, value: {} });
+    expect(cleanOverrides(e, JSON.stringify({ modelAutoCompactTokenLimit: 99999 }))).toEqual({ changed: true, value: {} });
+  });
   it('只清理失效字段，继承值和更高权限的其他键不会被写回', () => {
     const saved = JSON.stringify({ modelContextWindow: 150000, modelAutoCompactTokenLimit: 100000, contextRevision: 9, nativeFullAccess: true });
     expect(cleanOverrides(effective, saved)).toEqual({ changed: false, value: { modelContextWindow: 150000, modelAutoCompactTokenLimit: 100000 } });

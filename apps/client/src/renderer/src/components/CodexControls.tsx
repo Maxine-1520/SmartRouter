@@ -24,6 +24,7 @@ export function CodexControls({ model, native, effort, fixed, context, onChange,
   const { effective: e, legacy, engine } = context;
   const codex = engine === 'native' || engine === 'codex';
   const { levels, fallback, canPersist } = reasoningLevels(codex ? model : undefined, native);
+  const compactLabel = engine === 'claude' ? '自动压缩窗口' : '自动压缩阈值';
   const title = codex ? '推理与上下文' : '上下文设置';
   const [open, setOpen] = useState(false);
   const [level, setLevel] = useState<string>();
@@ -71,7 +72,7 @@ export function CodexControls({ model, native, effort, fixed, context, onChange,
         </>}
         {run && <div className="context-summary">
           <strong>本轮 · {run.model || '默认模型'} · 版本 {run.contextRevision}</strong>
-          <div>窗口 {tokens(run.modelContextWindow)} · 压缩 {tokens(run.modelAutoCompactTokenLimit)}</div>
+          <div>窗口 {tokens(run.modelContextWindow)} · {run.engine === 'claude' ? '压缩窗口' : '压缩'} {tokens(run.modelAutoCompactTokenLimit)}</div>
         </div>}
         {reported ? <small>模型最近上报可用窗口 {tokens(reported)} token</small> : null}
         {e && <>
@@ -86,13 +87,14 @@ export function CodexControls({ model, native, effort, fixed, context, onChange,
             <small>{size ? '本机自定义 · ' : ''}{e.defaultWindow ? '默认 ' + tokens(e.defaultWindow) + ' · ' + e.windowSource : 'CLI 默认'} · {e.maxWindow ? '1 至 ' + tokens(e.maxWindow) : '正整数'}</small>
           </label> : <small>上下文窗口 · 当前{legacy ? '网关' : '引擎'}不支持该限制</small>}
           {e.compactSupported ? <label>
-            <span>自动压缩阈值（token）{!e.canCompact && ' · 只读'}</span>
-            <Input aria-label="自动压缩阈值" inputMode="numeric" disabled={!e.canCompact} placeholder={tokens(e.defaultCompact ?? (engine === 'agy' ? 300000 : undefined))}
+            <span>{compactLabel}（token）{!e.canCompact && ' · 只读'}</span>
+            <Input aria-label={compactLabel} inputMode="numeric" disabled={!e.canCompact} placeholder={tokens(e.defaultCompact ?? (engine === 'agy' ? 300000 : undefined))}
               value={limit} onChange={ev => setLimit(ev.target.value)} />
             <small>{limit ? '本机自定义 · ' : ''}{e.defaultCompact ? '默认 ' + tokens(e.defaultCompact) + ' · ' + e.compactSource : engine === 'agy' ? '网关默认 300,000' : 'CLI 默认'}
-              {cap !== undefined ? ' · 上限 ' + tokens(cap) + '（窗口的 90%）' : ' · 正整数'}</small>
-          </label> : <small>自动压缩阈值 · 当前{legacy ? '网关' : '引擎'}不支持该限制</small>}
+              {cap !== undefined ? ' · 上限 ' + tokens(cap) + '（窗口的 90%）' : engine === 'claude' ? ' · 至少 100,000' : ' · 正整数'}</small>
+          </label> : <small>{compactLabel} · 当前{legacy ? '网关' : '引擎'}不支持该限制</small>}
           </div>
+          {engine === 'claude' && e.compactSupported && <small>自动压缩窗口只影响 Claude Code 何时整理历史。实际触发时机由 CLI 决定，模型上限不变。</small>}
           {(e.canWindow || e.canCompact) && <small>留空继承默认值。在本机按服务器、Key、引擎和模型保存，下一轮生效。{native && '可用量以模型上报为准，Goal 预算单独计算。'}</small>}
         </>}
         {error && <Alert type="error" message={error} />}

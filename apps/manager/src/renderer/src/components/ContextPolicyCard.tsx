@@ -3,7 +3,7 @@ import { Alert, App, AutoComplete, Button, Card, Empty, Input, Modal, Popconfirm
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GatewayUser } from '@shared/users';
 import type { GatewayKeyView, ServerView } from '@shared/types';
-import { CONTEXT_MIN_VERSION, supportsContext, type ContextEngine, type ContextPolicy } from '@shared/context';
+import { CONTEXT_MIN_VERSION, supportsContext, type CloudContextSupport, type ContextEngine, type ContextPolicy } from '@shared/context';
 import { compilePolicy, editPolicy, engines, fields, policyImpact, positiveAmount, previewContext, updateLayer, type RuleDraft } from '../contextDraft';
 
 const engineOptions = Object.entries(engines).map(([value, label]) => ({ value: value as ContextEngine, label }));
@@ -78,15 +78,16 @@ export function ContextPolicyCard({ server, keys, version, users }: { server: Se
 }
 
 function RuleForm({ row, personal, cloudContext, update, remove }: {
-  cloudContext: boolean;
+  cloudContext: CloudContextSupport;
   row: RuleDraft; personal: boolean; update(patch: Partial<RuleDraft>): void; remove(): void;
 }) {
   const codex = row.engine === 'native' || row.engine === 'codex';
   const exact = row.model.trim() !== '*' && !!row.model.trim();
   const amount = (field: keyof typeof fields, hint = '留空继承') => {
     const value = row[field] ?? '';
-    return <label>{fields[field]}
-      <Input aria-label={fields[field]} inputMode="numeric" value={value} placeholder={hint}
+    const label = row.engine === 'claude' && field === 'defaultCompact' ? '自动压缩窗口' : fields[field];
+    return <label>{label}
+      <Input aria-label={label} inputMode="numeric" value={value} placeholder={hint}
         status={value.trim() && !positiveAmount(value.trim()) ? 'error' : undefined}
         onChange={event => update({ [field]: event.target.value })} />
     </label>;
@@ -111,17 +112,19 @@ function RuleForm({ row, personal, cloudContext, update, remove }: {
       {amount('defaultCompact')}
       {!personal && (exact || row.modelLimit) && amount('modelLimit', '仅填写已核实的上限')}
       {personal && permission('allowWindow', '调整窗口', codex)}
-      {personal && permission('allowCompact', '调整自动压缩阈值', codex || row.engine === 'agy')}
+      {personal && permission('allowCompact', row.engine === 'claude' ? '调整自动压缩窗口' : '调整自动压缩阈值', true)}
     </div>
     <div className="ctx-note">数值使用正整数，留空即继承上层或引擎设置。* 匹配全部模型。同一层仅列具体模型时，未列出的模型会被拒绝。各上限取最小值。</div>
-    {row.engine === 'codex' && <Alert type={cloudContext ? 'info' : 'warning'} showIcon title={cloudContext
+    {row.engine === 'codex' && <Alert type={cloudContext.codexContext ? 'info' : 'warning'} showIcon title={cloudContext.codexContext
       ? '选中 Key 的独立执行服务已核验 CloudCLI Codex。其他 Key 请单独确认。'
       : '未核验的 CloudCLI Codex 不支持该限制。强制规则将阻止执行，需网关 0.56.0 及匹配的独立执行服务。'} />}
     {codex
       ? <div className="ctx-note">Codex 的自动压缩阈值不得超过窗口的 90%。已知模型上限仅可为服务器的具体模型填写。</div>
-      : <Alert type="warning" showIcon title={row.engine === 'agy'
-        ? 'Antigravity 只支持压缩阈值。若强制窗口限制，网关将拒绝执行。'
-        : engines[row.engine] + ' 不支持该限制。强制设置窗口或压缩阈值时，网关将拒绝执行。'} />}
+      : row.engine === 'agy'
+        ? <Alert type="warning" showIcon title="Antigravity 只支持压缩阈值。若强制窗口限制，网关将拒绝执行。" />
+        : <Alert type="warning" showIcon title={cloudContext.claudeCompact
+          ? '独立执行服务已核验 Claude Code 自动压缩窗口。至少 100,000 token，实际时机由 CLI 决定。强制上下文窗口上限将阻止执行。'
+          : '未核验的 Claude Code 不支持该限制。自动压缩窗口需要匹配的独立执行服务。强制上下文窗口上限将阻止执行。'} />}
   </>;
 }
 
@@ -136,7 +139,7 @@ function PreviewValues({ result }: { result: Preview }) {
         <small>{result.caps.map(c => c.source + ' ' + format(c.value)).join(' · ') || '依引擎与模型能力'}</small></div>
       <div><span>默认窗口</span><strong>{format(result.defaultWindow)}</strong><small>{result.windowSource}</small>
         <small>{access(result.windowSupported, result.canWindow, result.windowAuthority)}</small></div>
-      <div><span>自动压缩阈值</span><strong>{format(result.defaultCompact)}</strong><small>{result.compactSource}</small>
+      <div><span>{result.engine === 'claude' ? '自动压缩窗口' : '自动压缩阈值'}</span><strong>{format(result.defaultCompact)}</strong><small>{result.compactSource}</small>
         <small>{access(result.compactSupported, result.canCompact, result.compactAuthority)}</small></div>
     </div>
     <div className="ctx-note">
@@ -174,8 +177,11 @@ function Editor({ server, keys, users, initial, initialScope, onClose, onReloade
   }, [draft]);
   const dirty = !validation.value || JSON.stringify(validation.value) !== savedValue;
   const owner = users?.find(u => u.id === selectedKey?.userId);
-  const cloudContext = !!(owner?.enabled && owner.account && owner.execution?.state === 'online' &&
-    owner.execution.engines?.includes('codex') && owner.execution.codexContext);
+  const service = owner?.enabled && owner.account && owner.execution?.state === 'online' ? owner.execution : undefined;
+  const cloudContext: CloudContextSupport = {
+    ...(service?.engines?.includes('codex') && service.codexContext && { codexContext: true }),
+    ...(service?.engines?.includes('claude') && service.claudeCompact && { claudeCompact: true }),
+  };
   const preview = validation.value && previewContext(validation.value, keyId, engine, model, cloudContext);
   const suggested = [...new Set([...draft.server, ...(draft.keys[keyId] ?? [])]
     .filter(r => r.engine === engine && r.model.trim() && r.model.trim() !== '*').map(r => r.model.trim()))];
@@ -243,8 +249,9 @@ function Editor({ server, keys, users, initial, initialScope, onClose, onReloade
     if (!value || !dirty || busy) return;
     const { blocked, restricted } = policyImpact(value);
     const warnings = [
-      blocked.length && blocked.map(label => label === engines.codex ? '未核验的 ' + label : label).join('、') +
-        ' 不支持该限制，命中强制规则的请求将被拒绝。',
+      blocked.length && blocked.map(label => label === engines.codex ? '未核验的 ' + label :
+        label === engines.claude ? 'Claude Code（只支持已核验的自动压缩窗口）' : label).join('、') +
+        ' 命中不支持的强制限制时，请求将被拒绝。',
       restricted.length && restricted.join('、') + ' 存在仅列具体模型的规则，其他模型可能无法使用。',
       !value.enabled && baseline.enabled && '策略关闭后，保存的规则将暂停生效，原生 Codex 恢复旧版自定义权限。',
     ].filter(Boolean);

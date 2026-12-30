@@ -32,7 +32,7 @@ function fixture() {
     keys[1].userId='c'.repeat(16);
     ipcMain.handle('gateway:users', () => ({ revision:1,users:[{
       id:keys[1].userId,account:'sr_fixture',name:'Bob',enabled:true,limits:{},createdAt:1,
-      execution:{state:'online',engines:['native','codex'],codexContext:true,uid:701}
+      execution:{state:'online',engines:['native','codex','claude'],codexContext:true,claudeCompact:true,uid:701}
     }] }));
     ipcMain.handle('gateway:usage', () => ({ days: 7, keys: [], unpricedModels: [], rate: 7, totals: {
       input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0, costUsd: 0, costCny: 0,
@@ -165,6 +165,24 @@ async function main() {
     await select(page.locator('.ctx-key'), /Alice/);
     await page.getByText(/CloudCLI Codex 不支持该限制/).waitFor();
     console.log('PASS per-Key CloudCLI Codex capability changes with the verified execution service');
+    const chooseEngine = engine => select(page.locator('.ctx-grid label').filter({ hasText: '引擎' }).locator('.ant-select'), engine);
+    await chooseEngine(/^Claude Code$/);
+    await page.getByText(/未核验的 Claude Code 不支持该限制/).waitFor();
+    await select(page.locator('.ctx-key'), /Bob/);
+    await page.getByText(/独立执行服务已核验 Claude Code 自动压缩窗口/).waitFor();
+    await field('窗口上限').fill('');
+    await field('默认窗口').fill('');
+    await field('预览模型 ID').fill('claude-sonnet-4-6');
+    await field('预览模型 ID').press('Escape');
+    await field('自动压缩窗口').fill('99999');
+    await page.getByText(/Claude 自动压缩窗口至少为 100,000/).first().waitFor();
+    await field('自动压缩窗口').fill('150000');
+    await preview.getByText('150,000').waitFor();
+    assert.match(await preview.innerText(), /只读 · 未单独授权/);
+    assert.match(await preview.innerText(), /不支持/);
+    await select(page.locator('.ctx-key'), /Alice/);
+    await page.getByText(/未核验的 Claude Code 不支持该限制/).waitFor();
+    console.log('PASS verified Claude compaction, unsupported hard cap, lower bound and per-Key preview');
     await save.click();
     await page.locator('.ant-modal-confirm-title').filter({ hasText: '确认更改上下文限制？' }).waitFor();
     await button('返回检查').click();

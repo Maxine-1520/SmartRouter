@@ -699,7 +699,8 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
                 />
               )}
               {mobile ? <span style={{ flex: 1 }} /> : <div className="compose-models">{selects}</div>}
-              {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={(codex && !native) || busy || !ready || context.blocked || !online ? undefined : compact} note={codex && !native ? 'Codex 会在上下文快满时自动压缩' : agy ? '按本轮自动压缩阈值显示，模型上报窗口见上下文设置' : undefined} /> : null}
+              {usage?.total ? <UsageRing used={usage.used ?? 0} limit={usage.total} onCompact={(codex && !native) || busy || !ready || context.blocked || !online ? undefined : compact} note={codex && !native ? 'Codex 会在上下文快满时自动压缩' : agy ? '按本轮自动压缩阈值显示，模型上报窗口见上下文设置' :
+                context.engine === 'claude' && context.effective?.compactSupported ? '用量按历史估算，自动压缩窗口见上下文设置' : undefined} /> : null}
               {queued ? (
                 <IconTip title="取消排队，消息放回输入框">
                   <Button className="send-btn" aria-label="取消排队" danger type="primary" icon={<PauseOutlined />} onClick={() => cf.chat.abort(sessionId)} disabled={!online} />

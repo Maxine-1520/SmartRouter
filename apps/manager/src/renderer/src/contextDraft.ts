@@ -1,4 +1,4 @@
-import { effectiveContext, validateContextPolicy, type ContextEngine, type ContextPolicy, type ContextRule } from '../../shared/context';
+import { effectiveContext, validateContextPolicy, type CloudContextSupport, type ContextEngine, type ContextPolicy, type ContextRule } from '../../shared/context';
 
 export const engines = {
   native: '原生 Codex',
@@ -70,9 +70,9 @@ export function compilePolicy(draft: ContextDraft, mode: 'write' | 'stored' = 'w
   return validateContextPolicy({ enabled: draft.enabled, revision: draft.revision, server: compile(draft.server, '服务器'), keys }, mode);
 }
 
-export function previewContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model: string, cloudCodexContext = false) {
+export function previewContext(policy: ContextPolicy, keyId: string, engine: ContextEngine, model: string, support: CloudContextSupport = {}) {
   const name = model.trim() === '*' ? '' : model.trim();
-  const result = effectiveContext(policy, keyId, engine, name, undefined, cloudCodexContext);
+  const result = effectiveContext(policy, keyId, engine, name, undefined, support);
   const matches = (rows: ContextRule[]) => rows.filter(r => policy.enabled && r.engine === engine &&
     (r.model === '*' || r.model.toLowerCase() === name.toLowerCase()));
   const caps: Array<{ source: string; value: number }> = [];

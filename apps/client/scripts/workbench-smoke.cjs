@@ -420,6 +420,28 @@ async function main() {
       assert.equal(compat.options.modelAutoCompactTokenLimit,undefined);
       assert.equal(compat.options.srContext,undefined);
       console.log('PASS private CloudCLI Codex partial grant, 90 percent boundary and explicit overrides only');
+      await policy(26,'other',{canWindow:false,windowSupported:false,defaultWindow:undefined,
+        modelLimit:undefined,maxWindow:undefined,defaultCompact:180000});
+      await page.locator('.session-row').filter({hasText:'Claude sample'}).first().click();
+      await button('上下文设置').click();
+      await page.getByText('下轮 · 受管理 · 版本 26').waitFor();
+      assert.equal(await size.count(),0);
+      const compact = page.getByLabel('自动压缩窗口',{exact:true});
+      await compact.fill('99999');
+      await page.getByText(/Claude 自动压缩窗口至少为 100,000/).waitFor();
+      assert.ok(await page.locator('.ant-modal-footer .ant-btn-primary').isDisabled());
+      await compact.fill('100000');
+      await apply();
+      await prompt.fill('Claude 独立压缩');
+      await button('发送').click();
+      await page.waitForFunction(()=>!document.querySelector('.composer textarea').value);
+      const claude=(await sent())[3];
+      assert.equal(claude.sessionId,'claude-test');
+      assert.equal(claude.options.contextRevision,26);
+      assert.equal(claude.options.modelContextWindow,undefined);
+      assert.equal(claude.options.modelAutoCompactTokenLimit,100000);
+      assert.equal(claude.options.srContext,undefined);
+      console.log('PASS verified Claude compaction, 100000 lower bound and no hard window');
       console.log('PASS managed context bounds, active snapshot, partial and read-only grants, invalidation, rejected draft, Key and reset');
     };
     if(process.argv.includes('--skills-only')) {

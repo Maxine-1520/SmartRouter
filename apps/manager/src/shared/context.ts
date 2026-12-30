@@ -1,5 +1,5 @@
 export { effectiveContext, validateContextPolicy } from '../../../../packages/core/src/context-policy';
-export type { ContextEngine, ContextPolicy, ContextRule, EffectiveContext } from '../../../../packages/core/src/context-policy';
+export type { CloudContextSupport, ContextEngine, ContextPolicy, ContextRule, EffectiveContext } from '../../../../packages/core/src/context-policy';
 
 export const CONTEXT_MIN_VERSION = '0.52.0';
 
