@@ -26,12 +26,26 @@ export class NativeHistory {
   private readonly pages = new JsonlHistory();
   private readonly dir: string;
   private readonly sessions: Record<string, NativeSession>;
+  // CloudCLI 会扫描同一 HOME 下的原生 rollout，并以内部线程 ID 生成另一条记录。
+  // 归档后也必须保留这个标识，防止另一条入口重新公开已归档的历史。
+  private readonly threads = new Set<string>();
+  private readonly projectsWithThreads = new Map<string, number>();
 
   constructor(stateDir: string, private readonly historyIndex = true) {
     this.dir = join(stateDir, 'native-codex');
     this.index = join(this.dir, 'sessions.json');
     this.sessions = existsSync(this.index) ? JSON.parse(readFileSync(this.index, 'utf8')) : {};
+    for (const session of Object.values(this.sessions)) this.rememberThread(session);
   }
+
+  private rememberThread(s: NativeSession) {
+    if (!s.threadId || this.threads.has(s.threadId)) return;
+    this.threads.add(s.threadId);
+    this.projectsWithThreads.set(s.projectPath, this.threadCount(s.projectPath) + 1);
+  }
+
+  isThread(id: string) { return this.threads.has(id); }
+  threadCount(path: string) { return this.projectsWithThreads.get(path) ?? 0; }
 
   get(id: string): NativeSession | undefined {
     return /^cx-[0-9a-f-]{36}$/.test(id) ? this.sessions[id] : undefined;
@@ -42,6 +56,7 @@ export class NativeHistory {
   private path(id: string) { return join(this.dir, id + '.jsonl'); }
 
   save(s: NativeSession) {
+    this.rememberThread(s);
     s.updatedAt = Date.now();
     atomicWrite(this.index, JSON.stringify(this.sessions));
   }

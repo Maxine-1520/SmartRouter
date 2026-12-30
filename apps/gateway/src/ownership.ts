@@ -52,6 +52,7 @@ export class Ownership {
     /** 不在 CloudCLI 里的会话（Antigravity 对话由网关自己记录）：所在项目与类型 */
     private readonly local?: (sessionId: string) => { path: string; provider: string; keyId?: string } | undefined,
     private readonly register?: (key: KeyRecord, path: string) => Promise<void>,
+    private readonly nativeThread: (id: string) => boolean = () => false,
   ) {}
 
   async allProjects(maxAgeMs = 3_000): Promise<CloudProject[]> {
@@ -124,7 +125,7 @@ export class Ownership {
 
   /** 会话所在项目路径；会话不存在返回 null。项目路径不会变，结果可永久缓存。 */
   async sessionPath(sessionId: string): Promise<string | null> {
-    if (!/^[A-Za-z0-9-]{8,80}$/.test(sessionId)) return null;
+    if (!/^[A-Za-z0-9-]{8,80}$/.test(sessionId) || this.nativeThread(sessionId)) return null;
     const local = this.local?.(sessionId);
     if (local) return local.path;
     if (this.sessionPaths.has(sessionId)) return this.sessionPaths.get(sessionId)!;
@@ -143,7 +144,7 @@ export class Ownership {
 
   /** 定时任务可能跨重启和移交，派发时不沿用先前缓存的会话归属。 */
   async refreshSession(sessionId: string) {
-    if (!/^[A-Za-z0-9-]{8,80}$/.test(sessionId) || this.local?.(sessionId)) return null;
+    if (!/^[A-Za-z0-9-]{8,80}$/.test(sessionId) || this.local?.(sessionId) || this.nativeThread(sessionId)) return null;
     return this.details(sessionId);
   }
 
@@ -151,7 +152,7 @@ export class Ownership {
     try {
       const details = await this.cloud.data<{ sessionId: string; provider?: string; project?: { path?: string } | null }>('GET', `/api/providers/sessions/${sessionId}`);
       // 只接受应用会话 ID 本身，不接受 provider 内部 ID 的别名查询。
-      if (details.sessionId !== sessionId) return null;
+      if (details.sessionId !== sessionId || this.nativeThread(sessionId)) return null;
       const path = details.project?.path ?? null;
       const provider = details.provider === 'codex' ? 'codex' : 'claude';
       if (path) this.sessionPaths.set(sessionId, path);

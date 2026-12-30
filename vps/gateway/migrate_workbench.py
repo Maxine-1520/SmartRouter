@@ -153,7 +153,7 @@ def sync_directory(path):
         os.close(fd)
 
 
-def write(path, data, owner=None, mode=0o600, replace=None):
+def write(path, data, owner=None, mode=0o600, replace=None, modified=None):
     """Write a private file, publishing it only after a full fsync. Never overwrite unrecognised data."""
     directory(path.parent, owner)
     temporary = path.with_name('.sr-' + uuid4().hex)
@@ -170,6 +170,8 @@ def write(path, data, owner=None, mode=0o600, replace=None):
             if owner:
                 os.fchown(output.fileno(), *owner)
             os.fchmod(output.fileno(), mode)
+            if modified is not None:
+                os.utime(output.fileno(), ns=(modified, modified))
             os.fsync(output.fileno())
         if replace is None:
             require(not exists(path), 'target-not-empty')
@@ -190,7 +192,7 @@ def metadata(path, folder=False):
         if key in names:
             record[key] = os.getxattr(path, key, follow_symlinks=False).hex()
     if not folder:
-        record.update(size=st.st_size, sha256=digest(path))
+        record.update(size=st.st_size, sha256=digest(path), modified=st.st_mtime_ns)
     return record
 
 
@@ -479,6 +481,7 @@ class Inventory:
         self.projects, self.sessions = [], []
         self.session_paths = {}
         self.traces = {}
+        self.native_threads = {}
         self.profile = {}
         self.account_uid = inspect(layout.home, True).st_uid
 
@@ -659,6 +662,15 @@ class Inventory:
                 provider_owners.setdefault(owner, set()).add(row['project_path'])
         for row in sessions:
             sid, path = row['session_id'], row['project_path']
+            if row['provider'] == 'codex' and (row['provider_session_id'] in self.native_threads
+                                              or sid in self.native_threads):
+                # The stock synchronizer indexes a native rollout with the thread ID as both IDs.
+                # It is not another session and must not reopen a native thread via the compatibility API.
+                project, log = self.native_threads.get(sid, (None, None))
+                require(path == project and sid == row['provider_session_id'] and row['jsonl_path'] == log,
+                        'ambiguous-native-alias')
+                self.counts['nativeIndexAliases'] += 1
+                continue
             if not self.note_session(sid, path, 'cloudSessions'):
                 continue
             require(not row['forked_from_session_id'] or session_index.get(row['forked_from_session_id']) == path,
@@ -712,7 +724,10 @@ class Inventory:
                 if native and row.get('threadId'):
                     key = self.keys[row['keyId']]
                     base = l.state / 'users' / l.uid / 'home' if key.get('userId') else l.home
-                    self.codex_record(base, row['threadId'], project)
+                    thread = row['threadId']
+                    require(thread not in self.native_threads, 'ambiguous-native-alias')
+                    log, _ = self.codex_record(base, thread, project)
+                    self.native_threads[thread] = project, l.logical(log)
                 if not native and row.get('acpId'):
                     self.errors['agy-resume-unverified'] += 1
                 rel = Path(service) / ('' if native else 'history') / (sid + '.jsonl')
@@ -841,7 +856,8 @@ def restore_private(inventory):
         if meta['directory']:
             directory(dest, owner)
         else:
-            write(dest, l.vault / 'source' / name[1:], owner, private_mode(meta))
+            # CloudCLI compares transcript mtime with updated_at when deciding whether to unarchive.
+            write(dest, l.vault / 'source' / name[1:], owner, private_mode(meta), modified=meta['modified'])
     for item, data in inventory.generated.items():
         write(l.target / item, data, owner)
     seed = create_seed(inventory)
@@ -874,6 +890,8 @@ def expected_target(inventory):
                         'wrong-target-ownership')
             if value is not None:
                 require(value[0] == row['sha256'], 'private-file-mismatch')
+                if name in inventory.copy:
+                    require(row['modified'] == inventory.source[inventory.copy[name]]['modified'], 'timestamp-mismatch')
             seen[name] = row
     require(seen.keys() == entries.keys(), 'incomplete-copy')
     check_seed(inventory, l.target / 'state/cloud.db')

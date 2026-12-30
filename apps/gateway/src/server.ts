@@ -15,6 +15,7 @@ import { ChatHub } from './chat.js';
 import { ScheduledQueue, type ScheduledMessage } from './scheduled.js';
 import { ContextViolation, effectiveFor, modelName } from './run-context.js';
 import { validateContextPolicy } from '../../../packages/core/src/context-policy.js';
+import { ProjectSessions } from './project-sessions.js';
 import { ProjectFolders, folderBusy, folderConflict } from './project-folders.js';
 import { stripGuidance } from './hostssh.js';
 import { Interjections } from './interject.js';
@@ -115,10 +116,6 @@ export interface ExecutionRuntime {
 
 type RuntimeCount = { active: number; queued: number; background: number };
 type KeyRuntime = RuntimeCount & { byProvider: Record<Pool, RuntimeCount> };
-
-type SessionItem = { id: string; lastActivity?: string | null };
-/** 合并后的对话列表按最近活动排序（CloudCLI 的列表本身就是这个顺序） */
-const byActivity = (a: SessionItem, b: SessionItem) => (Date.parse(String(b.lastActivity ?? '')) || 0) - (Date.parse(String(a.lastActivity ?? '')) || 0);
 
 /**
  * JSON 响应。较大的（对话记录一页常有几百 KB）在客户端接受 gzip 时压缩，经跨境线路传输时快得多；
@@ -280,6 +277,7 @@ export class Gateway {
   readonly state: GatewayState;
   readonly cloud: CloudCli;
   readonly ownership: Ownership;
+  private readonly sessionLists: ProjectSessions;
   readonly admission: Admission;
   readonly hub: ChatHub;
   readonly schedules: ScheduledQueue;
@@ -469,7 +467,8 @@ export class Gateway {
       if (n) return { path: n.projectPath, provider: 'codex', keyId: n.keyId };
       const s = this.agy.get(sessionId);
       return s ? { path: s.projectPath, provider: 'agy' } : undefined;
-    }, execution?.register);
+    }, execution?.register, id => this.native.isThread(id));
+    this.sessionLists = new ProjectSessions(this.cloud, this.native);
     this.artifacts = new Artifacts(this);
     this.admission = execution?.admission ?? new Admission(() => this.state.limits, config.memory ?? systemMemory, id => this.state.userLimit(id));
     if (!execution) this.pool = new ExecutionPool({
@@ -752,17 +751,13 @@ export class Gateway {
     });
     // 项目里的 Antigravity 对话（网关自己记录）与 CloudCLI 的对话合在一起，按最近活动排序
     const localSessions = (path: string) => [...(nativeOnly() ? [] : this.agy.list(path)), ...this.native.list(path, key.id)];
-    const withLocal = (p: CloudProject): CloudProject => {
+    const withLocal = async (p: CloudProject): Promise<CloudProject> => {
       const extra = localSessions(p.path);
       if (nativeOnly()) return {
         projectId: p.projectId, displayName: p.displayName, path: p.path, isStarred: p.isStarred,
         sessions: extra.slice(0, 20), sessionMeta: { total: extra.length, hasMore: extra.length > 20 },
       };
-      if (!extra.length) return p;
-      const shown = Array.isArray(p.sessions) ? (p.sessions as SessionItem[]) : [];
-      const total = (p.sessionMeta?.total ?? shown.length) + extra.length;
-      const size = Math.max(20, shown.length);
-      return { ...p, sessions: [...shown, ...extra].sort(byActivity).slice(0, size), sessionMeta: { total, hasMore: total > size } };
+      return this.sessionLists.preview(p, extra);
     };
     if (['GET', 'PUT', 'POST'].includes(method) && (m = path.match(/^\/v1\/skills(?:\/([a-f0-9]{64}))?$/))) {
       const policy = policyOf(key);
@@ -775,7 +770,13 @@ export class Gateway {
       const result = await this.skills.request(key, project, m[1], method as 'GET' | 'PUT' | 'POST', body);
       return json(res, 200, result);
     }
-    if (method === 'GET' && path === '/v1/projects') return json(res, 200, { projects: (await own.ownedProjects(key)).map(withLocal).map(withFolder) });
+    if (method === 'GET' && path === '/v1/projects') {
+      const projects = [];
+      for (const project of await own.ownedProjects(key)) projects.push(withFolder(await withLocal(project)));
+      const current = this.state.byDigest(key.digest);
+      if (current !== key) throw new NotFound('项目');
+      return json(res, 200, { projects: projects.filter(p => current.projects.includes(p.path)) });
+    }
     if (method === 'POST' && (m = path.match(/^\/v1\/projects\/([\w-]{1,2048})\/artifacts\/resolve$/))) {
       res.setHeader('cache-control', 'private, no-store');
       return json(res, 200, await this.artifacts.resolve(key, m[1]!, await readBody(req, 32 * 1024)));
@@ -807,7 +808,9 @@ export class Gateway {
       const results = found.flatMap((r) => {
         const projectId = r.projectName ? owned.get(resolvePath(r.projectName)) : undefined;
         if (!projectId) return [];
-        return [{ projectId, sessions: (r.sessions ?? []).filter((x) => typeof x.sessionId === 'string').map((x) => ({ sessionId: x.sessionId as string, snippet: firstSnippet(x) })) }];
+        const sessions = (r.sessions ?? []).filter((x) => typeof x.sessionId === 'string' && !this.native.isThread(x.sessionId))
+          .map((x) => ({ sessionId: x.sessionId as string, snippet: firstSnippet(x) }));
+        return sessions.length ? [{ projectId, sessions }] : [];
       });
       // Antigravity 对话的记录在网关这里，单独搜
       const paths = new Set(owned.keys());
@@ -830,7 +833,7 @@ export class Gateway {
         this.state.setFolder(key.id, project.path, folder, 0);
       }
       this.listChanged(key.id);
-      return json(res, 201, { project: withFolder(nativeOnly() ? withLocal(project) : project) });
+      return json(res, 201, { project: withFolder(nativeOnly() ? await withLocal(project) : project) });
     }
     if ((method === 'PUT' || method === 'DELETE') && (m = path.match(/^\/v1\/projects\/([\w-]+)$/))) {
       const project = await own.project(key, m[1]!);
@@ -919,24 +922,22 @@ export class Gateway {
       const folder = method === 'PUT' ? validFolderOr400(body.folder) : null;
       const blockers = await this.folders.change(key, project, folder, body.expectedRevision);
       if (blockers.length) return json(res, 409, { error: folderBusy(blockers) });
-      const result = withFolder(withLocal(project));
+      const result = withFolder(await withLocal(project));
       this.listChanged(key.id, { folderProject: project.projectId, folderRevision: result.folderRevision });
       return json(res, 200, { project: result });
     }
     if (method === 'GET' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/sessions$/))) {
       const project = await own.project(key, m[1]!);
-      const limit = Math.min(100, Number(url.searchParams.get('limit') ?? 20) || 20);
-      const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0) || 0);
+      const limit = Math.min(100, Math.max(1, Math.floor(Number(url.searchParams.get('limit')) || 20)));
+      const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset')) || 0));
+      if (!Number.isSafeInteger(offset + limit)) return fail(res, 400, 'INVALID_OFFSET', '会话偏移量无效');
       const extra = localSessions(project.path);
       if (nativeOnly()) return json(res, 200, {
         sessions: extra.slice(offset, offset + limit), total: extra.length, hasMore: offset + limit < extra.length,
       });
-      if (!extra.length) return json(res, 200, await this.cloud.request('GET', `/api/projects/${project.projectId}/sessions?limit=${limit}&offset=${offset}`));
-      // 有 Antigravity 对话：和 CloudCLI 的从头合并排序后再取这一页（CloudCLI 一次最多给 200 条）
-      const page = await this.cloud.request<{ sessions?: SessionItem[]; total?: number }>('GET', `/api/projects/${project.projectId}/sessions?limit=${Math.min(200, offset + limit)}&offset=0`);
-      const merged = [...(page.sessions ?? []), ...extra].sort(byActivity);
-      const total = (page.total ?? page.sessions?.length ?? 0) + extra.length;
-      return json(res, 200, { ...page, sessions: merged.slice(offset, offset + limit), total, hasMore: offset + limit < total });
+      const page = await this.sessionLists.page(project, extra, offset, limit);
+      if (this.state.byDigest(key.digest) !== key || !key.projects.includes(project.path)) throw new NotFound('项目');
+      return json(res, 200, page);
     }
     if (method === 'POST' && (path === '/v1/sessions' || path === '/v1/codex/sessions')) {
       const body = await readBody(req);
@@ -1428,10 +1429,15 @@ export class Gateway {
       });
       // 保持旧工作根的迁移批次可能在归档数据库中留下同一项目 ID，不再将其作为共享项目列出。
       const reserved = new Set(this.state.keys().filter(k => this.pool?.userFor(k)).map(k => k.id));
-      const projects = all.filter(p => !reserved.has(basename(dirname(p.path)))).map((p) => ({ projectId: p.projectId, path: p.path, displayName: p.displayName,
-        sessions: (p.sessionMeta?.total ?? p.sessions?.length ?? 0) + this.agy.list(p.path).length +
-          this.native.list(p.path, this.state.ownerOfProject(p.path)?.id ?? '').length,
-        owner: this.state.ownerOfProject(p.path)?.id ?? null }));
+      const projects = [];
+      for (const p of all) {
+        if (reserved.has(basename(dirname(p.path)))) continue;
+        const owner = this.state.ownerOfProject(p.path)?.id ?? null;
+        const local = [...this.agy.list(p.path), ...this.native.list(p.path, owner ?? '')];
+        const list = await this.sessionLists.preview(p, local);
+        projects.push({ projectId: p.projectId, path: p.path, displayName: p.displayName,
+          sessions: list.sessionMeta?.total ?? list.sessions?.length ?? 0, owner });
+      }
       if (this.pool) projects.push(...await executionProjects(this));
       return projects;
     }

@@ -264,10 +264,12 @@ class Migration(unittest.TestCase):
                              (l.target / 'state/state.json', 'private-file-mismatch')]:
             with self.subTest(path=path):
                 saved = path.read_bytes()
+                timestamp = path.stat().st_mtime_ns
                 path.write_bytes(saved + b'x')
                 self.assertEqual(self.cli('switch', fp, False)['blocked'], reason)
                 self.assertEqual(l.json.read_bytes(), before)
                 path.write_bytes(saved)
+                os.utime(path, ns=(timestamp, timestamp))
         put(l.target / 'state/extra', b'x')
         self.assertEqual(self.cli('verify', fp, False)['blocked'], 'unexpected-target-data')
         self.assertTrue(l.lock.exists())
@@ -331,6 +333,22 @@ class Migration(unittest.TestCase):
         l.json.write_bytes(before)
         self.assertTrue(self.cli('abandon', fp)['partialCopyRetained'])
         self.assertFalse(l.lock.exists())
+
+    def test_native_rollout_autodiscovery_does_not_duplicate_the_migrated_session(self):
+        l = self.l
+        old = self.rollouts[THREAD]
+        when = 1611000000000000000
+        os.utime(old, ns=(when, when))
+        self.sql('INSERT INTO sessions(session_id,provider,provider_session_id,project_path,jsonl_path)'
+                 " VALUES (?,'codex',?,?,?)", (THREAD, THREAD, A, l.logical(old)))
+        self.assertEqual(self.cli()['totals']['nativeIndexAliases'], 1)
+        self.sql("UPDATE sessions SET session_id='different-session' WHERE session_id=?", (THREAD,))
+        self.assertEqual(self.cli(ok=False)['blocked'], 'ambiguous-native-alias')
+        self.sql("UPDATE sessions SET session_id=? WHERE session_id='different-session'", (THREAD,))
+        self.switched()
+        self.assertEqual((l.target / 'home' / old.relative_to(l.home)).stat().st_mtime_ns, when)
+        with closing(m.database(l.target / 'state/cloud.db')) as db:
+            self.assertEqual(len(m.query(db, 'sessions', m.SESSION_FIELDS)), 2)
 
     def test_one_batch_can_include_multiple_keys_of_one_user(self):
         l = self.l
