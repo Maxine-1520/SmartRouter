@@ -352,6 +352,11 @@ async function start() {
   handle('api:toggleSkill', async (p: string, id: string, enabled: boolean) => (await requireClient().http<{skill: Skill}>('PUT', skills(p, id), { enabled }, 45000)).skill);
   handle('api:createSkill', async (p: string, input: unknown) => (await requireClient().http<{skill: Skill}>('POST', skills(p), input, 45000)).skill);
   handle('api:setPrompt', (projectId: string, before: string, after: string) => requireClient().http('PUT', '/v1/projects/' + enc(projectId) + '/prompt', { before, after }));
+  handle('api:moveProject', (id: string, move: unknown, keyId: string, origin?: string) => {
+    const c = requireClient();
+    if (c.ticket.id !== keyId || c.ticket.origin !== origin || c.state().status !== 'connected') throw new Error('连接已切换');
+    return c.http('PUT', '/v1/projects/' + enc(id) + '/order', move);
+  });
   handle('api:pinProject', (id: string, pinned: boolean, keyId: string, origin?: string) => {
     const c = requireClient();
     if (c.ticket.id !== keyId || c.ticket.origin !== origin || c.state().status !== 'connected') throw new Error('连接已切换');

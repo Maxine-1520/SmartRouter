@@ -65,8 +65,10 @@ export class Projects implements vscode.TreeDataProvider<Entry>, vscode.Disposab
     if (!this.cache?.length) return this.refresh();
     if (pins.pinRevision <= (this.cache[0]?.project.pinRevision ?? -1)) return;
     const order = new Map(pins.pinnedProjectIds.map((id,i) => [id,i]));
+    const normal = new Map(pins.orderedProjectIds?.map((id,i) => [id,-i]));
     const rank = (node: Entry) => order.get(node.project.projectId) ?? order.size;
     for (const node of this.cache) {
+      node.project.projectOrder = normal.get(node.project.projectId) ?? node.project.projectOrder;
       node.project.pinned = order.has(node.project.projectId);
       node.project.pinRevision = pins.pinRevision;
       node.showPin();

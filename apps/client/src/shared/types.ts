@@ -124,10 +124,12 @@ export interface FolderBinding {
 export interface ProjectPins {
   pinRevision: number;
   pinnedProjectIds: string[];
+  orderedProjectIds?: string[];
 }
 
 export interface Project {
   pinned?: boolean;
+  sortable?: boolean;
   projectOrder?: number;
   pinRevision?: number;
   folderRevision?: number;
@@ -367,6 +369,7 @@ export interface ClientApi {
     changeFolder(expected: FolderBinding, folder: string | null): Promise<Project | null>;
     openFolder(expected: FolderBinding): Promise<void>;
     computerName(): Promise<string>;
+    moveProject(id: string, move: { anchorId: string; after: boolean; revision: number }, keyId: string, origin?: string): Promise<ProjectPins>;
     pinProject(projectId: string, pinned: boolean, keyId: string, origin?: string): Promise<ProjectPins>;
     renameProject(projectId: string, displayName: string): Promise<void>;
     deleteProject(projectId: string): Promise<void>;

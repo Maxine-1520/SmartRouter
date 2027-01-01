@@ -4,8 +4,9 @@ import type { Project, ProjectPins } from '@shared/types';
 export function applyPins(list: Project[], pins?: ProjectPins): Project[] {
   if (!pins || !list.length || pins.pinRevision <= (list[0]?.pinRevision ?? -1)) return list;
   const order = new Map(pins.pinnedProjectIds.map((id,i) => [id,i]));
+  const normal = new Map(pins.orderedProjectIds?.map((id,i) => [id,-i]));
   const rank = (p: Project) => order.get(p.projectId) ?? order.size;
-  return list.map(p => ({ ...p, pinned: order.has(p.projectId), pinRevision: pins.pinRevision }))
+  return list.map(p => ({ ...p, projectOrder: normal.get(p.projectId) ?? p.projectOrder, pinned: order.has(p.projectId), pinRevision: pins.pinRevision }))
     .sort((a,b) => rank(a) - rank(b) || (b.projectOrder ?? 0) - (a.projectOrder ?? 0));
 }
 

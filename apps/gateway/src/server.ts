@@ -841,23 +841,33 @@ export class Gateway {
       const pinRevision = current.pinRevision ?? 0;
       const pins = new Map(current.pinnedProjects?.map((path, index) => [path,index]));
       // 等待各项目的分页期间也可能有写入。在返回前一次性读取最新顺序。
-      const order = new Map(current.projects.map((path,index) => [path,index]));
+      const order = new Map(this.state.normalOrder(current).reverse().map((path,index) => [path,index]));
       const visible = projects.filter(p => order.has(p.path)).map(p => ({
-        ...p, pinned: pins.has(p.path), pinRevision, projectOrder: order.get(p.path)!,
+        ...p, sortable: true, pinned: pins.has(p.path), pinRevision, projectOrder: order.get(p.path)!,
       }));
       const rank = (path: string) => pins.get(path) ?? pins.size;
       visible.sort((a, b) => rank(a.path) - rank(b.path) || b.projectOrder - a.projectOrder);
       return json(res, 200, { projects: visible, pinRevision });
     }
-    if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/pin$/))) {
-      const { pinned } = await readBody(req);
-      if (typeof pinned !== 'boolean') throw new UpstreamError(400, '置顶状态无效', 'INVALID_PIN');
+    if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/(pin|order)$/))) {
+      const { pinned, anchorId, after, revision } = await readBody(req);
+      const move = m[2] === 'order';
+      if (!move && typeof pinned !== 'boolean') throw new UpstreamError(400, '置顶状态无效', 'INVALID_PIN');
       const owned = await own.ownedProjects(key);
       const project = owned.find(p => p.projectId === m![1]);
       if (!project || this.state.byDigest(key.digest) !== key || !key.projects.includes(project.path)) throw new NotFound('项目');
-      const changed = this.state.setPinned(key, project.path, pinned);
+      let changed: boolean;
+      if (move) {
+        const anchor = owned.find(p => p.projectId === anchorId);
+        if (!anchor || !key.projects.includes(anchor.path)) throw new NotFound('项目');
+        if (typeof after !== 'boolean' || !Number.isSafeInteger(revision)) return fail(res,400,'INVALID_ORDER','排序参数无效');
+        if (revision !== (key.pinRevision ?? 0)) return fail(res,409,'STALE_ORDER','项目顺序已变化，请重新拖动');
+        changed = this.state.moveProject(key, project.path, anchor.path, after);
+        if (!changed) return fail(res,400,'INVALID_ORDER','只能在同一分组内移动');
+      } else changed = this.state.setPinned(key, project.path, pinned === true);
       const ids = new Map(owned.map(p => [p.path, p.projectId]));
-      const pins = { pinRevision: key.pinRevision ?? 0, pinnedProjectIds: (key.pinnedProjects ?? []).flatMap(p => ids.get(p) ?? []) };
+      const orderedProjectIds = this.state.normalOrder(key).flatMap(p => ids.get(p) ?? []);
+      const pins = { ...(key.manualOrder ? { orderedProjectIds } : {}), pinRevision: key.pinRevision ?? 0, pinnedProjectIds: (key.pinnedProjects ?? []).flatMap(p => ids.get(p) ?? []) };
       if (changed) this.hub.notifyAll(key.id, { kind: 'cf_projects_changed', ...pins });
       return json(res, 200, pins);
     }

@@ -297,6 +297,11 @@ export const api: ClientApi = {
     changeFolder: () => Promise.reject(new Error('请在电脑客户端上编辑本机文件夹')),
     openFolder: () => Promise.reject(new Error('请在电脑客户端上打开本机文件夹')),
     computerName: async () => '',
+    moveProject: async (id, move, key, origin) => {
+      const c = requireClient();
+      if (c.ticket.id !== key || c.ticket.origin !== origin || c.state().status !== 'connected') throw new Error('连接已切换');
+      return c.http('PUT', '/v1/projects/' + enc(id) + '/order', move);
+    },
     pinProject: async (id, pinned, key, origin) => {
       const c = requireClient();
       if (c.ticket.id !== key || c.ticket.origin !== origin || c.state().status !== 'connected') throw new Error('连接已切换');

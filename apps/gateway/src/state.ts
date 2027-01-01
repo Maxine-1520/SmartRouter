@@ -24,6 +24,8 @@ export interface KeyRecord {
   projectPrompts?: Record<string, ProjectPrompt>;
   /** 按最近置顶排序，不改变 projects 中记录的划入次序。 */
   pinnedProjects?: string[];
+  /** 普通区从上到下的顺序。置顶期间保留原位置。 */
+  manualOrder?: string[];
   /** Only new, as-yet unnamed CloudCLI sessions. Do not retitle imported history. */
   pendingTitles?: Record<string, string>;
   pinRevision?: number;
@@ -371,6 +373,10 @@ export class GatewayState {
           next.folderRevisions[path] = this.folderRevision(key.id, path) + 1;
         }
         if (prev.pendingTitles) next.pendingTitles = Object.fromEntries(Object.entries(prev.pendingTitles).filter(([,p]) => kept.has(p)));
+        if (prev.manualOrder) {
+          next.manualOrder = prev.manualOrder.filter(p => kept.has(p));
+          next.pinRevision = prev.pinRevision;
+        }
         if (prev.pinnedProjects) {
           next.pinnedProjects = prev.pinnedProjects.filter(p => kept.has(p));
           next.pinRevision = (prev.pinRevision ?? 0) + Number(next.pinnedProjects.length !== prev.pinnedProjects.length);
@@ -647,6 +653,7 @@ export class GatewayState {
     if (key.userId && this.user(key.userId).account) key.executionRevision = (key.executionRevision ?? 0) + 1;
     key.projects = key.projects.filter((p) => p !== path);
     if (key.pendingTitles) key.pendingTitles = Object.fromEntries(Object.entries(key.pendingTitles).filter(([,p]) => p !== path));
+    if (key.manualOrder) key.manualOrder = key.manualOrder.filter(p => p !== path);
     if (key.pinnedProjects?.includes(path)) {
       key.pinnedProjects = key.pinnedProjects.filter(p => p !== path);
       key.pinRevision = (key.pinRevision ?? 0) + 1;
@@ -666,6 +673,24 @@ export class GatewayState {
     if (path) pendingTitles[id] = path;
     else delete pendingTitles[id];
     this.saveKey({ ...key, pendingTitles });
+  }
+
+  normalOrder(key: KeyRecord) {
+    const owned = new Set(key.projects);
+    const previous = (key.manualOrder ?? []).filter(p => owned.delete(p));
+    return [...Array.from(owned).reverse(), ...previous];
+  }
+
+  moveProject(key: KeyRecord, path: string, anchor: string, after: boolean) {
+    if (this.byDigest(key.digest) !== key) throw Error('项目归属已变化');
+    const pinned = key.pinnedProjects ?? [];
+    const top = pinned.includes(path);
+    const list = top ? [...pinned] : this.normalOrder(key);
+    if (top !== pinned.includes(anchor) || path === anchor || !list.includes(path) || !list.includes(anchor)) return false;
+    list.splice(list.indexOf(path), 1);
+    list.splice(list.indexOf(anchor) + Number(after), 0, path);
+    this.saveKey({ ...key, ...(top ? { pinnedProjects: list } : { manualOrder: list }), pinRevision: (key.pinRevision ?? 0) + 1 });
+    return true;
   }
 
   setPinned(key: KeyRecord, path: string, pinned: boolean) {

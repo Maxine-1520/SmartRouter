@@ -81,7 +81,7 @@ export function activate(context: vscode.ExtensionContext) {
         tree.refresh();
       } else if (f.kind === 'cf_projects_changed') {
         if (typeof f.pinRevision === 'number' && Array.isArray(f.pinnedProjectIds)) {
-          return tree.updatePins({ pinRevision: f.pinRevision, pinnedProjectIds: f.pinnedProjectIds });
+          return tree.updatePins({ pinRevision: f.pinRevision, pinnedProjectIds: f.pinnedProjectIds, orderedProjectIds: Array.isArray(f.orderedProjectIds) ? f.orderedProjectIds : undefined });
         }
         if (f.removed) {
           docs.clear();

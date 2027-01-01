@@ -597,9 +597,21 @@ describe('gateway', () => {
       expect(new GatewayState(gateway.config.stateDir).byId(id).pinnedProjects).toEqual([b.path,a.path]);
       await pin(b,false);
       expect(await list()).toEqual(['a','c','b']);
+      const move = (p: typeof a, anchorId: string, revision: number, key = secret) =>
+        api(key,'PUT','/v1/projects/'+p.projectId+'/order',{anchorId,after:false,revision});
+      expect((await move(b,c.projectId,3,secretB)).status).toBe(404);
+      expect((await move(b,a.projectId,3)).status).toBe(400);
+      expect((await move(b,c.projectId,3)).body.orderedProjectIds).toEqual([b.projectId,c.projectId,a.projectId]);
+      expect((await move(c,b.projectId,3)).status).toBe(409);
+      expect(await list()).toEqual(['a','b','c']);
+      expect(new GatewayState(gateway.config.stateDir).byId(id).manualOrder).toEqual([b.path,c.path,a.path]);
       await Promise.all([pin(b,true),pin(c,true)]);
       expect((await list()).slice(0,2).sort()).toEqual(['b','c']);
       expect(gateway.state.byId(id).projects).toEqual([a.path,b.path,c.path]);
+      const old = gateway.state.byId(id).pinRevision!;
+      expect((await move(a,c.projectId,old)).status).toBe(200);
+      expect((await list()).indexOf('a')).toBeLessThan((await list()).indexOf('c'));
+      await move(b,a.projectId,old + 1);
       await api(secret,'DELETE','/v1/projects/'+c.projectId);
       expect(gateway.state.byId(id).pinnedProjects).toEqual([b.path,a.path]);
       expect(clients[3]!.frames.some(f=>f.pinRevision!==undefined)).toBe(false);
