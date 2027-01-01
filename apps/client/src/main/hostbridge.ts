@@ -110,9 +110,40 @@ export function explainNoResult(r: { code: number; out: string }, log: string[])
   return `安装中途停止了（最后一步：${last}；退出码 ${r.code}）。可能被安全软件结束了，请在安全软件里允许后重试`;
 }
 
+/** 专用授权文件由主进程同步维护。原地写入保留安装脚本设置的 Windows ACL。 */
+export class HostGrants {
+  private keys = new Map<string, string>();
+  constructor(private path: string) {}
+
+  has(id: string) { return this.keys.has(id); }
+
+  add(id: string, publicKey: string) {
+    if (typeof publicKey !== 'string' || !/^ssh-ed25519 [A-Za-z0-9+/=]+( [!-~]+)?$/.test(publicKey)) {
+      throw new Error('网关公钥格式无效');
+    }
+    this.keys.set(id, publicKey);
+    this.flush();
+  }
+
+  remove(id: string) {
+    if (this.keys.delete(id)) this.flush();
+  }
+
+  reset() {
+    this.keys.clear();
+    if (existsSync(this.path)) this.flush();
+  }
+
+  private flush() {
+    const content = [...new Set(this.keys.values())].map(key => key + '\n').join('');
+    if (existsSync(this.path) && readFileSync(this.path, 'utf8') === content) return;
+    writeFileSync(this.path, content, { encoding: 'ascii' });
+  }
+}
+
 /**
  * 本机远程控制：电脑上常驻一个只监听 127.0.0.1 的 sshd（SYSTEM 计划任务，开机自启），
- * 只接受当前网关的那把公钥、只允许当前 Windows 用户。首次安装需要管理员确认一次。
+ * 只接受已连接且允许回连的网关公钥、只允许当前 Windows 用户。首次安装需要管理员确认一次。
  */
 export class HostBridge {
   constructor(
@@ -133,14 +164,7 @@ export class HostBridge {
     return { state: 'ready', port: s.port, username: s.username, hostname: hostname().replace(/[^A-Za-z0-9-]/g, '').slice(0, 63) || 'PC', hostKey: s.hostKey };
   }
 
-  /** 写入网关的登录公钥（只保留这一把）。authorized_keys 已授权当前用户修改，不需要管理员。 */
-  authorize(publicKey: string) {
-    if (!/^ssh-ed25519 [A-Za-z0-9+/=]+( \S+)?$/.test(publicKey)) throw new Error('网关公钥格式无效');
-    const path = join(HOSTBRIDGE_ROOT, 'authorized_keys');
-    const line = publicKey.trim() + '\n';
-    if (existsSync(path) && readFileSync(path, 'utf8') === line) return;
-    writeFileSync(path, line, { encoding: 'ascii' });
-  }
+  readonly grants = new HostGrants(join(HOSTBRIDGE_ROOT, 'authorized_keys'));
 
   /** 以管理员身份运行安装脚本（弹出一次 UAC）。 */
   async install(): Promise<void> {

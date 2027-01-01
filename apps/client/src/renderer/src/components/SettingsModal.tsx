@@ -1,6 +1,6 @@
 // 字号与快捷键两页照搬 smarttree（src/renderer/src/components/SettingsModal.tsx 的"画面""快捷键"），
 // 另加 smarttree"实验室"里的"任务完成通知"，以及电脑端的"高级"（显卡加速、诊断记录）。
-import { Button, Form, Input, Modal, Slider, Switch, Tabs, Typography, App as AntApp } from 'antd';
+import { Button, Form, Input, Modal, Select, Slider, Switch, Tabs, Typography, App as AntApp } from 'antd';
 import { useEffect, useState } from 'react';
 import type { AppSettings } from '@shared/types';
 import { applyFontSettings } from '../settings';
@@ -39,7 +39,7 @@ export function SettingsModal({ open, onClose, onSaved }: { open: boolean; onClo
         const relaunch = cf.app.relaunch;
         modal.confirm({
           title: '重启客户端后生效',
-          content: `显卡加速已${saved.hardwareAcceleration ? '打开' : '关闭'}，需要重启客户端才会生效。正在进行的任务会被停止。`,
+          content: `显卡加速已${saved.hardwareAcceleration ? '打开' : '关闭'}，需要重启客户端才会生效。重启会断开本机 SSH，云端任务按退出设置处理。`,
           okText: '现在重启',
           cancelText: '稍后',
           onOk: () => relaunch(),
@@ -107,6 +107,13 @@ export function SettingsModal({ open, onClose, onSaved }: { open: boolean; onClo
 
   const advancedTab = (
     <Form layout="vertical">
+      <Form.Item label="退出或重启时" extra="适用于所有在线 Key。保留云端任务需要网关支持，退出仍会中断本机 SSH。隐藏到托盘可保持连接。睡眠和关机仍会请求停止任务。">
+        <Select aria-label="退出行为" value={value.exitBehavior} onChange={exitBehavior => set({ exitBehavior })} options={[
+          { value: 'stop', label: '停止所有在线 Key 的任务' },
+          { value: 'keep', label: '断开连接，保留云端任务' },
+          { value: 'ask', label: '每次退出时询问' },
+        ]} />
+      </Form.Item>
       <Form.Item label="显卡加速" extra="界面用显卡绘制。个别电脑的显卡驱动不兼容，会出现打开就卡住、输入框点了没反应、画面不刷新等情况，关闭后一般就正常了。重启客户端后生效。">
         <Switch aria-label="显卡加速" checked={value.hardwareAcceleration} onChange={(hardwareAcceleration) => set({ hardwareAcceleration })} />
       </Form.Item>

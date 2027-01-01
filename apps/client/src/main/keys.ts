@@ -33,20 +33,34 @@ export interface Crypt {
 }
 
 /**
- * 本机保存的 Key：最多三把，同一时间只连其中一把（"当前 Key"）。凭证加密保存，界面只能看到名称与地址。
+ * 本机保存的 Key：最多三把，当前 Key 控制前台，enabled 记录需要自动重连的 Key。凭证加密保存，界面只能看到名称与地址。
  * 文件格式 { keys, current }；旧版只有 keys（最后一把即当前）。
  */
 export class KeyStore {
   private readonly path: string;
   private items: Stored[];
+  private enabled: Set<string>;
   private currentId: string | null;
 
   constructor(dataDir: string, private readonly crypt: Crypt = safeStorage) {
     this.path = join(dataDir, 'keys.json');
     if (!crypt.isEncryptionAvailable()) throw new Error('系统加密存储不可用，无法安全保存 Key');
-    const data = existsSync(this.path) ? (JSON.parse(readFileSync(this.path, 'utf8')) as { keys?: Stored[]; current?: string | null }) : {};
+    const data = existsSync(this.path) ? (JSON.parse(readFileSync(this.path, 'utf8')) as { enabled?: string[]; keys?: Stored[]; current?: string | null }) : {};
     this.items = Array.isArray(data.keys) ? data.keys : [];
     this.currentId = typeof data.current === 'string' && this.items.some((k) => k.id === data.current) ? data.current : (this.items[this.items.length - 1]?.id ?? null);
+    // 旧版只自动连接当前 Key，升级不能擅自开启其他电脑的回连。
+    const enabled = Array.isArray(data.enabled) ? data.enabled : [this.currentId];
+    this.enabled = new Set(this.items.filter(k => enabled.includes(k.id)).map(k => k.id));
+  }
+
+  enabledIds() { return [...this.enabled]; }
+
+  enable(id: string, on: boolean) {
+    if (!this.items.some(k => k.id === id)) throw new Error('没有找到这把 Key');
+    if (this.enabled.has(id) === on) return;
+    if (on) this.enabled.add(id);
+    else this.enabled.delete(id);
+    this.save();
   }
 
   private entry(): Stored | undefined {
@@ -76,6 +90,7 @@ export class KeyStore {
     };
     this.items = old ? this.items.map((k) => (k.id === entry.id ? entry : k)) : [...this.items, entry];
     this.currentId = entry.id;
+    this.enabled.add(entry.id);
     this.save();
     return strip(entry);
   }
@@ -85,6 +100,7 @@ export class KeyStore {
     const entry = this.items.find((k) => k.id === id);
     if (!entry) throw new Error('没有找到这把 Key');
     this.currentId = id;
+    this.enabled.add(id);
     this.save();
     return strip(entry);
   }
@@ -92,19 +108,22 @@ export class KeyStore {
   /** 删除一把 Key（不传则删当前的）。删的是当前 Key 时，改用剩下的第一把；返回删除后的当前 Key。 */
   remove(id: string | null = this.currentId): SavedKey | null {
     this.items = this.items.filter((k) => k.id !== id);
-    if (id === this.currentId) this.currentId = this.items[0]?.id ?? null;
+    if (id) this.enabled.delete(id);
+    if (id === this.currentId) this.currentId = this.items.find(k => this.enabled.has(k.id))?.id ?? this.items[0]?.id ?? null;
     this.save();
     return this.current();
   }
 
-  ticket(): Ticket {
-    const entry = this.entry();
+  ticket(id = this.currentId): Ticket {
+    const entry = this.items.find(k => k.id === id);
     if (!entry) throw new Error('还没有保存 Key');
-    return parseTicket(this.crypt.decryptString(Buffer.from(entry.ticketEnc, 'base64')));
+    const ticket = parseTicket(this.crypt.decryptString(Buffer.from(entry.ticketEnc, 'base64')));
+    if (ticket.id !== entry.id || ticket.origin !== entry.origin) throw new Error('保存的 Key 与网关不匹配');
+    return ticket;
   }
 
   private save() {
-    atomicWriteJson(this.path, { keys: this.items, current: this.currentId });
+    atomicWriteJson(this.path, { keys: this.items, current: this.currentId, enabled: this.enabledIds() });
   }
 }
 

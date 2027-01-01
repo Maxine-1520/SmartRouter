@@ -5,6 +5,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   codeFontSize: 13,
   shortcuts: { send: 'Enter', newline: 'Shift+Enter' },
   notifyOnDone: true,
+  exitBehavior: 'stop',
   hardwareAcceleration: true,
 };
 
@@ -20,6 +21,7 @@ export function normalizeSettings(raw: unknown, base: AppSettings = DEFAULT_SETT
     fontSize: clamp(r.fontSize, 11, 20, base.fontSize),
     codeFontSize: clamp(r.codeFontSize, 10, 18, base.codeFontSize),
     shortcuts: { send: key(sc.send, base.shortcuts.send), newline: key(sc.newline, base.shortcuts.newline) },
+    exitBehavior: r.exitBehavior === 'keep' || r.exitBehavior === 'ask' || r.exitBehavior === 'stop' ? r.exitBehavior : base.exitBehavior,
     notifyOnDone: typeof r.notifyOnDone === 'boolean' ? r.notifyOnDone : base.notifyOnDone,
     hardwareAcceleration: typeof r.hardwareAcceleration === 'boolean' ? r.hardwareAcceleration : base.hardwareAcceleration,
   };

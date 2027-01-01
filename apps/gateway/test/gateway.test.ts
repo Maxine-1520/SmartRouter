@@ -1543,10 +1543,19 @@ describe('gateway', () => {
     await new Promise((r) => setTimeout(r, 1_800));
     expect(running()).toBe(1);
 
-    // 3) 突然断开且不再回来（关机、断电、进程被杀）：宽限期过后网关停止任务
+    // 3) 明确保留任务时，即使超过宽限期也不停止。下一次连接不继承该选择。
+    const closed = new Promise<number>(resolve => a.ws.once('close', resolve));
+    a.ws.close(4010, 'keep cloud tasks');
+    expect(await closed).toBe(4010);
+    await new Promise(r => setTimeout(r, 1900));
+    expect(running()).toBe(1);
+    a = await client(secretA);
+    expect(await a.next(f => f.kind === 'cf_hello')).toMatchObject({ keepTasksOnExit: true });
+
+    // 4) 突然断开且不再回来（关机、断电、进程被杀）：宽限期过后网关停止任务
     a.ws.terminate();
     await until(() => running() === 0, 4_000);
-  });
+  }, 15_000); // 三次主动等待合计 4 秒，最后还需等完整的离线宽限期。
 
   it('registers the interjection hook idempotently and keeps the user\'s own settings', () => {
     const read = () => JSON.parse(readFileSync(settingsPath, 'utf8'));

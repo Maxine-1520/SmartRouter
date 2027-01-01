@@ -44,6 +44,26 @@ describe('saved keys', () => {
     expect(again.list()).toEqual({ keys: [], current: null });
   });
 
+  it('only restores explicitly enabled keys and migrates old profiles without enabling every key', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cf-keys-'));
+    const store = new KeyStore(dir, crypt);
+    const a = store.set(ticket('a')), b = store.set(ticket('b'));
+    expect(new KeyStore(dir, crypt).enabledIds()).toEqual([a.id, b.id]);
+    expect(store.ticket(a.id).name).toBe('a');
+    store.enable(a.id, false);
+    store.enable(b.id, false);
+    expect(new KeyStore(dir, crypt).enabledIds()).toEqual([]);
+    const file = join(dir, 'keys.json');
+    const data = JSON.parse(readFileSync(file, 'utf8'));
+    delete data.enabled;
+    writeFileSync(file, JSON.stringify(data));
+    const old = new KeyStore(dir, crypt);
+    expect(old.enabledIds()).toEqual([b.id]);
+    old.use(a.id);
+    old.remove(b.id);
+    expect(new KeyStore(dir, crypt).enabledIds()).toEqual([a.id]);
+  });
+
   it('reads the old single-key file (no current field): the last key is current', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cf-keys-'));
     const old = new KeyStore(dir, crypt);

@@ -294,6 +294,7 @@ export interface AppSettings {
   shortcuts: { send: string; newline: string };
   /** 窗口不在前台时，一轮对话结束弹系统通知 */
   notifyOnDone: boolean;
+  exitBehavior: 'stop' | 'keep' | 'ask';
   /** 界面使用显卡加速（电脑端）。个别显卡驱动下会卡死或不刷新，关掉后重启生效 */
   hardwareAcceleration: boolean;
 }
@@ -329,10 +330,11 @@ export interface ClientApi {
     /** 当前（正在用的）Key */
     current(): Promise<SavedKey | null>;
     /** 保存的全部 Key（最多三把）与当前是哪把 */
-    list(): Promise<{ keys: SavedKey[]; current: string | null }>;
+    list(): Promise<{ keys: SavedKey[]; current: string | null; connections?: Record<string, ConnState> }>;
+    setOnline?(id: string, online: boolean): Promise<void>;
     /** 保存一把 Key 并设为当前；已满三把时拒绝 */
     set(ticket: string, name?: string): Promise<SavedKey>;
-    /** 切换到另一把已保存的 Key（断开当前的，连上它） */
+    /** 切换到另一把已保存的 Key（桌面端保持其他连接） */
     use(id: string): Promise<void>;
     /** 删除一把 Key，不传 ID 时删当前的 */
     remove(id?: string): Promise<void>;

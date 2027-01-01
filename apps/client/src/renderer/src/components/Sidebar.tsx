@@ -296,7 +296,10 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
         aria-label="切换 Key"
         placeholder="切换 Key"
         value={keyList.current ?? undefined}
-        options={keyList.keys.map((k) => ({ value: k.id, label: k.name }))}
+        options={keyList.keys.map(k => ({
+          value: k.id,
+          label: keyList.keys.some(other => other.id !== k.id && other.name === k.name) ? k.name + ' · ' + k.id.slice(0, 6) : k.name,
+        }))}
         notFoundContent={mobile ? '点左下角的“Key”添加' : '点左下角的钥匙图标添加'}
         popupMatchSelectWidth={false}
         onChange={(id: string) => {

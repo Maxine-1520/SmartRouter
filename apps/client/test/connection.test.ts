@@ -1,5 +1,10 @@
 // 0.18.0 起的连接方式：只信任 Let's Encrypt 根证书并核对 IP；cf2. Key；回连数据经主连接传输。
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { HostGrants } from '../src/main/hostbridge';
+import { Connections } from '../src/main/connections';
+import { chooseExit, finishTasks } from '../src/main/exit';
 import { createServer, type Server } from 'node:https';
 import { connect as connectTcp, createServer as createTcpServer, type Server as TcpServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -499,6 +504,125 @@ describe('connecting over a lossy line', () => {
 });
 
 describe('host control tunnel', () => {
+  it('keeps independent tunnels with identical stream IDs and revokes only the affected Key', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'cf-multi-'));
+    const path = join(home, 'authorized_keys');
+    const grants = new HostGrants(path);
+    const auth = () => readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).sort();
+    const echo = createTcpServer(s => s.pipe(s));
+    servers.push(echo);
+    await new Promise<void>(resolve => echo.listen(0, '127.0.0.1', resolve));
+    const streamId = 'ab'.repeat(16);
+    const peers = new Map<string, WebSocket>();
+    const echoed: string[] = [];
+    const payload = (id: string) => Buffer.concat([Buffer.from(streamId, 'hex'), Buffer.from(id)]);
+    const pub = (id: string) => 'ssh-ed25519 ' + id;
+    const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), wss => {
+      wss.on('connection', (ws, req) => {
+        const id = req.headers.authorization === 'Bearer ' + secret ? keyId : b.id;
+        peers.set(id, ws);
+        ws.send(JSON.stringify({ kind: 'cf_hello', keyId: id, policy, keepTasksOnExit: true, host: { publicKey: pub(id) } }));
+        ws.on('message', (raw, binary) => {
+          if (binary) return void echoed.push(id + ':' + (raw as Buffer).subarray(16).toString());
+          const f = JSON.parse(String(raw));
+          if (f.type === 'cf.host.register') {
+            ws.send(JSON.stringify({ kind: 'cf_host_ready', alias: id }));
+            ws.send(JSON.stringify({ kind: 'cf_tunnel_open', streamId }));
+          }
+          if (f.type === 'cf.tunnel.ready') ws.send(payload(id));
+        });
+      });
+    });
+    const origin = 'https://127.0.0.1:' + port;
+    const a = parseTicket(ticket(origin));
+    const b = parseTicket('cf2.' + Buffer.from(JSON.stringify({ u: origin, k: 'B'.repeat(43) })).toString('base64url'));
+    const pool = new Connections({
+      grants, install: async () => {},
+      status: async () => ({ state: 'ready', port: (echo.address() as { port: number }).port, username: 'me', hostname: 'PC', hostKey: 'test' }),
+    }, vi.fn(), vi.fn(), vi.fn(), t => new GatewayClient(t, [ROOT]));
+    const wait = (check: () => void) => vi.waitFor(check, { timeout: 7000 });
+    try {
+      const first = pool.connect(a);
+      const second = pool.connect(b);
+      await wait(() => expect(echoed.sort()).toEqual([a.id + ':' + a.id, b.id + ':' + b.id].sort()));
+      expect(pool.state(a.id)?.host?.state).toBe('ready');
+      expect(pool.state(b.id)?.host?.state).toBe('ready');
+      expect(auth()).toEqual([pub(a.id), pub(b.id)].sort());
+      expect(pool.connect(a)).toBe(first);
+      const peerB = peers.get(b.id)!;
+      peers.get(a.id)!.terminate();
+      await wait(() => expect(auth()).toEqual([pub(b.id)]));
+      await wait(() => expect(echoed).toHaveLength(3));
+      expect(auth()).toHaveLength(2);
+      peers.get(a.id)!.send(JSON.stringify({ kind: 'cf_policy', policy: { ...policy, host: false } }));
+      await wait(() => expect(auth()).toEqual([pub(b.id)]));
+      expect(pool.state(a.id)?.host?.state).toBe('offline');
+      pool.disconnect(a.id);
+      expect(peers.get(b.id)).toBe(peerB);
+      peerB.send(payload('still-online'));
+      await wait(() => expect(echoed).toContain(b.id + ':still-online'));
+      expect(await second.detach()).toBe(true);
+      pool.disconnect(b.id);
+      expect(auth()).toEqual([]);
+    } finally {
+      for (const c of pool.clients()) pool.disconnect(c.ticket.id);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('drops stale host grants after a disconnect during the sshd readiness check', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'cf-pending-'));
+    const path = join(home, 'authorized_keys');
+    const grants = new HostGrants(path);
+    grants.add('a', 'ssh-ed25519 AAAA');
+    grants.add('b', 'ssh-ed25519 AAAA');
+    grants.remove('a');
+    expect(readFileSync(path, 'utf8')).toBe('ssh-ed25519 AAAA\n');
+    expect(() => grants.add('c', 'ssh-ed25519 AAAA\nssh-ed25519 BBBB')).toThrow();
+    const port = await gateway(fx('le/leaf-127.0.0.1.pem'), fx('le/leaf-127.0.0.1.key'), wss => {
+      wss.on('connection', ws => ws.send(JSON.stringify({ kind: 'cf_hello', keyId, policy, host: {publicKey:'ssh-ed25519 CCCC'} })));
+    });
+    let release: (() => void) | undefined;
+    const pool = new Connections({
+      grants, install: async () => {},
+      status: async () => {
+        await new Promise<void>(resolve => { release = resolve; });
+        return { state: 'ready', port: 22, username: 'me', hostname: 'PC', hostKey: 'test' };
+      },
+    }, vi.fn(), vi.fn(), vi.fn(), t => new GatewayClient(t, [ROOT]));
+    try {
+      pool.connect(parseTicket(ticket('https://127.0.0.1:' + port)));
+      await vi.waitFor(() => expect(release).toBeDefined(), {timeout:5000});
+      pool.disconnect(keyId);
+      release!();
+      await new Promise(r => setImmediate(r));
+      expect(readFileSync(path, 'utf8')).toBe('ssh-ed25519 AAAA\n');
+    } finally {
+      pool.disconnect(keyId);
+      rmSync(home, {recursive:true,force:true});
+    }
+  });
+
+  it('confirms unsupported gateways, permits cancellation and fans out exit actions', async () => {
+    const peer = (supports: boolean) => ({
+      state: () => ({ status: 'connected' as const, keyId, outbox: 0, attempts: 0 }),
+      canKeepTasks: () => supports, stopAll: vi.fn(async () => true), detach: vi.fn(async () => true),
+    });
+    const a = peer(true), b = peer(false);
+    expect(chooseExit('keep', [a], () => 1)).toBe('keep');
+    expect(chooseExit('keep', [a,b], () => 1)).toBe('cancel');
+    for (const [i, result] of ['stop','keep','cancel'].entries()) {
+      expect(chooseExit('ask', [a,b], () => i)).toBe(result);
+    }
+    expect(await finishTasks([a,b], 'keep')).toBe(0);
+    expect(a.detach).toHaveBeenCalledOnce();
+    expect(b.detach).not.toHaveBeenCalled();
+    expect(a.stopAll).not.toHaveBeenCalled();
+    a.stopAll.mockRejectedValueOnce(new Error('offline'));
+    expect(await finishTasks([a,b], 'stop')).toBe(1);
+    expect(b.stopAll).toHaveBeenCalledOnce();
+  });
+
   it('carries an ssh connection over the main WebSocket as binary frames', async () => {
     // "电脑上的 sshd"：回显服务
     const echo = createTcpServer((s) => s.pipe(s));

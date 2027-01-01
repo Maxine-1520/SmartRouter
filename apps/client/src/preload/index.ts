@@ -27,6 +27,7 @@ const api: ClientApi = {
   keys: {
     current: () => invoke('keys:current'),
     list: () => invoke('keys:list'),
+    setOnline: (id, online) => invoke('keys:online', id, online),
     set: (ticket, name) => invoke('keys:set', ticket, name),
     use: (id) => invoke('keys:use', id),
     remove: (id) => invoke('keys:remove', id),

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { BrowserWindow, Menu, Notification, Tray, app, clipboard, dialog, ipcMain, nativeImage, powerMonitor, shell } from 'electron';
-import type { Attachment, ConnState, ContextEngine, EffectiveContext, Interjection, RunningReply, ScheduledMessage, SearchResult, HistoryPage, HostControlState, Me, ModelOption, PermissionAnswer, Project, Provider, ProviderOption, QuotaView, SendOptions, SessionSummary, UsageSummary } from '../shared/types';
+import type { Attachment, ConnState, ContextEngine, EffectiveContext, Interjection, RunningReply, ScheduledMessage, SearchResult, HistoryPage, Frame, Me, ModelOption, PermissionAnswer, Project, Provider, ProviderOption, QuotaView, SendOptions, SessionSummary, UsageSummary } from '../shared/types';
 import { runningList } from '../shared/types';
 import { diagLog, diagPath, diagStartup, watchWindow } from './diag';
 import { GatewayClient, GatewayHttpError } from './gateway';
@@ -9,7 +9,9 @@ import { HostBridge } from './hostbridge';
 import { KeyStore, MAX_KEYS } from './keys';
 import { keepLegacyDataDir, migrateUserData } from './migrate';
 import { Settings } from './settings';
-import { parseTicket, type Ticket } from './ticket';
+import { parseTicket } from './ticket';
+import { Connections } from './connections';
+import { chooseExit, finishTasks } from './exit';
 
 import { WorkspaceController } from './workspaceIpc';
 import { registerArtifactIpc } from './artifact-ipc';
@@ -29,22 +31,23 @@ function resetWorkspace() {
 let keys: KeyStore;
 let client: GatewayClient | undefined;
 let bridge: HostBridge;
-let host: HostControlState = { state: 'offline' };
-let installing = false;
+let connections: Connections;
 let settings: Settings;
 /** 这次启动是否开着显卡加速（改设置后要重启才生效） */
 let gpu = true;
 let tray: Tray | undefined;
-/** 退出前已经通知网关停止任务，第二次 before-quit 直接放行 */
 let quitting = false;
+let finished = false;
+let systemEnding = false;
 /** 对话标题（由界面同步过来），用于完成通知 */
 const titles = new Map<string, string>();
 
 /** 保存的 Key 用不了（例如网关升级前的旧格式）时的原因，显示在连接状态里 */
 let keyError: string | undefined;
-const idle = (): ConnState => ({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0, host, error: keyError });
+const idle = (): ConnState => ({ status: 'disconnected', keyId: null, attempts: 0, outbox: 0, host: { state: 'offline' }, error: keyError });
 const send = (channel: string, payload: unknown) => window?.webContents.send(channel, payload);
-const pushState = () => send('conn:state', client ? { ...client.state(), host } : idle());
+const foreground = () => client ? connections.state(client.ticket.id) ?? idle() : idle();
+const pushState = () => send('conn:state', foreground());
 
 function requireClient(): GatewayClient {
   if (!client) throw new Error('尚未连接服务器');
@@ -86,7 +89,7 @@ function setupTray() {
 }
 
 /** 一轮对话结束时，窗口不在前台（最小化、在托盘里或被别的窗口挡住）就弹系统通知。 */
-function notifyDone(frame: { kind?: unknown; sessionId?: unknown; aborted?: unknown }) {
+function notifyDone(owner: GatewayClient, frame: { kind?: unknown; sessionId?: unknown; aborted?: unknown }) {
   if (frame.kind !== 'complete' || frame.aborted || typeof frame.sessionId !== 'string') return;
   if (!settings.get().notifyOnDone || !Notification.isSupported()) return;
   if (window && window.isVisible() && window.isFocused() && !window.isMinimized()) return;
@@ -94,31 +97,49 @@ function notifyDone(frame: { kind?: unknown; sessionId?: unknown; aborted?: unkn
   const n = new Notification({ title: 'Claude 已完成', body: titles.get(sessionId) ?? '一个对话已经回复完毕', icon: iconPath() });
   n.on('click', () => {
     showWindow();
-    send('app:openSession', sessionId);
+    if (owner === client) send('app:openSession', sessionId);
   });
   n.show();
 }
 
-/** 退出、睡眠、关机前通知网关停止这把 Key 的全部任务。 */
-async function stopTasks(reason: string, timeoutMs = 1_500) {
-  if (!client) return;
-  try {
-    await client.stopAll(timeoutMs);
-  } catch (error) {
-    console.error(`停止任务失败（${reason}）`, error);
-  }
+function stopTasks(reason: string, timeoutMs = 1500) {
+  if (reason === '关机') systemEnding = true;
+  if (!connections || quitting) return;
+  void finishTasks(connections.clients(), 'stop', timeoutMs);
 }
 
-/** 重启客户端；传入 hardwareAcceleration 时先改设置。界面卡死时也能用：不经过窗口关闭流程，直接退出再启动。 */
-function relaunch(hardwareAcceleration?: boolean) {
-  if (hardwareAcceleration !== undefined) settings.set({ hardwareAcceleration });
-  diagLog(hardwareAcceleration === undefined ? '重启客户端' : `显卡加速改为${hardwareAcceleration ? '开' : '关'}，重启客户端`);
+function exitChoice(restart: boolean) {
+  return chooseExit(systemEnding ? 'stop' : settings.get().exitBehavior, connections.clients(), (buttons, detail) =>
+    dialog.showMessageBoxSync({
+      type: 'question', message: restart ? '重启 SmartRouter？' : '退出 SmartRouter？',
+      buttons, detail, defaultId: buttons.length - 1, cancelId: buttons.length - 1,
+    }));
+}
+
+function exitClient(restart: boolean, mode: 'keep' | 'stop') {
+  if (quitting) return;
   quitting = true;
-  void stopTasks('重启').finally(() => {
-    client?.stop();
-    app.relaunch();
-    app.exit(0);
+  void finishTasks(connections.clients(), mode).then(failures => {
+    if (failures) {
+      diagLog('退出时有 ' + failures + ' 个连接未确认任务处理');
+      if (mode === 'keep') dialog.showMessageBoxSync({ type: 'warning', message: '有 ' + failures + ' 个连接未确认保留任务，网关可能按掉线处理。' });
+    }
+    for (const c of connections.clients()) connections.disconnect(c.ticket.id);
+    try { bridge.grants.reset(); } catch (e) { diagLog('退出时清理 SSH 授权失败：' + (e as Error).message); }
+    finished = true;
+    if (restart) {
+      app.relaunch();
+      app.exit(0);
+    } else app.quit();
   });
+}
+
+function relaunch(hardwareAcceleration?: boolean) {
+  if (quitting) return;
+  const mode = exitChoice(true);
+  if (mode === 'cancel') return;
+  if (hardwareAcceleration !== undefined) settings.set({ hardwareAcceleration });
+  exitClient(true, mode);
 }
 
 function openDiagnostics() {
@@ -183,74 +204,67 @@ function createWindow() {
   window.webContents.on('did-start-navigation', (_e, _url, inPage, main) => {
     if (main && !inPage) { artifacts?.reset(); resetWorkspace(); }
   });
-  window.on('closed', () => { artifacts?.reset(); resetWorkspace(); window = undefined; });
+  // 先问退出方式，等 renderer 的未保存文件检查通过并真正关窗后才处理任务。
+  let choice: 'stop' | 'keep' = 'stop';
+  window.on('close', event => {
+    if (finished || systemEnding) return;
+    const mode = exitChoice(false);
+    if (mode === 'cancel') event.preventDefault();
+    else choice = mode;
+  });
+  window.on('closed', () => {
+    window = undefined;
+    artifacts?.reset();
+    resetWorkspace();
+    exitClient(false, systemEnding ? 'stop' : choice);
+  });
 }
 
-function setHost(next: HostControlState) {
-  host = next;
+function onState(c: GatewayClient) {
+  if (c.state().status === 'disconnected' && !quitting) {
+    try { keys.enable(c.ticket.id, false); } catch (e) { diagLog((e as Error).message); }
+  }
+  if (client !== c) return;
+  artifacts?.refresh();
+  if (c.state().status === 'disconnected' || c.state().policy?.host === false) resetWorkspace();
   pushState();
 }
 
-/**
- * 本机远程控制（始终开启）：网关每次握手后，确认本机 sshd 就绪、写入网关公钥、登记到网关。
- * 未安装时由界面提示用户点一次"安装"（会弹出管理员确认）。
- */
-async function prepareHost(c: GatewayClient, info: unknown) {
-  const h = info as { publicKey?: string; alias?: string } | undefined;
-  if (!h?.publicKey) return setHost({ state: 'failed', message: '网关不支持本机远程控制，请在管理端更新网关' });
-  if (installing) return;
-  setHost({ state: 'preparing', alias: h.alias });
-  const status = await bridge.status();
-  if (client !== c || !c.acceptsHost(info)) return;
-  if (status.state !== 'ready') return setHost({ state: 'needs-install', message: status.message, alias: h.alias });
-  try {
-    bridge.authorize(h.publicKey);
-  } catch (error) {
-    return setHost({ state: 'failed', message: '写入网关公钥失败：' + (error as Error).message, alias: h.alias });
+function onFrame(c: GatewayClient, frame: Frame) {
+  if (c !== client) return;
+  if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject || frame.removedSession)) artifacts?.reset();
+  if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject)) {
+    resetWorkspace();
   }
-  if (client !== c) return;
-  c.registerHost(status);
+  if (frame.kind === 'cf_projects_changed' && typeof frame.folderProject === 'string' && typeof frame.folderRevision === 'number') {
+    projectRevision++;
+    workspace.folderChanged(c.ticket.id, frame.folderProject, frame.folderRevision);
+  }
+  send('chat:frame', frame);
+  notifyDone(c, frame);
 }
 
-function connect() {
-  resetWorkspace();
-  client?.stop();
-  let ticket: Ticket;
-  try {
-    ticket = keys.ticket();
-    keyError = undefined;
-  } catch (error) {
-    client = undefined;
-    keyError = (error as Error).message;
-    pushState();
-    return;
+function selectCurrent() {
+  const id = keys.current()?.id;
+  const next = id ? connections.get(id) : undefined;
+  if (next !== client) {
+    client?.leaveView();
+    artifacts?.reset();
+    resetWorkspace();
+    titles.clear();
+    client = next;
   }
-  const c = new GatewayClient(ticket);
-  client = c;
-  c.on('state', () => {
-    if (client !== c) return;
-    artifacts?.refresh();
-    if (c.state().status === 'disconnected' || c.state().policy?.host === false) resetWorkspace();
-    pushState();
-  });
-  c.on('frame', (frame) => {
-    if (c !== client) return;
-    if (frame.kind === 'cf_policy' && c.state().policy?.host === false) setHost({ state: 'offline' });
-    if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject || frame.removedSession)) artifacts?.reset();
-    if (frame.kind === 'cf_projects_changed' && (frame.removed || frame.removedProject)) {
-      resetWorkspace();
-    }
-    if (frame.kind === 'cf_projects_changed' && typeof frame.folderProject === 'string' && typeof frame.folderRevision === 'number') {
-      projectRevision++;
-      workspace.folderChanged(c.ticket.id, frame.folderProject, frame.folderRevision);
-    }
-    send('chat:frame', frame);
-    notifyDone(frame);
-  });
-  c.on('host-hello', (info) => void prepareHost(c, info));
-  c.on('host-ready', (frame: { alias?: string }) => setHost({ state: 'ready', alias: frame.alias }));
-  c.start();
-  setHost({ state: 'offline' });
+  keyError = undefined;
+  pushState();
+}
+
+function online(id: string, on: boolean) {
+  if (quitting) throw new Error('客户端正在退出');
+  const ticket = on ? keys.ticket(id) : undefined;
+  keys.enable(id, on);
+  if (ticket) connections.connect(ticket);
+  else connections.disconnect(id);
+  if (id === keys.current()?.id) selectCurrent();
 }
 
 async function start() {
@@ -262,10 +276,16 @@ async function start() {
   keys = new KeyStore(app.getPath('userData'));
   app.setAppUserModelId('io.github.claudefans.client');
   bridge = new HostBridge(opensshPayload(), join(app.getPath('userData'), 'hostbridge'));
+  try { bridge.grants.reset(); } catch (e) { diagLog('清理旧 SSH 授权失败：' + (e as Error).message); }
+  connections = new Connections(bridge, onState, onFrame, diagLog);
   const handle = <A extends unknown[], R>(channel: string, fn: (...args: A) => R) => ipcMain.handle(channel, (_e, ...args) => fn(...(args as A)));
 
   handle('keys:current', () => keys.current());
-  handle('keys:list', () => keys.list());
+  handle('keys:list', () => ({
+    ...keys.list(),
+    connections: Object.fromEntries(connections.clients().map(c => [c.ticket.id, connections.state(c.ticket.id)])),
+  }));
+  handle('keys:online', (id: string, on: boolean) => online(String(id), on === true));
   handle('keys:set', async (ticket: string, name?: string) => {
     // 先用新 Key 实际连一次，成功后才保存并切换过去
     const parsed = parseTicket(ticket);
@@ -277,55 +297,31 @@ async function start() {
     } catch (error) {
       throw new Error('无法用这把 Key 连接网关：' + (error as Error).message);
     }
+    if (quitting) throw new Error('客户端正在退出');
     const saved = keys.set(ticket, name);
-    connect();
+    connections.connect(parsed);
+    selectCurrent();
     return saved;
   });
-  // 切换 Key：断开当前的，连上另一把（同一时间只连一把）
   handle('keys:use', (id: string) => {
-    const before = keys.current()?.id;
-    keys.use(String(id));
-    if (before !== id || !client) connect();
+    if (quitting) throw new Error('客户端正在退出');
+    const ticket = keys.ticket(String(id));
+    keys.use(ticket.id);
+    connections.connect(ticket);
+    selectCurrent();
   });
   handle('keys:remove', (id?: string) => {
-    const before = keys.current()?.id;
-    const target = typeof id === 'string' ? id : before;
+    const target = id ?? keys.current()?.id;
     if (!target) return;
-    const next = keys.remove(target);
-    if (target !== before) return;
-    // 删的是当前 Key：断开，改连剩下的另一把（没有了就保持未连接）
-    resetWorkspace();
-    client?.stop();
-    client = undefined;
-    keyError = undefined;
-    setHost({ state: 'offline' });
-    if (next) connect();
+    keys.remove(target);
+    connections.disconnect(target);
+    selectCurrent();
   });
 
-  handle('conn:connect', () => connect());
-  handle('conn:disconnect', () => {
-    resetWorkspace();
-    client?.stop();
-    client = undefined;
-    setHost({ state: 'offline' });
-  });
-  handle('conn:state', () => (client ? { ...client.state(), host } : idle()));
-  handle('conn:installHostControl', async () => {
-    if (installing) return;
-    installing = true;
-    setHost({ ...host, state: 'installing', message: '请在弹出的窗口中确认管理员授权…' });
-    try {
-      await bridge.install();
-      installing = false;
-      // 安装后重新握手，走一遍正常的登记流程
-      if (client) connect();
-    } catch (error) {
-      installing = false;
-      diagLog('本机远程控制安装失败：' + (error as Error).message);
-      setHost({ ...host, state: 'needs-install', message: (error as Error).message });
-      throw error;
-    }
-  });
+  handle('conn:connect', () => online(keys.current()?.id ?? '', true));
+  handle('conn:disconnect', () => online(keys.current()?.id ?? '', false));
+  handle('conn:state', foreground);
+  handle('conn:installHostControl', () => connections.install());
 
   handle('api:me', () => requireClient().http<Me>('GET', '/v1/me'));
   handle('api:projects', async () => {
@@ -367,12 +363,14 @@ async function start() {
     return requireClient().upload<Attachment>(`/v1/assets?name=${enc(name)}&type=${enc(type)}`, data);
   };
   handle('api:pickAndUpload', async () => {
+    const owner = requireClient();
     const r = await dialog.showOpenDialog(window!, { title: '选择要发送的文件', properties: ['openFile', 'multiSelections'] });
     if (r.canceled) return [];
     const out: Attachment[] = [];
     const failed: Error[] = [];
     for (const file of r.filePaths.slice(0, 10)) {
       try {
+        if (client !== owner) throw new Error('连接已切换，上传取消');
         if (statSync(file).size > 10 * 1024 * 1024) throw new Error(`${basename(file)} 超过 10 MB，无法上传`);
         out.push(await uploadBuffer(basename(file), MIME[extname(file).toLowerCase()] ?? 'application/octet-stream', readFileSync(file)));
       } catch (e) {
@@ -464,9 +462,9 @@ async function start() {
   // 睡眠前停止任务；唤醒后只重新连上，不自动继续
   powerMonitor.on('suspend', () => void stopTasks('睡眠'));
   powerMonitor.on('shutdown', () => void stopTasks('关机', 800));
-  powerMonitor.on('resume', () => client?.nudge(true));
-  powerMonitor.on('unlock-screen', () => client?.nudge());
-  ipcMain.on('net:online', () => client?.nudge());
+  powerMonitor.on('resume', () => connections.clients().forEach(c => c.nudge(true)));
+  powerMonitor.on('unlock-screen', () => connections.clients().forEach(c => c.nudge()));
+  ipcMain.on('net:online', () => connections.clients().forEach(c => c.nudge()));
   ipcMain.on('window:chrome', (_e, colors: { color: string; symbol: string; bg: string }) => {
     if (!window || !/^#[0-9a-f]{6}$/i.test(colors.color) || !/^#[0-9a-f]{6}$/i.test(colors.symbol)) return;
     try {
@@ -504,23 +502,28 @@ async function start() {
 
   setupTray();
   createWindow();
-  // 已保存 Key 时启动即连接
-  if (keys.current()) connect();
+  for (const id of keys.enabledIds()) {
+    try { connections.connect(keys.ticket(id)); }
+    catch (error) {
+      if (id === keys.current()?.id) keyError = (error as Error).message;
+      diagLog('读取保存的 Key 失败：' + (error as Error).message);
+    }
+  }
+  if (!keyError) selectCurrent();
+  else pushState();
 }
 
-// 退出前先请网关停止任务（最多等 1.5 秒），再真正退出
 app.on('before-quit', (event) => {
-  artifacts?.reset();
-  resetWorkspace();
-  if (quitting || !client) return;
+  if (finished || !connections) return;
   event.preventDefault();
-  quitting = true;
-  void stopTasks('退出').finally(() => {
-    client?.stop();
-    app.quit();
-  });
+  if (quitting) return;
+  if (window && !systemEnding && !window.webContents.isCrashed()) window.close();
+  else {
+    const mode = exitChoice(false);
+    if (mode !== 'cancel') exitClient(false, mode);
+  }
 });
 
 app.on('window-all-closed', () => {
-  app.quit();
+  if (!quitting) app.quit();
 });

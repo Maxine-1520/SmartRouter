@@ -9,10 +9,13 @@ describe('settings', () => {
       codeFontSize: DEFAULT_SETTINGS.codeFontSize,
       shortcuts: { send: 'Ctrl+Enter', newline: DEFAULT_SETTINGS.shortcuts.newline },
       notifyOnDone: false,
+      exitBehavior: 'stop',
       hardwareAcceleration: true,
     });
     expect(normalizeSettings({ hardwareAcceleration: false }).hardwareAcceleration).toBe(false);
     expect(normalizeSettings({ hardwareAcceleration: 'no' }).hardwareAcceleration).toBe(true);
+    for (const exitBehavior of ['stop', 'keep', 'ask']) expect(normalizeSettings({ exitBehavior }).exitBehavior).toBe(exitBehavior);
+    expect(normalizeSettings({ exitBehavior: 'invalid' }).exitBehavior).toBe('stop');
     expect(normalizeSettings(null)).toEqual(DEFAULT_SETTINGS);
   });
 

@@ -58,6 +58,7 @@ export class GatewayClient extends EventEmitter {
   /** 本机 sshd 端口；登记成功后才接受网关的回连数据流 */
   private hostPort: number | undefined;
   private hostHello: unknown;
+  private keepTasksOnExit = false;
   private nativeControls = false;
   private artifacts = false;
   private contextRevision?: number;
@@ -235,6 +236,27 @@ export class GatewayClient extends EventEmitter {
     this.contextRevision = undefined;
     this.hostHello = this.hostPort = undefined;
     this.stop(reason);
+  }
+
+  leaveView() { this.watched.leaveView(); }
+
+  canKeepTasks() {
+    return this.keepTasksOnExit && this.status === 'connected' && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /** 正常关闭握手，等网关回送约定的关闭码再退出进程。 */
+  async detach(timeoutMs = 2500): Promise<boolean> {
+    const ws = this.ws;
+    if (!ws || !this.canKeepTasks()) return false;
+    this.running = false;
+    return new Promise(resolve => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      ws.once('close', code => {
+        clearTimeout(timer);
+        resolve(code === 4010);
+      });
+      ws.close(4010, 'keep cloud tasks');
+    });
   }
 
   stop(error?: string) {
@@ -419,6 +441,7 @@ export class GatewayClient extends EventEmitter {
       }
     }
     if (frame.kind === 'cf_hello') {
+      this.keepTasksOnExit = frame.keepTasksOnExit === true;
       this.nativeControls = frame.nativeControls === true;
       this.artifacts = frame.artifacts === true;
       for (const [id, item] of this.outbox) {

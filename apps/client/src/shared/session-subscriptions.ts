@@ -19,6 +19,10 @@ export class SessionSubscriptions {
 
   has(id: string) { return this.sessions.has(id); }
 
+  leaveView() {
+    for (const id of this.sessions.keys()) this.unwatch(id);
+  }
+
   clear() {
     this.sessions.clear();
     this.canResume = false;

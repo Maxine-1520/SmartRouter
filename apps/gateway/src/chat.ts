@@ -180,12 +180,13 @@ export class ChatHub {
     // 客户端回来了：取消"掉线停止"
     clearTimeout(this.offlineTimers.get(key.id));
     this.offlineTimers.delete(key.id);
-    client.once('close', () => {
+    client.once('close', (code) => {
       this.bridges.delete(bridge);
       if ([...this.bridges].some((b) => b.key.id === key.id)) return;
       this.ctx.tunnels.scheduleStop(key.id);
       // 手机掉线（锁屏、切到后台、网络切换）很常见，而且手机没有本机远程控制：任务照常在服务器上跑，回来再看结果
-      if (mobile) return;
+      // 桌面端明确选择保留云端任务才使用 4010。普通掉线和崩溃仍走原宽限期。
+      if (mobile || code === 4010) return;
       // 这把 Key 已没有在线客户端：超过宽限期仍未重连就停止它的任务
       // （电脑关机、睡眠、客户端被强制结束时，本机远程控制已不可用，任务继续跑没有意义）
       clearTimeout(this.offlineTimers.get(key.id));
@@ -643,7 +644,7 @@ class Bridge implements TunnelPeer {
 
     // 原生专用 Key 永远不订阅上游的聊天广播，不依赖它接收或投递原生消息。
     if (policyOf(this.key).nativeOnly) {
-      this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: ctx.artifactTransfer !== false, contextRevision: ctx.state.contextRevision });
+      this.send({ kind: 'cf_hello', keepTasksOnExit: true, streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: ctx.artifactTransfer !== false, contextRevision: ctx.state.contextRevision });
       this.upstreamReady();
       return;
     }
@@ -668,7 +669,7 @@ class Bridge implements TunnelPeer {
     } catch (error) {
       ctx.log('生成本机远程控制密钥失败：' + (error as Error).message);
     }
-    this.send({ kind: 'cf_hello', streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: ctx.artifactTransfer !== false, contextRevision: ctx.state.contextRevision, host });
+    this.send({ kind: 'cf_hello', keepTasksOnExit: true, streamResume: true, nativeControls: true, keyId: authId(this.key), limits: ctx.state.limits, policy: policyOf(this.key), artifacts: ctx.artifactTransfer !== false, contextRevision: ctx.state.contextRevision, host });
     const quota = ctx.quota?.();
     if (quota) this.send({ kind: 'cf_quota', quota });
     this.upstreamReady();

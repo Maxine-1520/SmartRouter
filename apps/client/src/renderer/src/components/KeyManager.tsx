@@ -9,7 +9,7 @@ const mobile = cf.platform === 'mobile';
 const MAX_KEYS = 3;
 const CHANGED = 'cf-keys-changed';
 
-type KeyList = { keys: SavedKey[]; current: string | null };
+type KeyList = { keys: SavedKey[]; current: string | null; connections?: Record<string, ConnState> };
 
 /** 已保存的 Key 与当前是哪把：连接的 Key 变化、或在 Key 窗口里增删后自动重读。 */
 export function useKeyList(conn: ConnState): KeyList {
@@ -31,22 +31,16 @@ const changed = () => window.dispatchEvent(new Event(CHANGED));
 
 type ModalApi = ReturnType<typeof AntApp.useApp>['modal'];
 
-/**
- * 切换前确认（同一时间只连一把 Key），没有要提醒的或用户确认后返回 true：
- * - 还没得到服务器确认的消息只留在当前连接里，切换后不会重发；
- * - 电脑：网关在一把 Key 的电脑客户端全部断开约 45 秒后会停掉它的任务。手机断开不影响任务，不用提醒。
- */
+/** 桌面端保留后台连接，移动端切换时仍需确认未发出的消息。 */
 async function confirmLeave(modal: ModalApi, conn: ConnState, target: string): Promise<boolean> {
   if (!window.dispatchEvent(new Event('workspace:leave', { cancelable: true }))) return false;
-  const running = mobile || conn.status !== 'connected' ? [] : await cf.api.running().catch(() => []);
-  if (!running.length && !conn.outbox) return true;
+  if (!mobile || !conn.outbox) return true;
   return new Promise((resolve) =>
     modal.confirm({
       title: `切换到“${target}”？`,
       content: (
         <>
           {conn.outbox > 0 && <div>有 {conn.outbox} 条消息还没送到服务器，切换后不会再发出，需要重新发送。</div>}
-          {running.length > 0 && <div>当前 Key 还有 {running.length} 个对话在运行或排队。切换后约 45 秒，网关会停止这些任务（45 秒内切回来，或手机还连着这把 Key 时不受影响）。</div>}
         </>
       ),
       okText: '仍然切换',
@@ -74,7 +68,7 @@ export function useSwitchKey(conn: ConnState) {
   };
 }
 
-/** Key 与连接：最多保存三把 Key，同一时间只连其中一把。 */
+/** Key 与连接：最多保存三把 Key，桌面端可同时在线。 */
 export function KeyManager({ open, conn, onClose }: { open: boolean; conn: ConnState; onClose(): void }) {
   const { message, modal } = AntApp.useApp();
   const [list, setList] = useState<KeyList>({ keys: [], current: null });
@@ -86,7 +80,19 @@ export function KeyManager({ open, conn, onClose }: { open: boolean; conn: ConnS
   const load = () => void cf.keys.list().then(setList, (e) => message.error(`读取已保存的 Key 失败：${cleanError(e)}`));
   useEffect(() => {
     if (open) load();
+    if (!open || !cf.keys.setOnline) return;
+    const timer = window.setInterval(load, 1500);
+    return () => window.clearInterval(timer);
   }, [open, conn.keyId]);
+
+  const toggle = async (k: SavedKey, on: boolean) => {
+    if (!on && k.id === conn.keyId && !window.dispatchEvent(new Event('workspace:leave', { cancelable: true }))) return;
+    try {
+      await cf.keys.setOnline?.(k.id, on);
+      load();
+      changed();
+    } catch (e) { message.error(cleanError(e)); }
+  };
 
   const current = list.keys.find((k) => k.id === list.current) ?? null;
   const full = list.keys.length >= MAX_KEYS;
@@ -129,21 +135,41 @@ export function KeyManager({ open, conn, onClose }: { open: boolean; conn: ConnS
   return (
     // 不要打开/关闭动画：个别电脑和鸿蒙手机上动画会卡在中途，对话框看得见却点不动
     <Modal open={open} title="Key 与连接" onCancel={onClose} footer={null} width={660} destroyOnHidden transitionName="" maskTransitionName="">
+      {cf.keys.setOnline && <Typography.Paragraph type="secondary">
+        最多 3 把 Key 同时在线，切换只改变前台。下次启动会恢复已开启的连接。允许本机回连的 Key 共享此 Windows 账户的权限。
+      </Typography.Paragraph>}
       {list.keys.length ? (
         <div className="key-list">
           {list.keys.map((k) => {
             const isCurrent = k.id === list.current;
+            const state = list.connections?.[k.id] ?? (isCurrent ? conn : undefined);
+            const active = !!state && state.status !== 'disconnected';
+            const ssh = state?.host;
             return (
               <div className={`key-item${isCurrent ? ' current' : ''}`} key={k.id}>
                 <div className="key-info">
                   <Space size={6} wrap>
                     <Typography.Text strong>{k.name}</Typography.Text>
-                    {isCurrent ? statusTag : null}
+                    {cf.keys.setOnline ? <>
+                      {isCurrent && <Tag color="blue">前台</Tag>}
+                      <Tag color={state?.status === 'connected' ? 'green' : active ? 'orange' : 'default'}>
+                        {state?.status === 'connected' ? '已连接' : state?.status === 'reconnecting' ? '重连中' : active ? '连接中' : '未连接'}
+                      </Tag>
+                      {state?.status === 'connected' && <Tag color={ssh?.state === 'ready' ? 'green' : 'default'}>
+                        {state.policy?.host === false ? 'SSH 未授权' : ssh?.state === 'ready' ? 'SSH 就绪' : ssh?.state === 'needs-install' ? 'SSH 待安装' : ssh?.state === 'failed' ? 'SSH 失败' : 'SSH 准备中'}
+                      </Tag>}
+                    </> : isCurrent ? statusTag : null}
                   </Space>
                   <Typography.Text type="secondary" className="key-meta">{k.origin} · Key ID {k.id}</Typography.Text>
+                  {cf.keys.setOnline && (state?.error || ssh?.message) && <Typography.Text type="warning">{state?.error || ssh?.message}</Typography.Text>}
                 </div>
                 <Space size={6}>
-                  {isCurrent ? (
+                  {cf.keys.setOnline ? <>
+                    {!isCurrent && <Button type="primary" size="small" onClick={() => void switchKey(k).then(ok => ok && onClose())}>切换</Button>}
+                    {active ? <Popconfirm title={'断开“' + k.name + '”？'} description="本机 SSH 将断开，未确认消息不会重发。网关可能在约 45 秒后停止这把 Key 的任务。" onConfirm={() => toggle(k, false)}>
+                      <Button size="small">断开</Button>
+                    </Popconfirm> : <Button size="small" onClick={() => void toggle(k, true)}>连接</Button>}
+                  </> : isCurrent ? (
                     conn.status === 'disconnected' ? (
                       <Button type="primary" size="small" onClick={() => void cf.conn.connect().then(onClose)}>连接</Button>
                     ) : (
@@ -154,7 +180,7 @@ export function KeyManager({ open, conn, onClose }: { open: boolean; conn: ConnS
                   )}
                   <Popconfirm
                     title="删除这把 Key？"
-                    description={isCurrent && list.keys.length > 1 ? '只删除本机保存的副本，服务器上的对话不受影响。删除后改连另一把 Key。' : '只删除本机保存的副本，服务器上的对话不受影响。'}
+                    description={cf.keys.setOnline ? '删除本机副本并断开这把 Key 的连接。服务器保留历史记录，运行中任务可能停止。' : isCurrent && list.keys.length > 1 ? '只删除本机保存的副本，服务器上的对话不受影响。删除后改连另一把 Key。' : '只删除本机保存的副本，服务器上的对话不受影响。'}
                     onConfirm={() => void remove(k)}
                   >
                     <Button danger size="small">删除</Button>

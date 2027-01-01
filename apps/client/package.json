@@ -12,6 +12,7 @@
     "build": "node scripts/prepare-openssh.mjs && electron-vite build",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "vitest run --maxWorkers=2 --hookTimeout=30000 --testTimeout=30000",
+    "test:multi-key": "node scripts/multi-key-smoke.cjs",
     "test:workbench": "node scripts/workbench-smoke.cjs",
     "test:skills": "node scripts/workbench-smoke.cjs --skills-only",
     "test:artifacts": "node scripts/workbench-smoke.cjs --artifacts-only",
