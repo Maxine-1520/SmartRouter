@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { lstatSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -65,7 +66,7 @@ export async function startPrivateCloud(p: ExecutionProfile, onExit: () => void)
   }
   const codex = verifiedCodexAdapter(p);
   const claude = await verifiedClaudeAdapter(p);
-  const child = spawn(process.execPath, ['--import', socketBootstrap(socket, codex, claude), p.cloudcliEntry], {
+  const child = spawn(process.execPath, ['--import', pathToFileURL(process.argv[1]!).href + '?cloud-stream', '--import', socketBootstrap(socket, codex, claude), p.cloudcliEntry], {
     cwd: home, stdio: 'ignore', env: {
       ...process.env, PATH: [dirname(process.execPath), process.env.PATH].join(':'),
       // 独立服务使用本机 Linux 文件系统。CloudCLI 默认轮询相隔 6 秒，新会话会短暂显示空历史。

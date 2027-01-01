@@ -794,10 +794,17 @@ def setup_cloud(options):
         if had_codex and not codex_installed():log('注意：重新安装 CloudCLI 后 Codex 程序不完整了，请再运行一次"安装 Codex"。')
     if not cli.exists():raise RuntimeError('CloudCLI 缺少服务入口，未创建服务。')
     user_write('.local/state/safe-code-cloud/.keep','')
+    # 只在 CloudCLI 启动时导入配套网关的流式适配器。未安装网关和旧网关保持原样。
+    write(app/'sr-stream.mjs', """import { existsSync, readFileSync } from 'node:fs';
+const gateway = '/opt/claudefans/gateway/claudefans-gateway.mjs';
+if (existsSync(gateway) && readFileSync(gateway, 'utf8').includes('smartrouter-cloud-stream-v1')) {
+  await import(gateway + '?cloud-stream');
+}
+""")
     # 下面的服务单元把 /mnt/safe-code 列为可写目录（沿用原 Safe Code 的单元，已部署的服务器不必因单元文字变化而重启）。
     # 原项目由目录挂载功能顺带建这个目录，挂载功能没移植后，新服务器上它不存在，systemd 会以 226/NAMESPACE 拒绝启动 CloudCLI。
     secure_root_directory('/mnt/safe-code',0o755)
-    unit='''[Unit]\nDescription=Safe Code CloudCLI\nAfter=network-online.target\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={home}\nEnvironment=HOME={home}\nEnvironment=HOST=127.0.0.1\nEnvironment=SERVER_PORT=3001\nEnvironment=DATABASE_PATH={home}/.local/state/safe-code-cloud/auth.db\nEnvironment=NODE_ENV=production\nEnvironment=NODE_OPTIONS=--max-old-space-size=1024\nEnvironment=CLAUDE_CLI_PATH={home}/.local/bin/claude\nEnvironment=PATH={node}/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin\nExecStart={node}/bin/node {cli}\nRestart=on-failure\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={home} /mnt/safe-code\nOOMPolicy=continue\n[Install]\nWantedBy=multi-user.target\n'''.format(user=a['username'],home=home(),node=node_root,cli=cli)
+    unit='''[Unit]\nDescription=Safe Code CloudCLI\nAfter=network-online.target\n[Service]\nType=simple\nUser={user}\nWorkingDirectory={home}\nEnvironment=HOME={home}\nEnvironment=HOST=127.0.0.1\nEnvironment=SERVER_PORT=3001\nEnvironment=DATABASE_PATH={home}/.local/state/safe-code-cloud/auth.db\nEnvironment=NODE_ENV=production\nEnvironment=NODE_OPTIONS=--max-old-space-size=1024\nEnvironment=CLAUDE_CLI_PATH={home}/.local/bin/claude\nEnvironment=PATH={node}/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin\nExecStart={node}/bin/node --import /opt/safe-code/cloudcli/sr-stream.mjs {cli}\nRestart=on-failure\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=read-only\nReadWritePaths={home} /mnt/safe-code\nOOMPolicy=continue\n[Install]\nWantedBy=multi-user.target\n'''.format(user=a['username'],home=home(),node=node_root,cli=cli)
     # 内存：CloudCLI 自身堆上限 1024MB；整个服务（含它启动的 Claude Code、Codex 进程）不设硬上限（同上游 Safe Code 0.5.1）。
     # 硬上限连文件缓存也算在内，服务总是贴着上限被回收内存；超限时 systemd 默认（OOMPolicy=stop）会因为一个进程被杀而停掉整个服务，
     # 所有对话一起中断。OOMPolicy=continue：内存不足时只结束被系统选中的那个进程，CloudCLI 和其他对话照常运行。

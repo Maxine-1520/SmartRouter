@@ -25,7 +25,7 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const sockets = new Set();
 let controller, modelRequests = 0;
 const holds = [];
-let call, lastInput;
+let call, lastInput, resumeStream;
 const model = http.createServer((req,res) => {
   const data = [];
   req.on('data', chunk => data.push(chunk));
@@ -43,9 +43,16 @@ const model = http.createServer((req,res) => {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const emit = (type, fields) => res.write('event: ' + type + '\ndata: ' + JSON.stringify({type, ...fields}) + '\n\n');
     emit('response.created',{response: { id,status:'in_progress' }});
-    const finish = item => {
+    const finish = async item => {
       emit('response.output_item.added', {output_index:0, item:{...item,status:'in_progress',content:[]}});
-      if (item.type === 'message') emit('response.output_text.delta',{output_index:0,content_index:0,item_id:item.id,delta:item.content[0].text});
+      if (item.type === 'message') {
+        const delta = text => emit('response.output_text.delta',{output_index:0,content_index:0,item_id:item.id,delta:text});
+        if (resumeStream && payload.includes('SR_CLOUD_DEFAULT')) {
+          delta('SR_LOCAL_');
+          await resumeStream;
+          delta('OK');
+        } else delta(item.content[0].text);
+      }
       emit('response.output_item.done',{output_index:0,item});
       const input = item.type === 'function_call' && call?.inputTokens || 4;
       emit('response.completed',{response:{id,status:'completed',output:[item],usage:{input_tokens:input,output_tokens:5,total_tokens:input+5}}});
@@ -449,8 +456,17 @@ async function test() {
     await cloud.next(f=>f.code==='INVALID_OPTIONS');
   }
   assert.equal(modelRequests,before);
+  // Hold the local model open until the client has received actual assistant text.
+  let release;
+  resumeStream = new Promise(resolve => { release = resolve; });
   cloud.run(legacy.sessionId,{srContext:{window:500000},config:{model_context_window:500000}},'SR_CLOUD_DEFAULT');
+  await cloud.next(f=>f.kind==='stream_delta' && f.content==='SR_LOCAL_');
+  assert(!cloud.frames.some(f=>f.kind==='complete' || (f.kind==='text' && f.role==='assistant')));
+  release();
+  resumeStream = undefined;
   await cloud.next(f=>f.kind==='complete');
+  const firstDelta = cloud.frames.findIndex(f=>f.kind==='stream_delta' && f.content==='SR_LOCAL_');
+  assert(firstDelta>=0 && cloud.frames.findIndex(f=>f.kind==='text' && f.role==='assistant')>firstDelta, JSON.stringify(cloud.frames.slice(-10)).slice(-1800));
   assert(modelRequests>before,JSON.stringify(cloud.frames.slice(-8)).slice(-2000));
   const path = 'sessions/'+legacy.sessionId;
   await wait(async()=>JSON.stringify(await api(a2,path+'/messages')).includes('SR_LOCAL_OK'));

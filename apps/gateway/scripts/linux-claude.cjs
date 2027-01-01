@@ -9,7 +9,7 @@ const model = 'claude-sonnet-4-6';
 function reply(req, res, test) {
   const data = [];
   req.on('data', d => data.push(d));
-  req.on('end', () => {
+  req.on('end', async () => {
     const raw = Buffer.concat(data).toString('utf8');
     const path = req.url.split('?')[0];
     if (path === '/v1/messages/count_tokens') {
@@ -43,7 +43,10 @@ function reply(req, res, test) {
         file_path:test.path+'/uid-check.txt'})}});
     } else {
       send('content_block_start',{index:0,content_block:{type:'text',text:''}});
-      send('content_block_delta',{index:0,delta:{type:'text_delta',text:answer}});
+      for(const text of [answer.slice(0,5),answer.slice(5)]) {
+        send('content_block_delta',{index:0,delta:{type:'text_delta',text}});
+        if (main && test.streamGate) await test.streamGate;
+      }
     }
     send('content_block_stop',{index:0});
     send('message_delta',{delta:{stop_reason:tool?'tool_use':'end_turn',stop_sequence:null},
@@ -92,11 +95,19 @@ module.exports = async function verifyClaude({a1,a2,pa,pa2,api,admin,ready,conne
           srContext:{window:null,compact:change?180000:100000,model}};
         if (turn===3) test.read=content;
         const prior=test.requests;
+        let release;
+        if (!turn) test.streamGate = new Promise(resolve => { release = resolve; });
         peer.frames.length=0;
         peer.send({type:'chat.send',sessionId,clientMessageId:'lab-'+randomUUID(),content,options});
         const run = await peer.next(f=>f.kind==='cf_run_context');
         assert.equal(run.modelAutoCompactTokenLimit,change?100000:180000);
         assert.equal(run.modelContextWindow,undefined);
+        if (!turn) {
+          await peer.next(f=>f.kind==='stream_delta' && f.content==='SR_CL');
+          assert(!peer.frames.some(f=>f.kind==='complete'));
+          release();
+          test.streamGate = undefined;
+        }
         await peer.next(f=>f.kind==='complete');
         assert(test.requests>prior,JSON.stringify(peer.frames.slice(-6)).slice(-1200));
         await wait(async()=>!(await admin({op:'status'})).active);

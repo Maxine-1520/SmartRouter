@@ -1,3 +1,5 @@
+import { enableCloudStreams } from './cloud-stream.js';
+export { streamTurn, cliVersion } from './cloud-stream.js';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { adminSocketPath } from './cert.js';
@@ -128,7 +130,9 @@ async function main() {
   throw new Error('未知命令：' + command);
 }
 
-main().catch((error) => {
+export const streamAdapter = 'smartrouter-cloud-stream-v1';
+if (import.meta.url.endsWith('?cloud-stream')) enableCloudStreams(process.argv[1]!);
+else main().catch((error) => {
   console.error((error as Error).message);
   process.exit(1);
 });

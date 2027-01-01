@@ -209,7 +209,7 @@ export class ChatSession {
         this.indexWait = { attempt: 0, until: Date.now() + 10_000 };
       }
     }
-    this.patch({ ...changes, chat: chat.needsReload ? { ...chat, needsReload: false } : chat }, f.kind === 'stream_delta' || f.kind === 'thinking' || f.seq != null);
+    this.patch({ ...changes, chat: chat.needsReload ? { ...chat, needsReload: false } : chat }, f.kind === 'stream_delta' ? !!before.streaming : f.kind === 'thinking' || f.seq != null);
     if (chat.needsReload && !(f.kind === 'session_upserted' && this.tailPending && !this.value.loading)) {
       this.dirty = true;
       if (this.opened || this.initialized) void this.reload();

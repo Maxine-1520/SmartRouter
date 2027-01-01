@@ -165,7 +165,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
     stick.current = false;
   };
   const online = conn.status === 'connected';
-  const streaming = useSmoothText(state.streaming);
+  const streaming = useSmoothText(state.streaming, mobile);
   const schedule = useScheduled(sessionId, online);
 
   const anchor = useRef<number | null>(null);
