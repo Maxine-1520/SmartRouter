@@ -1,11 +1,11 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { release } from 'node:os';
 import { dirname, join } from 'node:path';
-import { BrowserWindow, app, dialog, screen, shell } from 'electron';
+import { BrowserWindow, app, dialog, powerMonitor, screen, shell } from 'electron';
 
 /**
  * 诊断记录：界面卡死、界面进程或显卡进程崩溃时写一行到 userData/diagnostics.log（超过 512 KB 轮换成 .old），
- * 卡死时附上界面当时正在执行的 JS 调用栈。用户把这个文件发过来就能看出卡在哪里。
+ * 卡住时尽量附上 JS 调用栈，部分环境不支持采集。
  */
 const MAX_BYTES = 512 * 1024;
 
@@ -47,10 +47,120 @@ export function diagStartup(gpu: boolean): void {
 async function jsStack(win: BrowserWindow): Promise<string> {
   try {
     const stack = await withTimeout<string | void>(win.webContents.mainFrame.collectJavaScriptCallStack(), 3000);
+    if (stack?.includes('has not opted in for JS call stacks')) return '（当前页面未启用 JS 调用栈采集）';
     return typeof stack === 'string' && stack.trim() ? stack.trim() : '（没有取到：当时没有在执行 JS，或者等不到界面进程）';
   } catch (error) {
     return '（取调用栈失败：' + (error as Error).message + '）';
   }
+}
+
+const TICK_MS = 5_000;
+const TIMEOUT_MS = 15_000;
+const GRACE_MS = 10_000;
+
+/** 只把连续前台使用期间的超时视作卡顿。后台、待机或换页前发出的心跳不能证明新页面的状态。 */
+function watchResponsiveness(win: BrowserWindow, since: () => string, warn: (signal: AbortSignal) => Promise<void>): void {
+  const wc = win.webContents;
+  let suspended = false;
+  let locked = false;
+  let lastTick = Date.now();
+  let resumeAt = 0;
+  let pending: { sent: number } | undefined;
+  let warning: { started: number; controller: AbortController; showing: boolean } | undefined;
+
+  const reset = () => {
+    pending = undefined;
+    const old = warning;
+    warning = undefined;
+    old?.controller.abort();
+  };
+  const pause = () => {
+    reset();
+    resumeAt = Date.now() + GRACE_MS;
+  };
+  const clockJumped = () => Date.now() < lastTick || Date.now() - lastTick > 2 * TICK_MS;
+  const foreground = () => {
+    if (suspended || locked || Date.now() < resumeAt || clockJumped() || win.isDestroyed() ||
+        !win.isVisible() || win.isMinimized() || wc.isLoading()) return false;
+    // Windows 合盖不一定进入睡眠。窗口仍可能有焦点，需同时检查最近是否有用户输入。
+    const state = powerMonitor.getSystemIdleState(TIMEOUT_MS / 1000);
+    if (state === 'locked') return false;
+    // 原生对话框打开时，主窗口本身会失焦。继续等心跳，以便恢复后关闭提示。
+    return warning?.showing || (win.isFocused() && state !== 'idle');
+  };
+
+  const recover = () => {
+    if (warning && !clockJumped()) {
+      diagLog(`界面恢复响应（告警后 ${Math.round((Date.now() - warning.started) / 1000)} 秒）`);
+    }
+    reset();
+  };
+  const hang = async (how: string) => {
+    if (warning || !foreground()) return;
+    const current = { started: Date.now(), controller: new AbortController(), showing: false };
+    warning = current;
+    diagLog(`界面无响应（${how}，${since()}，前台，${powerMonitor.isOnBatteryPower() ? '电池' : '接电'}，系统空闲 ${powerMonitor.getSystemIdleTime()} 秒）`);
+    const stack = await jsStack(win);
+    if (warning !== current) return;
+    if (!foreground()) return reset();
+    diagLog('界面 JS 调用栈：\n' + stack);
+    current.showing = true;
+    try {
+      await warn(current.controller.signal);
+    } finally {
+      current.showing = false;
+    }
+  };
+
+  // 一轮检测只有一个计时器。先核对前后台和主进程计时，再判断在途心跳是否过期。
+  const timer = setInterval(() => {
+    const gap = clockJumped();
+    lastTick = Date.now();
+    if (gap) return pause();
+    if (!foreground()) return reset();
+    if (pending) {
+      if (!warning && lastTick - pending.sent >= TIMEOUT_MS) void hang('15 秒没有回应心跳');
+      return;
+    }
+    const probe = { sent: lastTick };
+    pending = probe;
+    void wc.executeJavaScript('0', false).then(() => {
+      if (pending !== probe) return;
+      if (clockJumped()) return pause();
+      if (warning) diagLog(`心跳在 ${Math.round((Date.now() - probe.sent) / 1000)} 秒后才回应`);
+      recover();
+    }, () => {
+      if (pending === probe) pending = undefined;
+    });
+  }, TICK_MS);
+
+  wc.on('unresponsive', () => void hang('系统判定无响应'));
+  wc.on('responsive', recover);
+  wc.on('did-start-loading', reset);
+  wc.on('render-process-gone', reset);
+  win.on('blur', () => { if (!warning?.showing) reset(); });
+  win.on('hide', reset);
+  win.on('minimize', reset);
+  const onSuspend = () => { suspended = true; reset(); };
+  const onResume = () => { suspended = false; pause(); };
+  const onLock = () => { locked = true; reset(); };
+  const onUnlock = () => { locked = false; pause(); };
+  powerMonitor.on('suspend', onSuspend);
+  powerMonitor.on('resume', onResume);
+  powerMonitor.on('lock-screen', onLock);
+  powerMonitor.on('unlock-screen', onUnlock);
+  powerMonitor.on('on-battery', pause);
+  powerMonitor.on('on-ac', pause);
+  win.once('closed', () => {
+    clearInterval(timer);
+    reset();
+    powerMonitor.off('suspend', onSuspend);
+    powerMonitor.off('resume', onResume);
+    powerMonitor.off('lock-screen', onLock);
+    powerMonitor.off('unlock-screen', onUnlock);
+    powerMonitor.off('on-battery', pause);
+    powerMonitor.off('on-ac', pause);
+  });
 }
 
 export interface WatchOptions {
@@ -61,23 +171,26 @@ export interface WatchOptions {
 }
 
 /**
- * 监视主窗口：界面无响应（含 15 秒没回应心跳，不点也能发现）、界面进程崩溃、显卡进程崩溃时记录并提示。
+ * 监视主窗口：前台界面无响应、界面进程崩溃、显卡进程崩溃时记录并提示。
  * 开着显卡加速时，提示里给出"关闭显卡加速并重启"；已经关了就给"重新加载界面"。同一类提示 10 分钟内最多一次。
  */
 export function watchWindow(win: BrowserWindow, opts: WatchOptions): void {
   const startedAt = Date.now();
-  let hungSince = 0;
-  let lastPrompt = 0;
+  const lastPrompt = new Map<string, number>();
   const since = () => `启动后 ${Math.round((Date.now() - startedAt) / 1000)} 秒`;
 
-  const prompt = async (title: string, detail: string) => {
-    if (win.isDestroyed() || Date.now() - lastPrompt < 10 * 60_000) return;
-    lastPrompt = Date.now();
+  const prompt = async (title: string, detail: string, signal?: AbortSignal) => {
+    if (win.isDestroyed() || signal?.aborted || Date.now() - (lastPrompt.get(title) ?? -Infinity) < 10 * 60_000) return;
+    lastPrompt.set(title, Date.now());
     const buttons = opts.gpu ? ['关闭显卡加速并重启', '继续等待', '打开诊断记录'] : ['重新加载界面', '继续等待', '打开诊断记录'];
     const tail = opts.gpu
-      ? '\n\n如果这台电脑经常这样，多半是显卡驱动与界面的显卡加速不兼容，关闭后一般就正常了（以后可以在“设置 → 高级”或托盘菜单里再打开）。'
-      : '\n\n显卡加速已经是关闭的。可以重新加载界面试试；如果反复出现，请把诊断记录发给管理员。';
-    const { response } = await dialog.showMessageBox(win, { type: 'warning', title, message: title, detail: detail + tail, buttons, defaultId: 0, cancelId: 1, noLink: true });
+      ? '\n\n如果反复出现，可以尝试关闭显卡加速并重启。'
+      : '\n\n显卡加速已关闭。如果反复出现，请把诊断记录发给管理员。';
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning', title, message: title, detail: detail + tail, buttons, signal,
+      defaultId: signal ? 1 : 0, cancelId: 1, noLink: true,
+    });
+    if (signal?.aborted || win.isDestroyed()) return;
     if (response === 0) {
       diagLog(opts.gpu ? '用户选择：关闭显卡加速并重启' : '用户选择：重新加载界面');
       if (opts.gpu) opts.disableGpuAndRelaunch();
@@ -85,21 +198,8 @@ export function watchWindow(win: BrowserWindow, opts: WatchOptions): void {
     } else if (response === 2) shell.showItemInFolder(diagPath());
   };
 
-  const hang = async (how: string) => {
-    if (hungSince) return;
-    hungSince = Date.now();
-    diagLog(`界面无响应（${how}，${since()}）`);
-    diagLog('界面 JS 调用栈：\n' + (await jsStack(win)));
-    void prompt('界面没有响应', `SmartRouter Client 的界面卡住了，诊断记录已保存（${diagPath()}）。`);
-  };
-  const recover = () => {
-    if (!hungSince) return;
-    diagLog(`界面恢复响应（卡了 ${Math.round((Date.now() - hungSince) / 1000)} 秒）`);
-    hungSince = 0;
-  };
-
-  win.webContents.on('unresponsive', () => void hang('系统判定无响应'));
-  win.webContents.on('responsive', recover);
+  watchResponsiveness(win, since, signal => prompt('界面没有响应',
+    `界面暂时未响应。可继续等待，恢复后此提示会自动关闭。诊断记录已保存（${diagPath()}）。`, signal));
   win.webContents.on('render-process-gone', (_e, d) => {
     diagLog(`界面进程退出：${d.reason}（退出码 ${d.exitCode}，${since()}）`);
     if (d.reason !== 'clean-exit') void prompt('界面进程意外退出', `原因：${d.reason}（退出码 ${d.exitCode}）。诊断记录已保存（${diagPath()}）。`);
@@ -110,37 +210,6 @@ export function watchWindow(win: BrowserWindow, opts: WatchOptions): void {
   win.webContents.on('console-message', (e) => {
     if (e.level === 'error' && errors++ < 50) diagLog(`界面报错：${e.message} (${e.sourceId}:${e.lineNumber})`);
   });
-
-  // 心跳：不需要用户点击也能发现 JS 卡死。主进程自己被挂起（睡眠）造成的延迟不算
-  let pending = false;
-  let lastTick = Date.now();
-  const timer = setInterval(() => {
-    const now = Date.now();
-    const slept = now - lastTick > 20_000;
-    lastTick = now;
-    if (win.isDestroyed()) return clearInterval(timer);
-    // 正在加载（启动、重新加载）时脚本要等页面就绪才执行，不算卡
-    if (pending || slept || win.webContents.isLoading()) return;
-    pending = true;
-    const sent = now;
-    let late = false;
-    const guard = setTimeout(() => {
-      late = true;
-      if (Date.now() - lastTick < 20_000 && !win.isDestroyed() && !win.webContents.isLoading()) void hang('15 秒没有回应心跳');
-    }, 15_000);
-    win.webContents
-      .executeJavaScript('0', false)
-      .catch(() => undefined)
-      .finally(() => {
-        clearTimeout(guard);
-        pending = false;
-        if (late) {
-          diagLog(`心跳在 ${Math.round((Date.now() - sent) / 1000)} 秒后才回应`);
-          recover();
-        }
-      });
-  }, 5_000);
-  win.on('closed', () => clearInterval(timer));
 
   // 窗口等界面画出第一帧才显示；20 秒还没画出来就先显示出来并记录（多半是显卡问题）
   let painted = false;
