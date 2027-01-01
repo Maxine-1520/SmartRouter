@@ -22,6 +22,9 @@ export interface KeyRecord {
   sessionTemplates?: Record<string,string>;
   guidanceTemplate?: string;
   projectPrompts?: Record<string, ProjectPrompt>;
+  /** 按最近置顶排序，不改变 projects 中记录的划入次序。 */
+  pinnedProjects?: string[];
+  pinRevision?: number;
   /** 显式用户映射。旧 Key 不按备注、目录或名称推断归属。 */
   userId?: string;
   /** 即使停用和恢复都发生在执行服务离线时，也不得重投先前的任务。 */
@@ -365,6 +368,10 @@ export class GatewayState {
           kept.delete(path);
           next.folderRevisions[path] = this.folderRevision(key.id, path) + 1;
         }
+        if (prev.pinnedProjects) {
+          next.pinnedProjects = prev.pinnedProjects.filter(p => kept.has(p));
+          next.pinRevision = (prev.pinRevision ?? 0) + Number(next.pinnedProjects.length !== prev.pinnedProjects.length);
+        }
         if (prev.folders) next.folders = Object.fromEntries(Object.entries(prev.folders).filter(([p]) => kept.has(p)));
         if (prev.projectPrompts) next.projectPrompts = Object.fromEntries(Object.entries(prev.projectPrompts).filter(([p]) => kept.has(p)));
       }
@@ -636,12 +643,25 @@ export class GatewayState {
     key.folderRevisions = { ...key.folderRevisions, [path]: this.folderRevision(id, path) + 1 };
     if (key.userId && this.user(key.userId).account) key.executionRevision = (key.executionRevision ?? 0) + 1;
     key.projects = key.projects.filter((p) => p !== path);
+    if (key.pinnedProjects?.includes(path)) {
+      key.pinnedProjects = key.pinnedProjects.filter(p => p !== path);
+      key.pinRevision = (key.pinRevision ?? 0) + 1;
+    }
     if (key.skillReview) key.skillReview = key.skillReview.filter(p => p !== path);
     if (key.folders) delete key.folders[path];
     if (key.projectPrompts) delete key.projectPrompts[path];
     this.saveKey(key, true);
     this.accessChanged?.(id);
     return { ...key };
+  }
+
+  setPinned(key: KeyRecord, path: string, pinned: boolean) {
+    if (this.byDigest(key.digest) !== key || !key.projects.includes(path)) throw Error('项目归属已变化');
+    const previous = key.pinnedProjects ?? [];
+    if (previous.includes(path) === pinned) return false;
+    const pinnedProjects = pinned ? [path, ...previous] : previous.filter(p => p !== path);
+    this.saveKey({ ...key, pinnedProjects, pinRevision: (key.pinRevision ?? 0) + 1 });
+    return true;
   }
 
   setPrompt(id: string, path: string, before: unknown, after: unknown) {

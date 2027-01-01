@@ -51,6 +51,7 @@ const api: ClientApi = {
     changeFolder: (expected, folder) => invoke('api:changeFolder', expected, folder),
     openFolder: (expected) => invoke('api:openFolder', expected),
     computerName: () => invoke('api:computerName'),
+    pinProject: (id, pinned, key, origin) => invoke('api:pinProject', id, pinned, key, origin),
     renameProject: (projectId, displayName) => invoke('api:renameProject', projectId, displayName),
     deleteProject: (projectId) => invoke('api:deleteProject', projectId),
     usage: (days) => invoke('api:usage', days),

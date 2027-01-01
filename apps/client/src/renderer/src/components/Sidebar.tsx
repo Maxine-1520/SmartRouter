@@ -1,9 +1,9 @@
-import { BarChartOutlined, ClaudeFilled, ClockCircleOutlined, DesktopOutlined, EditOutlined, FolderAddOutlined, FolderOutlined, FolderOpenOutlined, GeminiFilled, KeyOutlined, LoadingOutlined, MenuFoldOutlined, MoonOutlined, MoreOutlined, OpenAIOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SettingOutlined, SunOutlined } from '@ant-design/icons';
+import { BarChartOutlined, ClaudeFilled, ClockCircleOutlined, DesktopOutlined, EditOutlined, FolderAddOutlined, FolderOutlined, FolderOpenOutlined, GeminiFilled, KeyOutlined, LoadingOutlined, MenuFoldOutlined, MoonOutlined, MoreOutlined, OpenAIOutlined, PlusOutlined, PushpinFilled, PushpinOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SettingOutlined, SunOutlined } from '@ant-design/icons';
 import { Alert, App as AntApp, Button, Dropdown, Input, Modal, Select, Space, Tooltip, Typography, type InputRef, type MenuProps } from 'antd';
 import { IconTip } from './IconTip';
 import { useKeyList, useSwitchKey } from './KeyManager';
 import { useEffect, useRef, useState } from 'react';
-import type { ConnState, Me, Project, Provider, ProviderOption, QuotaView, RunningSession, SessionSummary, UsageTotals } from '@shared/types';
+import type { ConnState, Me, Project, ProjectPins, Provider, ProviderOption, QuotaView, RunningSession, SessionSummary, UsageTotals } from '@shared/types';
 import { tokens, yuan } from './UsagePanel';
 import { useTheme } from '../theme';
 import { cleanError, resetText, untilText } from '../util';
@@ -70,6 +70,7 @@ interface Props {
   active: { projectId: string; sessionId: string } | null;
   onOpen(target: { projectId: string; sessionId: string } | null): void;
   onRefresh(): void;
+  onPins(pins: ProjectPins): void;
   onManageKeys(): void;
   onUsage(): void;
   onSettings(): void;
@@ -95,7 +96,7 @@ function useRename() {
   };
 }
 
-export function Sidebar({ conn, running: all, projects, listVersion, active, onOpen, onRefresh, onManageKeys, onUsage, onSettings, onProjectSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
+export function Sidebar({ conn, running: all, projects, listVersion, active, onOpen, onPins, onRefresh, onManageKeys, onUsage, onSettings, onProjectSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
   const { message, modal } = AntApp.useApp();
   const { resolved, setMode } = useTheme();
   const rename = useRename();
@@ -213,10 +214,23 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
       onOpen({ projectId: project.projectId, sessionId });
     });
 
+  const [pinning, setPinning] = useState<string>();
+  const pin = async (p: Project) => {
+    if (!conn.keyId || !online || pinning) return;
+    setPinning(p.projectId);
+    try { onPins(await cf.api.pinProject(p.projectId, !p.pinned, conn.keyId, conn.origin)); }
+    catch (e) { message.error(cleanError(e)); }
+    finally { setPinning(undefined); }
+  };
+
   const projectMenu = (p: Project): MenuProps['items'] => [
     choose
       ? { key: 'new', icon: <PlusOutlined />, label: '新对话', children: providerItems(p.projectId) }
       : { key: 'new', icon: <PlusOutlined />, label: '新对话', onClick: () => void newChat(p.projectId) },
+    typeof p.pinned === 'boolean' ? {
+      key: 'pin', icon: p.pinned ? <PushpinFilled /> : <PushpinOutlined />,
+      label: p.pinned ? '取消置顶' : '置顶项目', disabled: !online || !!pinning, onClick: () => void pin(p),
+    } : null,
     { key: 'settings', icon: <SettingOutlined />, label: '项目设置', onClick: () => onProjectSettings(p) },
     { key: 'prompt', label: '项目提示词', disabled: !online, onClick: () => onProjectSettings(p, 'prompt') },
     { key: 'rename', icon: <EditOutlined />, label: '重命名', onClick: () => rename('重命名项目', p.displayName, (v) => act(() => cf.api.renameProject(p.projectId, v), '已重命名')) },
@@ -378,9 +392,10 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
           // 搜索时自动展开有命中的项目
           const open = filtering || !collapsed[p.projectId];
           return (
-            <div className="project" key={p.projectId}>
+            <div className={p.pinned ? "project pinned" : "project"} key={p.projectId}>
               <div className="row project-row" onClick={() => setCollapsed((c2) => ({ ...c2, [p.projectId]: open }))}>
                 {mobile ? <RightOutlined className={`chevron${open ? ' open' : ''}`} /> : open ? <FolderOpenOutlined /> : <FolderOutlined />}
+                {p.pinned && <PushpinFilled className="project-pin" aria-label="已置顶" />}
                 <span className="row-text" title={p.localFolder ?? '未绑定本机文件夹'}>{p.displayName}</span>
                 <span className="row-actions" onClick={stop}>
                   {choose ? (

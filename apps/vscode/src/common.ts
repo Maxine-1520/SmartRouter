@@ -6,6 +6,9 @@ export interface PublicProject {
   sessions: SessionSummary[];
   offset: number;
   hasMore: boolean;
+  pinned?: boolean;
+  projectOrder?: number;
+  pinRevision?: number;
 }
 
 export interface FileEntry { name: string; directory: boolean }
@@ -21,7 +24,9 @@ export function projectView(raw: Project): PublicProject {
   const list = sessions.filter((s) => s.provider === 'codex').map((s) => ({
     id: id(s.id), title: s.title, summary: s.summary, provider: 'codex', engine: s.engine,
   }));
-  return { projectId: id(raw.projectId), name: raw.displayName, sessions: list, offset: sessions.length, hasMore: !!raw.sessionMeta?.hasMore };
+  return { projectId: id(raw.projectId), name: raw.displayName,
+    ...(typeof raw.pinned === 'boolean' && { pinned: raw.pinned, projectOrder: raw.projectOrder, pinRevision: raw.pinRevision }),
+    sessions: list, offset: sessions.length, hasMore: !!raw.sessionMeta?.hasMore };
 }
 
 export function pathFor(projectId: string, path: string) {

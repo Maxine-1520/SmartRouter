@@ -1,7 +1,7 @@
 import { FolderOutlined, KeyOutlined, MenuFoldOutlined, MenuUnfoldOutlined } from '@ant-design/icons';
 import { App as AntApp, Button } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AppSettings, ConnState, KeyPolicy, Project } from '@shared/types';
+import type { AppSettings, ConnState, KeyPolicy, Project, ProjectPins } from '@shared/types';
 import { Desktop, LocalChanges } from './workspace/Desktop';
 import { identity, useSessions } from './sessions';
 import { clearThumbs } from './components/AttachmentThumb';
@@ -15,7 +15,7 @@ import { Sidebar, sessionTitle } from './components/Sidebar';
 import { UsagePanel } from './components/UsagePanel';
 import { installChatCopyHandler } from './rich/copyAsWord';
 import { applyFontSettings } from './settings';
-import { upsertSession } from './projects';
+import { applyPins, upsertSession } from './projects';
 import { cleanError } from './util';
 
 const DEFAULT_SHORTCUTS: AppSettings['shortcuts'] = { send: 'Enter', newline: 'Shift+Enter' };
@@ -49,6 +49,14 @@ export function App() {
     return () => { current = false; off(); };
   }, [conn.status, conn.keyId, scopeId]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const pinSnapshot = useRef<{ key: string; pins: ProjectPins }>(undefined);
+  const updatePins = useCallback((key: string | null, pins: ProjectPins) => {
+    if (!key || key !== keyNow.current) return;
+    const previous = pinSnapshot.current;
+    if (previous?.key === key && previous.pins.pinRevision >= pins.pinRevision) return;
+    pinSnapshot.current = { key, pins };
+    setProjects(list => applyPins(list, pins));
+  }, []);
   const [active, setActive] = useState<{ projectId: string; sessionId: string } | null>(null);
   const [keysOpen, setKeysOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
@@ -130,7 +138,7 @@ export function App() {
       }
       setActive(old => old && !allowed.has(old.projectId) ? null : old);
       setEditingProject(old => old && !allowed.has(old.id) ? undefined : old);
-      setProjects(list);
+      setProjects(applyPins(list, pinSnapshot.current?.key === key ? pinSnapshot.current.pins : undefined));
       setListVersion((v) => v + 1);
       return list;
     } catch (e) {
@@ -163,6 +171,10 @@ export function App() {
     };
     const off = cf.chat.onFrame((f) => {
       if (f.kind === 'cf_projects_changed') {
+        if (typeof f.pinRevision === 'number' && Array.isArray(f.pinnedProjectIds) && f.pinnedProjectIds.every(x => typeof x === 'string')) {
+          updatePins(keyNow.current, { pinRevision: f.pinRevision, pinnedProjectIds: f.pinnedProjectIds });
+          return;
+        }
         if (typeof f.folderProject === 'string') {
           if (pendingFileEdits(f.folderProject).length) message.warning('项目绑定已更改。请在项目设置中复制原目录未保存的文本。');
           void refresh();
@@ -190,13 +202,14 @@ export function App() {
       off();
       clearTimeout(soon.current);
     };
-  }, [refresh, message]);
+  }, [refresh, message, updatePins]);
 
   // 换了一把 Key：清掉上一把 Key 的项目列表和打开的对话
   const [shownKey, setShownKey] = useState<string | null>(null);
   useEffect(() => {
     if (scopeId === shownKey) return;
     refreshing.current++;
+    pinSnapshot.current = undefined;
     if (shownKey) {
       setProjects([]);
       setActive(null);
@@ -275,6 +288,7 @@ export function App() {
         projects={visibleProjects}
         listVersion={listVersion}
         active={active}
+        onPins={pins => updatePins(shownKey, pins)}
         onOpen={openHere}
         onRefresh={() => void refresh()}
         onManageKeys={() => setKeysOpen(true)}

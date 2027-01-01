@@ -30,7 +30,7 @@ async function main() {
           const win = new BrowserWindow({show:false,backgroundColor:'#ffffff',width:1440,height:900,
             webPreferences:{backgroundThrottling:false,contextIsolation:true,sandbox:true,preload:path.resolve(__dirname,'../out/preload/index.js')}});
           const ctl = new WorkspaceController(home, () => win, () => 'fixture');
-          const project = {projectId:'p',folderRevision:1,path:'/sample',displayName:'Test',localFolder:path.join(__dirname,'project'),
+          const project = {projectId:'p',projectOrder:1,pinRevision:0,pinned:false,folderRevision:1,path:'/sample',displayName:'Test',localFolder:path.join(__dirname,'project'),
             sessions:[
               {id:'cx-12345678',summary:'Offline chat',provider:'codex',engine:'native'},
               {id:'claude-test',summary:'Claude sample',provider:'claude'},
@@ -67,10 +67,14 @@ async function main() {
           registerFolderIpc(ctl,()=>win,()=>client,()=>{});
           ipcMain.handle('api:createProject',(_,name,folder)=>{
             if(folder) throw Error('expected initially unbound project');
-            const created={projectId:'another',path:'/sample2',displayName:name,sessions:[],localFolder:null,folderRevision:0};
+            const created={projectId:'another',projectOrder:0,pinRevision:0,pinned:false,path:'/sample2',displayName:name,sessions:[],localFolder:null,folderRevision:0};
             projects.push(created);
             ctl.replace('fixture',projects);
             return created;
+          });
+          ipcMain.handle('api:pinProject',(_,id,pinned,keyId)=>{
+            if (keyId!=='fixture' || id!=='another' || pinned!==true) throw Error('unexpected pin');
+            return {pinRevision:1,pinnedProjectIds:[id]};
           });
           ipcMain.handle('api:createSession',(_,id,provider)=>{
             const target=projects.find(p=>p.projectId===id);
@@ -297,6 +301,15 @@ async function main() {
       await modal.getByPlaceholder(/项目名称/).fill('新项目');
       await click(modal.locator('.ant-modal-footer .ant-btn-primary'));
       await page.locator('.project-row').filter({hasText:'新项目'}).waitFor();
+      await click(page.locator('button[aria-label="项目菜单 · 新项目"]'));
+      await click(page.getByText('置顶项目',{exact:true}).last());
+      await page.locator('.project.pinned .project-pin').waitFor();
+      assert.equal(await page.locator('.project-row .row-text').first().innerText(),'新项目');
+      await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].webContents.send('chat:frame',
+        {kind:'cf_projects_changed',pinRevision:2,pinnedProjectIds:[]}));
+      await page.locator('.project-pin').waitFor({state:'detached'});
+      assert.equal(await page.locator('.project-row .row-text').first().innerText(),'Test');
+      console.log('PASS desktop pin from project menu and remote unpin');
       await click(page.locator('button[aria-label="项目菜单 · 新项目"]'));
       await click(page.getByText('项目设置',{exact:true}).last());
       await settings.getByText('/sample2',{exact:true}).waitFor();

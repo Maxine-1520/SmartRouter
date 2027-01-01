@@ -72,6 +72,8 @@
         "title": "新建 VPS 项目",
         "icon": "$(new-folder)"
       },
+      { "command": "smartrouter.pin", "category": "SmartRouter", "title": "置顶项目", "icon": "$(pin)" },
+      { "command": "smartrouter.unpin", "category": "SmartRouter", "title": "取消置顶", "icon": "$(pinned)" },
       {
         "command": "smartrouter.start",
         "category": "SmartRouter",
@@ -181,10 +183,12 @@
         }
       ],
       "view/item/context": [
-        { "command": "smartrouter.prompt", "when": "view == smartrouter.projects && viewItem == project", "group": "settings" },
+        { "command": "smartrouter.pin", "when": "view == smartrouter.projects && viewItem == projectNormal && smartrouter.connected", "group": "settings@1" },
+        { "command": "smartrouter.unpin", "when": "view == smartrouter.projects && viewItem == projectPinned && smartrouter.connected", "group": "settings@1" },
+        { "command": "smartrouter.prompt", "when": "view == smartrouter.projects && (viewItem == project || viewItem == projectPinned || viewItem == projectNormal)", "group": "settings" },
         {
           "command": "smartrouter.start",
-          "when": "view == smartrouter.projects && viewItem == project",
+          "when": "view == smartrouter.projects && (viewItem == project || viewItem == projectPinned || viewItem == projectNormal)",
           "group": "inline@1"
         },
         {
@@ -201,6 +205,8 @@
         }
       ],
       "commandPalette": [
+        { "command": "smartrouter.pin", "when": "false" },
+        { "command": "smartrouter.unpin", "when": "false" },
         {
           "command": "smartrouter.chat",
           "when": "false"

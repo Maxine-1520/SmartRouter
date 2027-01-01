@@ -4,11 +4,13 @@ import { id, pathFor, projectView, quoteSelection } from '../src/common';
 describe('SmartRouter 侧栏', () => {
   it('面板只得到项目显示名、编号与 Codex 对话，分页包含其他类型的偏移', () => {
     const p = projectView({
+      pinned:true, pinRevision:2, projectOrder:1,
       projectId: 'p-123', displayName: '论文', path: '/server/project', localFolder: 'C:/private',
       sessions: [{ id: 'abc', provider: 'claude' }, { id: 'cx-example', provider: 'codex', summary: '分析' }],
       sessionMeta: { hasMore: true, total: 42 },
     });
     expect(p.sessions.map((s) => s.id)).toEqual(['cx-example']);
+    expect(p).toMatchObject({pinned:true, pinRevision:2, projectOrder:1});
     expect(p.offset).toBe(2);
     expect(p.hasMore).toBe(true);
     expect(p).not.toHaveProperty('path');

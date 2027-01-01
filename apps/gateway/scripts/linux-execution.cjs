@@ -102,10 +102,10 @@ function admin(request) {
   });
 }
 
-function api(key,path,body,expected,extra={}) {
+function api(key,path,body,expected,extra={},method=body===undefined?'GET':'POST') {
   return new Promise((resolve,reject) => {
     const raw = Buffer.isBuffer(body);
-    const req = https.request(origin+'/v1/'+path, { ca, method: body === undefined ? 'GET' : 'POST',
+    const req = https.request(origin+'/v1/'+path, { ca, method,
       headers: {authorization:'Bearer '+key.secret,'content-type':raw?'application/octet-stream':'application/json',...extra}},
       res => {
         const data = [];
@@ -488,6 +488,9 @@ async function test() {
   assert.equal(await reported(),95000);
   assert(lastInput.includes('SR_CLOUD_DEFAULT') && lastInput.includes('SR_CLOUD_RESUME'));
   console.log('PASS private Codex limits, refused overrides, default 128000 -> 121600, WSS resume 100000 -> 95000');
+  const pinned = await api(a2,'projects/'+pa2.projectId+'/pin',{pinned:true},200,{},'PUT');
+  assert.deepEqual(pinned.pinnedProjectIds,[pa2.projectId]);
+  assert(!(await api(a1,'projects')).projects.some(p=>p.pinned));
   const plan = (content,delta) => api(a2,path+'/scheduled',{content,
     scheduledFor:new Date(Date.now()+delta).toISOString(),options:{model:'gpt-5.4',modelContextWindow:120000}});
   const ticket = (await plan('fixture scheduled after restart',4000)).scheduled;
@@ -509,6 +512,11 @@ async function test() {
   await wait(async()=>!(await admin({op:'status'})).active);
   assert.equal(await reported(),114000);
   console.log('PASS controller and user service restart, scheduled message delivered exactly once at 120000 -> 114000');
+  const afterRestart = (await api(a2,'projects')).projects[0];
+  assert.equal(afterRestart.projectId,pa2.projectId);
+  assert.equal(afterRestart.pinned,true);
+  assert.equal(afterRestart.pinRevision,pinned.pinRevision);
+  console.log('PASS project pin survives grants and service restart');
   await migratedProject(migrated,true);
   await migratedHistory(migrated,true);
   console.log('PASS migrated project folder, revision, prompt and resumed histories survive restart');

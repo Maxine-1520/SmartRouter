@@ -835,7 +835,28 @@ export class Gateway {
       for (const project of owned) projects.push(withFolder(await withLocal(project)));
       const current = this.state.byDigest(key.digest);
       if (current !== key) throw new NotFound('项目');
-      return json(res, 200, { projects: projects.filter(p => current.projects.includes(p.path)) });
+      const pinRevision = current.pinRevision ?? 0;
+      const pins = new Map(current.pinnedProjects?.map((path, index) => [path,index]));
+      // 等待各项目的分页期间也可能有写入。在返回前一次性读取最新顺序。
+      const order = new Map(current.projects.map((path,index) => [path,index]));
+      const visible = projects.filter(p => order.has(p.path)).map(p => ({
+        ...p, pinned: pins.has(p.path), pinRevision, projectOrder: order.get(p.path)!,
+      }));
+      const rank = (path: string) => pins.get(path) ?? pins.size;
+      visible.sort((a, b) => rank(a.path) - rank(b.path) || b.projectOrder - a.projectOrder);
+      return json(res, 200, { projects: visible, pinRevision });
+    }
+    if (method === 'PUT' && (m = path.match(/^\/v1\/projects\/([\w-]+)\/pin$/))) {
+      const { pinned } = await readBody(req);
+      if (typeof pinned !== 'boolean') throw new UpstreamError(400, '置顶状态无效', 'INVALID_PIN');
+      const owned = await own.ownedProjects(key);
+      const project = owned.find(p => p.projectId === m![1]);
+      if (!project || this.state.byDigest(key.digest) !== key || !key.projects.includes(project.path)) throw new NotFound('项目');
+      const changed = this.state.setPinned(key, project.path, pinned);
+      const ids = new Map(owned.map(p => [p.path, p.projectId]));
+      const pins = { pinRevision: key.pinRevision ?? 0, pinnedProjectIds: (key.pinnedProjects ?? []).flatMap(p => ids.get(p) ?? []) };
+      if (changed) this.hub.notifyAll(key.id, { kind: 'cf_projects_changed', ...pins });
+      return json(res, 200, pins);
     }
     if (method === 'POST' && (m = path.match(/^\/v1\/projects\/([\w-]{1,2048})\/artifacts\/resolve$/))) {
       res.setHeader('cache-control', 'private, no-store');
@@ -905,6 +926,7 @@ export class Gateway {
       } else {
         // 归档（CloudCLI 的删除）：从列表隐藏，不删除磁盘上的文件与对话记录
         await this.cloud.request('DELETE', `/api/projects/${project.projectId}`);
+        if (this.state.byDigest(key.digest) === key && key.projects.includes(project.path)) this.state.setPinned(key, project.path, false);
       }
       this.listChanged(key.id, method === 'DELETE' ? { removedProject: project.projectId } : {});
       return json(res, 200, { ok: true });

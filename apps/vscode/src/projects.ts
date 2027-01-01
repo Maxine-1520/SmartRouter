@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { GatewayClient } from '../../client/src/main/gateway';
-import type { Project, SessionSummary } from '../../client/src/shared/types';
+import type { Project, ProjectPins, SessionSummary } from '../../client/src/shared/types';
 import { id, pathFor, projectView, safeLabel, type Inspection, type PublicProject } from './common';
 
 export type Kind = 'project' | 'chat' | 'file' | 'directory' | 'more' | 'info';
@@ -21,9 +21,19 @@ export class Entry extends vscode.TreeItem {
     this.iconPath = new vscode.ThemeIcon({
       project: 'repo', chat: 'comment-discussion', file: 'file-text', directory: 'folder', more: 'history', info: 'info',
     }[kind]);
+    if (kind === 'project') {
+      this.id = project.projectId;
+      this.showPin();
+    }
     const action = kind === 'chat' ? 'chat' : kind === 'file' ? 'inspect' : kind === 'more' ? 'more' : undefined;
     if (action) this.command = { command: 'smartrouter.' + action, arguments: [this], title: String(this.label) };
     if (kind === 'chat') this.description = value.startsWith('cx-') ? '原生 · VPS' : 'Codex · CloudCLI';
+  }
+
+  showPin() {
+    const pinned = this.project.pinned;
+    this.contextValue = pinned == null ? 'project' : pinned ? 'projectPinned' : 'projectNormal';
+    this.iconPath = new vscode.ThemeIcon(pinned ? 'pin' : 'repo');
   }
 }
 
@@ -49,6 +59,20 @@ export class Projects implements vscode.TreeDataProvider<Entry>, vscode.Disposab
       this.cache = data.projects.map((raw) => new Entry('project', client, projectView(raw), raw.displayName));
     }
     return this.cache;
+  }
+
+  updatePins(pins: ProjectPins) {
+    if (!this.cache?.length) return this.refresh();
+    if (pins.pinRevision <= (this.cache[0]?.project.pinRevision ?? -1)) return;
+    const order = new Map(pins.pinnedProjectIds.map((id,i) => [id,i]));
+    const rank = (node: Entry) => order.get(node.project.projectId) ?? order.size;
+    for (const node of this.cache) {
+      node.project.pinned = order.has(node.project.projectId);
+      node.project.pinRevision = pins.pinRevision;
+      node.showPin();
+    }
+    this.cache.sort((a,b) => rank(a) - rank(b) || (b.project.projectOrder ?? 0) - (a.project.projectOrder ?? 0));
+    this.changed.fire(undefined);
   }
 
   async more(node: Entry) {

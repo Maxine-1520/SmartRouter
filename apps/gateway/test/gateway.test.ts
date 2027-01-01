@@ -15,7 +15,7 @@ import { Gateway } from '../src/server.js';
 import type { BigHistory } from '../src/bighistory.js';
 import { adminSocketPath } from '../src/cert.js';
 import { emptyContextPolicy, type ContextPolicy, type ContextRule } from '../../../packages/core/src/context-policy.js';
-import { digestOf, newSecret } from '../src/state.js';
+import { digestOf, newSecret, GatewayState } from '../src/state.js';
 import { encodeProjectDir } from '../src/usage.js';
 import { imageDigest } from '../src/historyimages.js';
 import { agyCli, fakeAgy } from './fakeagy.js';
@@ -536,6 +536,44 @@ describe('gateway', () => {
     }
   });
 
+  it('pins across desktop, browser and editor without mutating project ownership', async () => {
+    const secret = newSecret();
+    const { id } = gateway.state.issue(digestOf(secret), 'pins');
+    const clients = await Promise.all([client(secret), client(secret,true), client(secret,'vscode'), client(secretB,true)]);
+    try {
+      await Promise.all(clients.map(c => c.next(f => f.kind === 'cf_hello')));
+      const create = async (name: string) => (await api(secret,'POST','/v1/projects',{name})).body.project;
+      const list = async () => (await api(secret,'GET','/v1/projects')).body.projects.map((p: {displayName:string})=>p.displayName);
+      const a = await create('a'), b = await create('b');
+      const pin = (p: typeof a, pinned: unknown, key = secret) => api(key,'PUT','/v1/projects/'+p.projectId+'/pin',{pinned});
+      expect((await pin(a,'true')).status).toBe(400);
+      expect((await pin(a,true,secretB)).status).toBe(404);
+      expect((await pin(a,true)).body).toEqual({pinRevision:1,pinnedProjectIds:[a.projectId]});
+      for (const c of clients.slice(0,3)) {
+        const event = await c.next(f=>f.pinRevision===1);
+        expect(event).toMatchObject({kind:'cf_projects_changed',pinnedProjectIds:[a.projectId]});
+        expect(JSON.stringify(event)).not.toContain(a.path);
+      }
+      await pin(b,true);
+      expect((await pin(a,true)).body.pinRevision).toBe(2);
+      const c = await create('c');
+      expect(await list()).toEqual(['b','a','c']);
+      expect(new GatewayState(gateway.config.stateDir).byId(id).pinnedProjects).toEqual([b.path,a.path]);
+      await pin(b,false);
+      expect(await list()).toEqual(['a','c','b']);
+      await Promise.all([pin(b,true),pin(c,true)]);
+      expect((await list()).slice(0,2).sort()).toEqual(['b','c']);
+      expect(gateway.state.byId(id).projects).toEqual([a.path,b.path,c.path]);
+      await api(secret,'DELETE','/v1/projects/'+c.projectId);
+      expect(gateway.state.byId(id).pinnedProjects).toEqual([b.path,a.path]);
+      expect(clients[3]!.frames.some(f=>f.pinRevision!==undefined)).toBe(false);
+    } finally {
+      for(const c of clients) c.ws.close();
+      gateway.state.update(id,{revoked:true});
+      gateway.state.remove(id);
+    }
+  });
+
   it('clears prompts and local folders when a project changes Keys, even if assigned back', async () => {
     const first = 'P'.repeat(43);
     const second = 'Q'.repeat(43);
@@ -545,6 +583,7 @@ describe('gateway', () => {
     try {
       const { projectId, path } = (await api(first, 'POST', '/v1/projects', { name: 'transfer' })).body.project;
       const route = '/v1/projects/' + projectId;
+      expect((await api(first, 'PUT', route + '/pin', {pinned:true})).status).toBe(200);
       const prompt = { before: '原项目前置', after: '原项目后置' };
       const folder = 'D:\\original';
       expect((await api(first, 'PUT', route + '/prompt', prompt)).status).toBe(200);
@@ -562,7 +601,8 @@ describe('gateway', () => {
       gateway.manage({ op: 'keys.unassignProject', id: to, path });
       gateway.manage({ op: 'keys.assignProject', id: from, path });
       expect(await list(second)).toEqual([]);
-      expect(await list(first)).toMatchObject([{ projectId, projectPrompt: null, localFolder: null }]);
+      expect((await api(first, 'PUT', route + '/pin', {pinned:false})).body.pinRevision).toBe(2);
+      expect(await list(first)).toMatchObject([{ projectId, pinned:false, projectPrompt: null, localFolder: null }]);
     } finally {
       for (const id of [from, to]) {
         gateway.state.update(id, { revoked: true });

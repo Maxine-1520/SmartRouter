@@ -56,6 +56,7 @@ export function useSessions(conn: ConnState, changed: () => void, close: (id: st
     load();
     const timer = setInterval(() => document.visibilityState === 'visible' && load(), 6_000);
     const off = cf.chat.onFrame(f => {
+      if (f.kind === 'cf_projects_changed' && f.pinRevision !== undefined) return;
       if (!['cf_dispatched', 'cf_queued', 'complete', 'cf_canceled', 'session_upserted', 'cf_projects_changed'].includes(f.kind ?? '')) return;
       clearTimeout(soon);
       soon = setTimeout(load, 800);

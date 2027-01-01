@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { GatewayClient } from '../../client/src/main/gateway';
 import { validKeyPolicy } from '../../client/src/shared/key-policy';
 import { parseTicket } from '../../client/src/main/ticket';
-import type { Frame, KeyPolicy, Me, Project } from '../../client/src/shared/types';
+import type { Frame, KeyPolicy, Me, Project, ProjectPins } from '../../client/src/shared/types';
 import { RemoteDocuments } from './documents';
 import { Projects, Entry, ownerOf } from './projects';
 import { ChatPanel } from './panel';
@@ -80,6 +80,9 @@ export function activate(context: vscode.ExtensionContext) {
         if (policy.nativeOnly) for (const panel of panels.values()) if (!panel.session.startsWith('cx-')) panel.dispose();
         tree.refresh();
       } else if (f.kind === 'cf_projects_changed') {
+        if (typeof f.pinRevision === 'number' && Array.isArray(f.pinnedProjectIds)) {
+          return tree.updatePins({ pinRevision: f.pinRevision, pinnedProjectIds: f.pinnedProjectIds });
+        }
         if (f.removed) {
           docs.clear();
           for (const panel of panels.values()) void panel.checkAccess();
@@ -183,6 +186,13 @@ export function activate(context: vscode.ExtensionContext) {
     if (current !== client) return;
     tree.refresh();
     void vscode.window.showInformationMessage('已创建 VPS 项目 · ' + safeLabel(projectView(data.project).name));
+  });
+  for (const pinned of [true, false]) command(pinned ? 'pin' : 'unpin', async entry => {
+    if (entry?.kind !== 'project' || entry.project.pinned === undefined) return;
+    const client = ownerOf(entry);
+    if (client.state().status !== 'connected') throw Error('尚未连接网关');
+    const pins = await client.http<ProjectPins>('PUT', '/v1/projects/' + id(entry.project.projectId) + '/pin', { pinned });
+    if (client === current) tree.updatePins(pins);
   });
   command('prompt', async (entry) => {
     const client = requireClient();

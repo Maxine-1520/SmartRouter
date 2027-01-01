@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnState, Frame, Project } from '../src/shared/types';
-import { upsertSession } from '../src/renderer/src/projects';
+import { applyPins, upsertSession } from '../src/renderer/src/projects';
 
 type Handlers = { open(): void; message(text: string): void; closed(code: number, reason: string): void; failure(message: string): void };
 const sockets = vi.hoisted(() => [] as Array<{ h: Handlers; closed: boolean; sent: Frame[] }>);
@@ -21,6 +21,15 @@ interface PhoneGateway {
   state(): ConnState; onFrame(fn: (frame: Frame) => void): () => void;
 }
 const { MobileGateway } = (await import(phone)) as { MobileGateway: new (ticket: unknown) => PhoneGateway };
+
+it('pin snapshots preserve sessions, restore assignment order and ignore stale events', () => {
+  const start = ['C','B','A'].map((id,i) => ({ projectId:id, displayName:id, path:id, projectOrder:2-i, sessions:[{id}] }));
+  const pinned = applyPins(start, { pinRevision:2, pinnedProjectIds:['A','B'] });
+  expect(pinned.map(p=>p.projectId)).toEqual(['A','B','C']);
+  expect(pinned[0]?.sessions).toBe(start[2]?.sessions);
+  expect(applyPins(pinned, { pinRevision:1, pinnedProjectIds:[] })).toBe(pinned);
+  expect(applyPins(pinned, { pinRevision:3, pinnedProjectIds:[] }).map(p=>p.projectId)).toEqual(['C','B','A']);
+});
 
 describe('phone connection', () => {
   beforeEach(() => {
