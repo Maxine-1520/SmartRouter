@@ -43,10 +43,18 @@ if (!process.versions.electron) {
       }
       if (req.headers.authorization !== 'Bearer '+secret) return res.writeHead(401).end();
       const ok = value => res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(value));
+      if (url === '/v1/projects/b/order') {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        assert.deepEqual(JSON.parse(body),{anchorId:'a',after:false,revision:pins.pinRevision});
+        pins = {pinRevision:pins.pinRevision+1,pinnedProjectIds:[],orderedProjectIds:['b','a']};
+        broadcast({kind:'cf_projects_changed',...pins});
+        return ok(pins);
+      }
       if (url === '/v1/projects') {
         lists++;
-        return ok({projects:projects.map(p=>({...p,path:'/'+p.projectId,pinRevision:pins.pinRevision,
-          pinned:pins.pinnedProjectIds.includes(p.projectId)})).sort((a,b)=>Number(b.pinned)-Number(a.pinned))});
+        return ok({projects:projects.map(p=>({...p,sortable:true,path:'/'+p.projectId,pinRevision:pins.pinRevision,
+          pinned:pins.pinnedProjectIds.includes(p.projectId)})).sort((a,b)=>Number(b.pinned)-Number(a.pinned) || (pins.orderedProjectIds ? pins.orderedProjectIds.indexOf(a.projectId) - pins.orderedProjectIds.indexOf(b.projectId) : 0))});
       }
       if (url === '/v1/projects/b/pin' && req.method === 'PUT') {
         let body = '';
@@ -101,6 +109,12 @@ if (!process.versions.electron) {
       await win.loadURL(origin);
       await until("!!document.querySelector('.mobile-bar button')");
       await click('.mobile-bar button');
+      await until("!!document.querySelector('.project-row')");
+      assert.equal(await run("document.querySelectorAll('.session-row').length"),0);
+      if (projects.length===100) {
+        assert.equal(await run("document.querySelectorAll('.project-row[aria-expanded=false]').length"),100);
+        await click('[data-project-id="p99"] .project-row');
+      } else await click('.project-row');
       await until("!!document.querySelector('.session-row')");
       return {win,run,click,until};
     };
@@ -145,6 +159,25 @@ if (!process.versions.electron) {
     broadcast({kind:'cf_projects_changed',pinRevision:1,pinnedProjectIds:['b']});
     await sleep(100);
     assert.equal(await a.run(first),'实验室');
+    await b.click('[aria-label="全部折叠"]');
+    await b.until("!document.querySelector('.session-row')");
+    await b.until("Array.from(document.querySelectorAll('.project-grip')).every(el=>{const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+6,r.y+5))})");
+    const point = await b.run("Array.from(document.querySelectorAll('.project-grip'),el=>{let r=el.getBoundingClientRect();return {x:Math.round(r.x+6),y:Math.round(r.y+5)}})");
+    const send = (type,at,buttons) => b.win.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type,...point[at],buttons,button:'left',clickCount:1});
+    await send('mousePressed',1,1);
+    await send('mouseMoved',0,1);
+    await send('mouseReleased',0,0);
+    for (const tab of [a,b]) await tab.until(first+"==='第二项'");
+    assert.equal(await a.run("document.querySelector('.session-row.active .row-text').innerText"),'新对话');
+    broadcast({kind:'permission_request',sessionId,requestId:'p1',toolName:'Bash',input:{command:'echo test'}});
+    await a.until("document.querySelector('.session-inbox')?.innerText.includes('待确认')");
+    await a.click('.session-inbox div button');
+    await a.until("document.querySelector('.sidebar').hidden");
+    await a.click('.mobile-bar button');
+    await a.until("!!document.querySelector('.session-row.active')");
+    broadcast({kind:'permission_resolved',sessionId,requestId:'p1'});
+    await a.until("!document.querySelector('.session-inbox')");
+    console.log('PASS default collapse, drag sync, pending jump, locate and resolve');
     const answer = {id:'last',kind:'text',role:'assistant',content:'首段正文接着输出'};
     messages.push(answer);
     broadcast({...answer,sessionId,runId,seq:3});
@@ -166,7 +199,29 @@ if (!process.versions.electron) {
     broadcast({kind:'cf_projects_changed',removedSession:sessionId});
     await a.until("document.title==='SmartRouter'");
     console.log('PASS continued output, draft, unpin, single final answer, renames, paged session and removal');
-    a.win.destroy(); b.win.destroy();
+    // A fresh mobile profile with the target at the bottom of a long project list.
+    pins = {pinRevision:0,pinnedProjectIds:[]};
+    projects.splice(0,projects.length,...Array.from({length:100},(_,i)=>({
+      projectId:'p'+i,projectOrder:100-i,displayName:'项目'+i,sessions:[i===99?title:{...title,id:'demo'+i}]
+    })));
+    const many = await open(2);
+    await many.click('.session-row');
+    await many.until("document.title==='项目99 · 较早的对话'");
+    projects[99].sessions = [];
+    title.summary = '已移到下一页';
+    broadcast({kind:'cf_projects_changed'});
+    await many.until("document.title==='项目99 · 已移到下一页'");
+    await many.run("document.querySelector('.sidebar-body').scrollTop=0");
+    await many.click('.mobile-bar button');
+    await many.until(`(()=>{
+      const body=document.querySelector('.sidebar-body'), active=body.querySelector('.session-row.active');
+      if(!active || !active.innerText.includes('已移到下一页')) return false;
+      const row=active.getBoundingClientRect(), box=body.getBoundingClientRect();
+      return body.scrollTop>0 && row.top>=box.top && row.bottom<=box.bottom+1;
+    })()`);
+    assert.equal(await many.run("document.querySelectorAll('.session-row.active').length"),1);
+    a.win.destroy(); b.win.destroy(); many.win.destroy();
+    console.log('PASS 100 collapsed projects, reopening mobile drawer scrolls to the current deep session');
     sockets.close(); server.close();
   }
 }

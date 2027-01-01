@@ -1,4 +1,5 @@
 import { addUserMessage, applyFrame, emptyChat, fromHistory, keepPending, mergeInterjections, mergeTail, prependOlder, type ChatItem, type ChatState, type UserAttachment } from './chat';
+import { Inbox } from './inbox';
 import { nativeAccessLabel } from './codex';
 import type { Attachment, ClientApi, Frame, HistoryPage, Interjection, RunningSession, RunContext } from './types';
 
@@ -85,6 +86,7 @@ export class ChatSession {
   watched = false;
   opened = false;
   listed = false;
+  revealLatest?: () => void;
   reading: ReadingPosition = { stick: true, top: 0 };
 
   constructor(readonly owner: SessionCache, public projectId: string, readonly id: string) {}
@@ -102,6 +104,9 @@ export class ChatSession {
       update.visible = Math.max(visible, update.chat.items.length - start);
     }
     this.value = { ...this.value, ...update };
+    if (update.chat && !!chat.permissions.length !== !!update.chat.permissions.length) {
+      this.owner.inbox.update(this.id, this.projectId, { pending: !!update.chat.permissions.length });
+    }
     // 一批回放可能在一次浏览器任务里同步送达上百帧，避免每个片段都触发 React 同步重绘。
     if (!this.listeners.size) return;
     const publish = () => {
@@ -200,11 +205,12 @@ export class ChatSession {
       const item = chat.items.at(-1);
       if (item?.type === 'assistant' && item !== before.items.at(-1) && item.text.trim()) this.receivedReply = item.id;
     }
-    if (f.kind === 'complete') {
+    if (f.kind === 'complete' || f.kind === 'cf_background_complete') {
       changes.steps = [];
       this.listed = false;
       const reply = this.receivedReply;
       this.stopIndexWait();
+      if (reply && !f.aborted && !f.exitCode && !f.error && !f.failed) this.owner.inbox.update(this.id, this.projectId, { unread: true });
       if (reply && !this.persisted.has(reply) && !f.aborted && !f.exitCode) {
         this.indexWait = { attempt: 0, until: Date.now() + 10_000 };
       }
@@ -440,7 +446,7 @@ export class SessionCache {
   onDenied?: (id: string) => void;
 
   constructor(readonly cf: Transport, readonly notify: Notice, readonly changed: () => void,
-    readonly budget: Budget = { records: 4000, bytes: 32 * 1024 * 1024, idle: 24 }) {}
+    readonly budget: Budget = { records: 4000, bytes: 32 * 1024 * 1024, idle: 24 }, readonly inbox = new Inbox()) {}
 
   get(projectId: string, id: string) {
     let item = this.sessions.get(id);
@@ -508,6 +514,7 @@ export class SessionCache {
 
   authorize(projects: Set<string>) {
     this.projects = projects;
+    this.inbox.remove(row => !!row.projectId && !projects.has(row.projectId));
     let removed = false;
     for (const item of this.sessions.values()) {
       if (item.projectId && !projects.has(item.projectId)) {
@@ -522,6 +529,7 @@ export class SessionCache {
   reject(item: ChatSession) {
     if (item.disposed) return;
     this.drop(item);
+    this.inbox.remove(x => x.sessionId === item.id);
     this.onDenied?.(item.id);
     this.changed();
   }

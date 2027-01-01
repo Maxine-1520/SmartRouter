@@ -172,7 +172,7 @@ export function App() {
     const off = cf.chat.onFrame((f) => {
       if (f.kind === 'cf_projects_changed') {
         if (typeof f.pinRevision === 'number' && Array.isArray(f.pinnedProjectIds) && f.pinnedProjectIds.every(x => typeof x === 'string')) {
-          updatePins(keyNow.current, { pinRevision: f.pinRevision, pinnedProjectIds: f.pinnedProjectIds });
+          updatePins(keyNow.current, { pinRevision: f.pinRevision, pinnedProjectIds: f.pinnedProjectIds, orderedProjectIds: Array.isArray(f.orderedProjectIds) ? f.orderedProjectIds : undefined });
           return;
         }
         if (typeof f.folderProject === 'string') {
@@ -298,14 +298,21 @@ export function App() {
     )}
     <div className={compact ? 'layout compact-split' : 'layout'}>
       {(mobile || compact) && !hidden && <div className="sidebar-backdrop" onClick={() => showSidebar(false)} />}
-      {(!mobile || !hidden) && <Sidebar key={scope}
+      <Sidebar key={scope} inbox={cache.inbox}
         running={running}
         conn={conn}
         projects={visibleProjects}
         listVersion={listVersion}
-        active={active}
+        active={scopeId === shownKey ? active : null}
         onPins={pins => updatePins(shownKey, pins)}
         onOpen={openHere}
+        onJump={(projectId,sessionId) => {
+          if (!scopeId || scopeId !== shownKey || shownKey !== keyNow.current) return;
+          const target = cache.get(projectId,sessionId);
+          target.reading = {stick:true,top:0};
+          target.revealLatest?.();
+          openHere({projectId,sessionId});
+        }}
         onRefresh={() => void refresh()}
         onManageKeys={() => setKeysOpen(true)}
         onUsage={() => setUsageOpen(true)}
@@ -315,7 +322,7 @@ export function App() {
         onShow={() => showSidebar(true)}
         onCollapse={() => showSidebar(false)}
         onScheduled={() => setScheduledOpen(true)}
-      />}
+      />
       <div className="main">
         <Desktop key={keyed} conn={conn} sessionId={active?.sessionId}
           project={project} title={session ? sessionTitle(session) : '对话'} onSplitMode={setSplitMode}

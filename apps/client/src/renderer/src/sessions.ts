@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { App as AntApp } from 'antd';
+import { Inbox } from '@shared/inbox';
 import { SessionCache } from '@shared/chat-sessions';
 import type { FollowUpQueue } from '@shared/follow-ups';
 import type { ConnState, RunningSession } from '@shared/types';
@@ -18,7 +19,7 @@ export function useSessions(conn: ConnState, changed: () => void, close: (id: st
   const online = conn.status === 'connected' && !!conn.keyId;
   const cache = useMemo(() => new SessionCache(cf, (level, text, error) => {
     void message[level](error ? text + '（' + cleanError(error) + '）' : text);
-  }, changed), [scope, changed, message]);
+  }, changed, undefined, new Inbox('smartRouter.inbox.' + scope)), [scope, changed, message]);
   const followUps = useMemo(() => new Map<string, FollowUpQueue>(), [cache]);
   const [current, setCurrent] = useState<{ cache: SessionCache; list: RunningSession[] }>();
 
@@ -30,6 +31,7 @@ export function useSessions(conn: ConnState, changed: () => void, close: (id: st
     };
     const off = cf.chat.onFrame(f => {
       if (f.kind === 'cf_projects_changed' && (f.removed || f.removedSession || f.removedProject)) {
+        cache.inbox.remove(s => !!f.removed || s.sessionId === f.removedSession || s.projectId === f.removedProject);
         cache.remove(s => !!f.removed || s.id === f.removedSession || s.projectId === f.removedProject);
         for (const key of followUps.keys()) {
           const [projectId, id] = JSON.parse(key);

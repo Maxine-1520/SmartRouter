@@ -175,6 +175,7 @@ async function main() {
           policy:{native:true,host:true,files:true,codexWorkspaceOnly:true,projectSkills:true}});
       });
       await page.waitForFunction(()=>!document.querySelector('.composer'));
+      await page.locator('.project-row[aria-expanded=false]').first().click();
       const show = name => page.locator('.session-row').filter({hasText:name}).first().evaluate(el=>el.click());
       const chunks = (id,count) => app.evaluate(({BrowserWindow},[sessionId,n])=>{
         const win=BrowserWindow.getAllWindows()[0];
@@ -401,6 +402,7 @@ async function main() {
       assert.ok(await button('发送').isDisabled());
       await policy(24,'other');
       await page.waitForFunction(()=>!document.querySelector('.composer'));
+      await expand();
       await select();
       await open(24);
       assert.equal(await size.inputValue(),'');
@@ -457,6 +459,11 @@ async function main() {
       console.log('PASS verified Claude compaction, 100000 lower bound and no hard window');
       console.log('PASS managed context bounds, active snapshot, partial and read-only grants, invalidation, rejected draft, Key and reset');
     };
+    const expand = async () => {
+      await page.locator('.project-row').first().waitFor();
+      await page.locator('.project-row[aria-expanded=false]').first().click();
+    };
+    await expand();
     if(process.argv.includes('--skills-only')) {
       await require('./skill-smoke.cjs').run(page, app);
       assert.deepEqual(errors,[]);
@@ -608,6 +615,7 @@ async function main() {
     await connection('connected','another');
     await bar.waitFor({state:'detached'});
     await connection('connected');
+    await expand();
     await page.locator('.session-row').first().click();
     await button('推理与上下文').waitFor();
     assert.equal(await bar.count(),0);

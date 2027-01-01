@@ -542,3 +542,20 @@ body {
   .project-skills .ant-modal-body { max-height: calc(100dvh - 118px); }
   .skill-item { padding: 11px; justify-content: flex-end; }
 }
+
+.sidebar[hidden] { display:none !important; }
+.project-grip { border:0; color:var(--sb-text-3); background:none; cursor:grab; padding:5px 1px; margin:-5px -5px; touch-action:none; opacity:.55; }
+.project-grip:hover, .project-grip:active { opacity:1; color:var(--sb-text); }
+.project.drop-before { box-shadow:0 -2px #528ae5; }
+.project.drop-after { box-shadow:0 2px #528ae5; }
+.project-counts { display:flex; gap:4px; font-size:11px; color:var(--sb-text-3); }
+.project-counts b, .session-inbox strong { color:#c48223; }
+.project-counts em { font-style:normal; color:#4587db; }
+.session-inbox { margin:4px 10px 0; padding-bottom:4px; border-bottom:1px solid var(--sb-border); }
+.session-inbox > div { max-height:min(22vh,170px); overflow-y:auto; }
+.session-inbox button { display:flex; align-items:center; width:100%; gap:7px; border:0; padding:6px; font-size:12px; border-radius:7px; color:var(--sb-text); background:transparent; cursor:pointer; }
+.session-inbox button:hover { background:var(--sb-hover); }
+.session-inbox button > i { width:7px; height:7px; border-radius:50%; background:#4587db; flex:none; }
+.session-inbox button > i.pending { background:#d59435; }
+.session-inbox small, .session-inbox span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.session-inbox small { max-width:36%; color:var(--sb-text-3); flex:none; }

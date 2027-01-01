@@ -419,6 +419,10 @@ async function start() {
   handle('api:changeGoal', (sessionId: string, action: string, revision: string) =>
     requireClient().http('POST', `/v1/sessions/${enc(sessionId)}/codex/goal/control`, { action, revision }, 60_000));
   handle('api:forkCodex', (sessionId: string) => requireClient().http('POST', `/v1/sessions/${enc(sessionId)}/codex/fork`, {}, 90_000));
+  handle('api:sessionSummary', async (id: string) => {
+    const { summary, title, provider } = await requireClient().http<SessionSummary>('GET','/v1/sessions/'+enc(id));
+    return {id,summary,title,provider};
+  });
   handle('api:sessionProvider', async (sessionId: string): Promise<Provider> => {
     const { provider } = await requireClient().http<{ provider?: string }>('GET', `/v1/sessions/${encodeURIComponent(sessionId)}`);
     return provider === 'codex' || provider === 'agy' ? provider : 'claude';

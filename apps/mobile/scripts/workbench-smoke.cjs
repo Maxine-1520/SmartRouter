@@ -58,6 +58,8 @@ if (!process.versions.electron) {
     const click = selector => run("document.querySelector("+JSON.stringify(selector)+").click()");
     await until("!!document.querySelector('.mobile-bar button')");
     await click('.mobile-bar button');
+    await until("!!document.querySelector('.project-row')");
+    await click('.project-row');
     await until("!!document.querySelector('.session-row')");
     await click('.session-row');
     await until('!!document.querySelector(\'.composer [aria-label="技能"]\')');

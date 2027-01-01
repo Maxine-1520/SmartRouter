@@ -511,3 +511,20 @@ describe('跨视图会话状态', () => {
     expect(b.snapshot().draft).toBe('');
   });
 });
+
+it('groups pending confirmations, tracks only delivered replies and drops revoked projects', () => {
+  const { cache } = fixture();
+  const a = cache.get('p','a'), b = cache.get('q','b');
+  for (const requestId of ['1','2']) a.frame({kind:'permission_request',requestId});
+  a.frame({kind:'permission_resolved',requestId:'1'});
+  expect(cache.inbox.snapshot()).toEqual([{sessionId:'a',projectId:'p',pending:true,unread:false}]);
+  b.frame(text('canceled'));
+  b.frame({kind:'complete',aborted:true});
+  expect(cache.inbox.snapshot()).toHaveLength(1);
+  a.frame({kind:'permission_cancelled',requestId:'2'});
+  b.frame(text('reply'));
+  b.frame({kind:'complete'});
+  expect(cache.inbox.snapshot()).toEqual([{sessionId:'b',projectId:'q',pending:false,unread:true}]);
+  cache.authorize(new Set(['p']));
+  expect(cache.inbox.snapshot()).toEqual([]);
+});

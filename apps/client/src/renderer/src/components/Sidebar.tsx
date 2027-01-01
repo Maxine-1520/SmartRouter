@@ -2,7 +2,9 @@ import { BarChartOutlined, ClaudeFilled, ClockCircleOutlined, DesktopOutlined, E
 import { Alert, App as AntApp, Button, Dropdown, Input, Modal, Select, Space, Tooltip, Typography, type InputRef, type MenuProps } from 'antd';
 import { IconTip } from './IconTip';
 import { useKeyList, useSwitchKey } from './KeyManager';
-import { useEffect, useRef, useState } from 'react';
+import type { Inbox } from '@shared/inbox';
+import { ProjectGrip } from './ProjectGrip';
+import { useEffect, useLayoutEffect, useSyncExternalStore, useRef, useState } from 'react';
 import type { ConnState, Me, Project, ProjectPins, Provider, ProviderOption, QuotaView, RunningSession, SessionSummary, UsageTotals } from '@shared/types';
 import { tokens, yuan } from './UsagePanel';
 import { useTheme } from '../theme';
@@ -63,12 +65,14 @@ export const sessionTitle = (s: SessionSummary) => (s.title || s.summary || '新
 
 interface Props {
   conn: ConnState;
+  inbox: Inbox;
   running: RunningSession[];
   projects: Project[];
   /** 列表每重新读取一次加一 */
   listVersion: number;
   active: { projectId: string; sessionId: string } | null;
   onOpen(target: { projectId: string; sessionId: string } | null): void;
+  onJump(projectId:string,sessionId:string): void;
   onRefresh(): void;
   onPins(pins: ProjectPins): void;
   onManageKeys(): void;
@@ -96,11 +100,15 @@ function useRename() {
   };
 }
 
-export function Sidebar({ conn, running: all, projects, listVersion, active, onOpen, onPins, onRefresh, onManageKeys, onUsage, onSettings, onProjectSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
+export function Sidebar({ conn, inbox, running: all, projects, listVersion, active, onOpen, onJump, onPins, onRefresh, onManageKeys, onUsage, onSettings, onProjectSettings, hidden, onShow, onCollapse, onScheduled }: Props) {
   const { message, modal } = AntApp.useApp();
   const { resolved, setMode } = useTheme();
   const rename = useRename();
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const body = useRef<HTMLDivElement>(null);
+  const [summaries,setSummaries] = useState<Map<string,SessionSummary>>(new Map());
+  const rows = useSyncExternalStore(inbox.subscribe, inbox.snapshot);
+  const [showInbox, setShowInbox] = useState(true);
   /** 每个项目额外加载的较早对话 */
   const [older, setOlder] = useState<Record<string, { sessions: SessionSummary[]; hasMore: boolean }>>({});
   const loadOlder = async (p: Project) => {
@@ -129,10 +137,46 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
   const switchKey = useSwitchKey(conn);
   // 按名称搜索，在本地过滤
   const [search, setSearch] = useState('');
+  // 定位只响应显式导航。流式帧、轮询和排序不能打断用户手动折叠。
+  const [locate, setLocate] = useState(0);
+  useLayoutEffect(() => {
+    if (hidden || !active) return;
+    setSearch('');
+    setExpanded(prev => ({ ...prev, [active.projectId]: true }));
+    setLocate(x => x + 1);
+  }, [hidden, active]);
+  useLayoutEffect(() => {
+    if (!locate || hidden) return;
+    const row = body.current?.querySelector<HTMLElement>('.session-row.active');
+    if (row) row.scrollIntoView({ block: 'nearest' });
+  }, [locate]);
+  const missing = [...new Set([...(active ? [active.sessionId] : []), ...rows.map(x=>x.sessionId)])]
+    .filter(id => !projects.some(p => p.sessions?.some(s => s.id===id) || older[p.projectId]?.sessions.some(s => s.id===id)));
+  const missingIds = JSON.stringify(missing);
+  useEffect(() => {
+    let live = true;
+    const ids = JSON.parse(missingIds) as string[];
+    setSummaries(prev => new Map([...prev].filter(([id])=>ids.includes(id))));
+    if (conn.status==='connected' && cf.api.sessionSummary) void (async () => {
+      for (const id of ids.slice(0,30)) {
+        if (!live) break;
+        try {
+          const info = await cf.api.sessionSummary!(id);
+          if (live) setSummaries(prev => new Map(prev).set(id,info));
+        } catch { /* 已归档或旧网关，保留会话 ID */ }
+      }
+    })();
+    return () => { live = false; };
+  },[missingIds,listVersion,conn.status]);
   const nameQ = search.trim().toLocaleLowerCase();
   /** 每个项目要显示的对话；null 表示整个项目被过滤掉 */
   const visible = (p: Project): SessionSummary[] | null => {
     let list = [...(p.sessions ?? []), ...(older[p.projectId]?.sessions ?? [])];
+    if (p.projectId === active?.projectId) {
+      const chosen = list.find(s => s.id === active.sessionId);
+      if (!chosen) list.push(summaries.get(active.sessionId) ??
+        { id: active.sessionId, summary: '当前会话 · ' + active.sessionId.slice(-8) });
+    }
     if (nameQ && !p.displayName.toLocaleLowerCase().includes(nameQ)) {
       list = list.filter((x) => sessionTitle(x).toLocaleLowerCase().includes(nameQ));
       if (!list.length) return null;
@@ -154,7 +198,15 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
   const queuedIds = new Set(all.filter((r) => r.queued).map((r) => r.sessionId));
   // 正在干活的对话：对话名旁边转圈；干完变绿点，打开看过后消失
   const working = new Set(running.map((r) => r.sessionId));
-  const finished = useFinished(running, online, conn.keyId, active?.sessionId);
+  const alerts = rows.flatMap(item => {
+    const project = projects.find(p => item.projectId ? p.projectId === item.projectId :
+      p.sessions?.some(s => s.id === item.sessionId) || all.some(x => x.projectId === p.projectId && x.sessionId === item.sessionId));
+    if (!project || (conn.policy?.nativeOnly && !item.sessionId.startsWith('cx-'))) return [];
+    const summary = project.sessions?.find(s => s.id === item.sessionId) ?? older[project.projectId]?.sessions.find(s => s.id === item.sessionId) ?? summaries.get(item.sessionId);
+    return [{ ...item, project, label: summary ? sessionTitle(summary) : '会话 · ' + item.sessionId.slice(-8) }];
+  }).sort((a,b) => Number(b.pending) - Number(a.pending));
+  const pending = alerts.filter(x => x.pending).length;
+  const finished = new Set(alerts.filter(x => x.unread).map(x => x.sessionId));
   const c = CONN[conn.status];
   const host = conn.host ?? { state: 'offline' as const };
   const h = HOST[host.state] ?? HOST.offline!;
@@ -223,6 +275,31 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
     finally { setPinning(undefined); }
   };
 
+  const move = async (p: Project, anchorId: string, after: boolean) => {
+    if (filtering || !conn.keyId || !online || pinning || !p.sortable) return;
+    const save = (revision: number) => cf.api.moveProject(p.projectId, { anchorId, after, revision }, conn.keyId!, conn.origin);
+    setPinning(p.projectId);
+    try {
+      try { onPins(await save(p.pinRevision ?? 0)); }
+      catch (error) {
+        if (!/STALE_ORDER|项目顺序已变化/.test(cleanError(error))) throw error;
+        const latest = await cf.api.projects();
+        const sameGroup = (id: string) => latest.find(x => x.projectId === id && x.pinned === p.pinned);
+        if (!sameGroup(p.projectId) || !sameGroup(anchorId)) throw error;
+        onPins(await save(sameGroup(p.projectId)!.pinRevision ?? 0));
+      }
+    } catch (e) { message.error(cleanError(e)); onRefresh(); }
+    finally { setPinning(undefined); }
+  };
+  const moveItems = (p: Project): MenuProps['items'] => {
+    const group = projects.filter(x => x.pinned === p.pinned);
+    const index = group.indexOf(p);
+    return [['移到顶部',0],['上移',index-1],['下移',index+1]].map(([label, pos]) => {
+      const anchor = group[Number(pos)];
+      return { label: String(label), key: String(label), disabled: !anchor || anchor === p,
+        onClick: () => anchor && void move(p, anchor.projectId, Number(pos) > index) };
+    });
+  };
   const projectMenu = (p: Project): MenuProps['items'] => [
     choose
       ? { key: 'new', icon: <PlusOutlined />, label: '新对话', children: providerItems(p.projectId) }
@@ -231,6 +308,7 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
       key: 'pin', icon: p.pinned ? <PushpinFilled /> : <PushpinOutlined />,
       label: p.pinned ? '取消置顶' : '置顶项目', disabled: !online || !!pinning, onClick: () => void pin(p),
     } : null,
+    p.sortable ? { key: 'order', label: '调整顺序', disabled: filtering || !online || !!pinning, children: moveItems(p) } : null,
     { key: 'settings', icon: <SettingOutlined />, label: '项目设置', onClick: () => onProjectSettings(p) },
     { key: 'prompt', label: '项目提示词', disabled: !online, onClick: () => onProjectSettings(p, 'prompt') },
     { key: 'rename', icon: <EditOutlined />, label: '重命名', onClick: () => rename('重命名项目', p.displayName, (v) => act(() => cf.api.renameProject(p.projectId, v), '已重命名')) },
@@ -363,6 +441,9 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
               <button className="icon-btn" aria-label="设置" onClick={onSettings}><SettingOutlined /></button>
             </IconTip>
           </>}
+          <IconTip title="全部折叠" placement="bottom">
+            <button className="icon-btn" aria-label="全部折叠" onClick={() => { setSearch(''); setExpanded({}); }}><FolderOutlined /></button>
+          </IconTip>
           <IconTip title="刷新" placement="bottom">
             <button className="icon-btn" aria-label="刷新" disabled={!online} onClick={onRefresh}><ReloadOutlined /></button>
           </IconTip>
@@ -376,13 +457,25 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
         <Input ref={searchBox} prefix={mobile ? undefined : <SearchOutlined />} className="project-search" placeholder={mobile ? '搜索名称' : '搜索项目或对话'} aria-label="搜索对话名称" allowClear value={search} onChange={(e) => setSearch(e.target.value)} />
         {mobile && keyPicker}
       </div>
+      {!!alerts.length && <section className="session-inbox" aria-label="会话提醒">
+        <button aria-expanded={showInbox} onClick={() => setShowInbox(x => !x)}>
+          <RightOutlined rotate={showInbox ? 90 : 0} />
+          {pending > 0 && <strong>待确认 {pending}</strong>}
+          {alerts.length > pending && <span>待阅读 {alerts.length - pending}</span>}
+        </button>
+        {showInbox && <div>{alerts.map(x => <button key={x.sessionId} title={x.project.displayName + ' · ' + x.label}
+          onClick={() => onJump(x.project.projectId,x.sessionId)}>
+          <i className={x.pending ? 'pending' : ''} aria-label={x.pending ? '待确认' : '待阅读'} />
+          <small>{x.project.displayName}</small><span>{x.label}</span>
+        </button>)}</div>}
+      </section>}
       {!mobile && <div className="section-label projects-heading">
         项目
         <IconTip title="新建项目">
           <button className="icon-btn" disabled={!online} aria-label="新建项目" onClick={() => setCreating(true)}><FolderAddOutlined /></button>
         </IconTip>
       </div>}
-      <div className="sidebar-body">
+      <div className="sidebar-body" ref={body}>
         {mobile && projects.length > 0 && <div className="section-label">项目</div>}
         {filtering && projects.length > 0 && !projects.some(visible) && <div className="more-hint">没有匹配的项目或对话</div>}
         {projects.length === 0 && online && <div className="more-hint" style={{ paddingLeft: 8 }}>{serverOnly ? '还没有项目。点“新建项目”开始。' : '还没有项目。点“新建项目”，选择你电脑上的一个文件夹开始。'}</div>}
@@ -390,13 +483,23 @@ export function Sidebar({ conn, running: all, projects, listVersion, active, onO
           const list = visible(p);
           if (!list) return null;
           // 搜索时自动展开有命中的项目
-          const open = filtering || !collapsed[p.projectId];
+          const open = filtering || !!expanded[p.projectId];
+          const count = running.filter(x => x.projectId ? x.projectId === p.projectId : list.some(s => s.id === x.sessionId)).length;
+          const here = alerts.filter(x => x.project === p);
+          const waiting = here.filter(x => x.pending).length;
           return (
-            <div className={p.pinned ? "project pinned" : "project"} key={p.projectId}>
-              <div className="row project-row" onClick={() => setCollapsed((c2) => ({ ...c2, [p.projectId]: open }))}>
+            <div data-project-id={p.projectId} className={p.pinned ? "project pinned" : "project"} key={p.projectId}>
+              <div className="row project-row" aria-expanded={open} onClick={() => !filtering && setExpanded(prev => ({ ...prev, [p.projectId]: !open }))}>
+                {p.sortable && !filtering && online && <ProjectGrip project={p} move={(id,after) => void move(p,id,after)} />}
                 {mobile ? <RightOutlined className={`chevron${open ? ' open' : ''}`} /> : open ? <FolderOpenOutlined /> : <FolderOutlined />}
                 {p.pinned && <PushpinFilled className="project-pin" aria-label="已置顶" />}
                 <span className="row-text" title={p.localFolder ?? '未绑定本机文件夹'}>{p.displayName}</span>
+                {!open && <span className="project-counts">
+                  {waiting > 0 && <b title="待确认">{waiting}</b>}
+                  {here.length > waiting && <em title="待阅读">{here.length - waiting}</em>}
+                  {count > 0 && <span title="正在工作"><LoadingOutlined /> {count}</span>}
+                  {!here.length && !count && <span>{p.sessionMeta?.total ?? list.length}</span>}
+                </span>}
                 <span className="row-actions" onClick={stop}>
                   {choose ? (
                     <Dropdown menu={{ items: providerItems(p.projectId) }} trigger={['click']} disabled={!online}>
@@ -586,53 +689,6 @@ function BackgroundHint() {
   );
 }
 
-/**
- * 刚干完活、还没打开看过的对话（对话名旁边显示绿点）：在运行列表里消失的对话记为"已完成"，打开后清掉。
- * 掉线时运行列表会清空，不算完成。按 Key 记在本机，重启客户端后还在。
- */
-function useFinished(running: RunningSession[], online: boolean, keyId: string | null, activeId: string | undefined): Set<string> {
-  const storeKey = keyId ? `claudefans.finished.${keyId}` : '';
-  const read = (): string[] => {
-    try {
-      const v = storeKey ? JSON.parse(localStorage.getItem(storeKey) ?? '[]') : [];
-      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
-    } catch {
-      return [];
-    }
-  };
-  const [done, setDone] = useState<string[]>(read);
-  const prev = useRef<Set<string> | null>(null);
-  useEffect(() => {
-    setDone(read());
-    prev.current = null;
-  }, [storeKey]);
-  const ids = running.map((r) => r.sessionId).sort().join('\n');
-  useEffect(() => {
-    if (!online) {
-      prev.current = null;
-      return;
-    }
-    const now = new Set(ids ? ids.split('\n') : []);
-    const ended = prev.current ? [...prev.current].filter((id) => !now.has(id) && id !== activeId) : [];
-    prev.current = now;
-    // 又开始干活的对话去掉绿点
-    setDone((d) => {
-      const next = [...d.filter((id) => !now.has(id)), ...ended.filter((id) => !d.includes(id))];
-      return next.length === d.length && next.every((id, i) => id === d[i]) ? d : next;
-    });
-  }, [ids, online]);
-  useEffect(() => {
-    if (activeId) setDone((d) => (d.includes(activeId) ? d.filter((id) => id !== activeId) : d));
-  }, [activeId]);
-  useEffect(() => {
-    try {
-      if (storeKey) localStorage.setItem(storeKey, JSON.stringify(done.slice(-200)));
-    } catch {
-      /* 本机存储不可用时只在内存里记 */
-    }
-  }, [done, storeKey]);
-  return new Set(done);
-}
 
 /**
  * 这把 Key 今天的用量（按 Claude 官方 API 标准价折算，与"用量"面板一致）。每轮对话结束后、每分钟（窗口在前台时）、
