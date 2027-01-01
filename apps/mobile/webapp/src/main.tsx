@@ -2,7 +2,10 @@
 // 在 Safari 里（还没添加到主屏幕）先显示安装指引；从主屏幕图标打开时直接进入界面。
 import { api, installLifecycle } from '../../web/src/api';
 
-window.claudefans = api;
+window.claudefans = {
+  ...api,
+  app: { ...api.app, setTabTitle: (title) => { document.title = title; } },
+};
 
 const [{ StrictMode }, { createRoot }, { App }, { ThemeRoot }, { Setup, needsSetup }] = await Promise.all([
   import('react'),

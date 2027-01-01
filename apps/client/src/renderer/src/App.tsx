@@ -257,6 +257,22 @@ export function App() {
   const project = active ? visibleProjects.find(p => p.projectId === active.projectId) : undefined;
   const edited = editingProject?.identity === scopeId ? visibleProjects.find(p => p.projectId === editingProject?.id) : undefined;
   const session = project?.sessions?.find(s => s.id === active?.sessionId);
+  const projectName = project?.displayName.replace(/\s+/g, ' ').trim();
+  const sessionId = active?.sessionId;
+  useEffect(() => {
+    const show = cf.app.setTabTitle;
+    if (!show) return;
+    if (!scopeId || !projectName || !sessionId) return show('SmartRouter');
+    const prefix = projectName + ' · ';
+    if (session) return show(prefix + sessionTitle(session));
+    // 历史分页属于侧栏，收起抽屉后也要能更新标签页。换 Key、项目或对话时丢弃迟到的结果。
+    let current = true;
+    show(prefix + '新对话');
+    void cf.api.sessionSummary?.(sessionId).then(info => {
+      if (current) show(prefix + sessionTitle(info));
+    }).catch(() => { if (current) show('SmartRouter'); });
+    return () => { current = false; };
+  }, [scopeId, projectName, session, sessionId, listVersion]);
   const toggleLabel = hidden ? '展开侧栏' : '收起侧栏';
   return (
     <div className="app-root">

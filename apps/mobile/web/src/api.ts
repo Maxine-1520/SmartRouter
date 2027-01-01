@@ -344,6 +344,10 @@ export const api: ClientApi = {
     codexGoal: (sessionId) => http<CodexGoalResult>('GET', `/v1/sessions/${enc(sessionId)}/codex/goal`, undefined, 60_000),
     changeGoal: (sessionId, action, revision) => http<CodexGoalResult>('POST', `/v1/sessions/${enc(sessionId)}/codex/goal/control`, { action, revision }, 60_000),
     forkCodex: (sessionId) => http<{ sessionId: string }>('POST', `/v1/sessions/${enc(sessionId)}/codex/fork`, {}, 90_000),
+    sessionSummary: async (id) => {
+      const { summary, title } = await http<Pick<SessionSummary, 'summary' | 'title'>>('GET', '/v1/sessions/' + enc(id));
+      return { id, summary, title };
+    },
     sessionProvider: async (sessionId) => {
       const { provider } = await http<{ provider?: string }>('GET', `/v1/sessions/${encodeURIComponent(sessionId)}`);
       return provider === 'codex' || provider === 'agy' ? provider : 'claude';

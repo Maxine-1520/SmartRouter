@@ -2,6 +2,20 @@
 
 研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[工作台集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.10.0`（Android 版本号 27），网关为 `0.56.0`，VS Code 扩展为 `0.4.1`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
 
+## 浏览器、会话命名与项目置顶
+
+- 打开对话后，浏览器标签页显示 SmartRouter 图标和「项目名 · 会话名」。切换对话、项目或 Key 后标题随当前选择变化。没有打开对话时显示 SmartRouter。浏览器收到正文片段就开始显示，结束时使用完整回复。
+- 新建的空白会话先显示「新对话」。网关从有效的用户消息提取短标题，不附加项目提示词、主机说明，也不额外请求模型。压缩指令、纯代码块、单独的问候等可跳过，等下一条可用消息。只有附件时使用「图片分析」或「文件分析」。Antigravity 可继续提供自己的标题。可通过会话菜单手动重命名，手动名称优先，已有历史不批量重命名。标题会出现在侧栏、浏览器历史和通知里，请避免在消息中包含敏感信息。
+- 打开项目右侧「⋯」，选择「置顶项目」。可置顶多个项目，最近置顶的排在最前，取消后回到原有的项目顺序。VS Code 在项目树的右键菜单操作。顺序由网关按 Key 保存，同一 Key 的在线设备自动同步，重连时重新读取。操作只更新项目顺序，不关闭当前对话，也不改变项目内的会话顺序。旧网关没有置顶入口。项目转交其他 Key 后不沿用原置顶状态。
+
+**兼容会话的流式输出**
+
+原生 Codex 沿用现有增量协议。兼容模式在网关配套的 CloudCLI 1.37.7 进程中加载增量适配器，Claude 只转发主回复的正文片段，Codex CLI 0.179.0 使用同一可执行程序的 App Server 接口，继续使用原线程及历史。仅在运行环境支持 Node 加载钩子且提供方模块匹配时启用。未匹配的版本沿用原有传输，可能只返回整段。已发出的请求不会因适配器失败而自动重跑。
+
+私有执行服务使用新版网关启动时自动加载。已有共享 CloudCLI 服务需要先更新网关，等任务结束后用配套管理端执行一次「安装 CloudCLI」，让服务单元加载适配器。若先启动 CloudCLI 再首次安装网关，下次重启该 CloudCLI 服务时才会加载。仅更新网页资源无法改变上游的输出方式。
+
+[项目置顶需求设计原文](PROJECT-PINNING-DESIGN.md)记录了开发前的交互和验收标准。
+
 ## 多 Key 与退出行为
 
 Windows 桌面端打开“管理 Key”。验证并保存后会连接新 Key 并切到前台，已有连接留在后台。点其他 Key 的“连接”可让它在后台上线，点“切换”可进入它的项目列表，离线时也会尝试连接。最多同时连接三把。首次升级只恢复旧版当前 Key，此后重启会恢复所有已开启的连接。断开和删除只影响指定的 Key。手机端仍一次使用一把。
@@ -264,6 +278,7 @@ pnpm --filter @claudefans/client test:context
 pnpm --filter @claudefans/client test:artifacts
 pnpm --filter @claudefans/client test:skills
 pnpm --filter @claudefans/mobile test:workbench
+pnpm --filter @claudefans/mobile test:browser
 node apps/manager/scripts/context-smoke.cjs
 pnpm --filter @claudefans/manager test:users
 pnpm --filter @claudefans/manager test:users-ui

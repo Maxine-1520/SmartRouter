@@ -388,6 +388,7 @@ export interface ClientApi {
     /** 手机：从相册选图片（压缩后上传，带本地预览） */
     pickImages?(onUpload?: (count: number) => void): Promise<Array<Attachment & { preview?: string }>>;
     pickFolder(): Promise<string | null>;
+    sessionSummary?(sessionId: string): Promise<SessionSummary>;
     sessions(projectId: string, offset?: number): Promise<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>;
     /** provider：Claude Code（默认）、Codex 或 Antigravity，新建后不能再改 */
     createSession(projectId: string, provider?: Provider, engine?: 'native'): Promise<{ sessionId: string }>;
@@ -425,6 +426,8 @@ export interface ClientApi {
     hideToTray(): Promise<boolean>;
     /** 点击完成通知时，主进程请界面打开对应对话 */
     onOpenSession(listener: (sessionId: string) => void): () => void;
+    /** 浏览器标签页。原生窗口使用各自的标题栏。 */
+    setTabTitle?(title: string): void;
     /** 把对话标题告诉主进程，用于完成通知 */
     setTitles(list: Array<[string, string]>): void;
     writeRichClipboard(data: { text: string; html: string }): Promise<void>;
