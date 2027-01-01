@@ -1,3 +1,4 @@
+import { shortTitle } from './session-title.js';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -877,7 +878,7 @@ export class AgyRuntime {
         this.push(run, { kind: 'text', role: 'assistant', id: `${turn}-c`, content: '', compact: { phase: 'running', trigger: 'manual' } });
       }
       if (!s.title) {
-        s.title = input.display.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined;
+        s.title = shortTitle(input.display, { files, images });
       }
       s.updatedAt = Date.now();
       this.save();

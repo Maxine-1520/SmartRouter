@@ -469,6 +469,8 @@ async function test() {
   assert(firstDelta>=0 && cloud.frames.findIndex(f=>f.kind==='text' && f.role==='assistant')>firstDelta, JSON.stringify(cloud.frames.slice(-10)).slice(-1800));
   assert(modelRequests>before,JSON.stringify(cloud.frames.slice(-8)).slice(-2000));
   const path = 'sessions/'+legacy.sessionId;
+  await wait(async()=> (await api(a2,path)).summary==='SR_CLOUD_DEFAULT');
+  console.log('PASS streamed Codex delta and automatic title from visible prompt');
   await wait(async()=>JSON.stringify(await api(a2,path+'/messages')).includes('SR_LOCAL_OK'));
   await api(b,path+'/messages',undefined,404);
   const compatArtifacts = 'projects/'+pa2.projectId+'/artifacts/';
@@ -516,7 +518,9 @@ async function test() {
   assert.equal(afterRestart.projectId,pa2.projectId);
   assert.equal(afterRestart.pinned,true);
   assert.equal(afterRestart.pinRevision,pinned.pinRevision);
-  console.log('PASS project pin survives grants and service restart');
+  const named = afterRestart.sessions.find(s=>s.id===legacy.sessionId);
+  assert.equal(named.title || named.summary,'SR_CLOUD_DEFAULT');
+  console.log('PASS pin and generated title survive grants, resumed chat and service restart');
   await migratedProject(migrated,true);
   await migratedHistory(migrated,true);
   console.log('PASS migrated project folder, revision, prompt and resumed histories survive restart');

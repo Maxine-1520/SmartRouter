@@ -1,3 +1,4 @@
+import { shortTitle } from './session-title.js';
 import { codexContextError, hasCodexContext } from '../../../packages/core/src/codexContext.js';
 import { nativeModels } from './native-models.js';
 import { randomUUID } from 'node:crypto';
@@ -215,7 +216,7 @@ export class NativeCodex extends NativeHistory {
     s.access = access;
     s.approval = policy;
     run.model = trim(result.model) || model;
-    if (!s.title) s.title = display.replace(/\s+/g, ' ').trim().slice(0, 64) || '原生 Codex';
+    if (!s.title) s.title = shortTitle(display, options);
     this.save(s);
     this.emit(run, { kind: 'cf_codex_access', access, approval: policy, model: run.model, restrictReads: run.restrictReads });
     this.entry(run, { kind: 'text', role: 'user', content: display, images: options.images, files: options.files });

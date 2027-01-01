@@ -1,3 +1,4 @@
+import { shortTitle, type CloudTitles } from './session-title.js';
 import { hasCodexContext } from '../../../packages/core/src/codexContext.js';
 import { applyCloudContext, ContextViolation, requestedContext, resolveRunContext, type RunContext } from './run-context.js';
 import WebSocket from 'ws';
@@ -26,6 +27,7 @@ const INBOUND = new Set(['chat.send', 'chat.edit-send', 'chat.abort', 'chat.stop
 
 export interface ChatContext {
   cloud: CloudCli;
+  titles?: CloudTitles;
   ownership: Ownership;
   admission: Admission;
   state: GatewayState;
@@ -90,7 +92,7 @@ export class ChatHub {
   /** 正在复查的"停止后台任务"（会话 + 任务） */
   private readonly taskGuards = new Set<string>();
   /** 刚派发、还没看到第一条事件的会话 → 发起它的 Key。CloudCLI 只把新一轮推给发起它的连接，看到第一条事件后把同 Key 的其他设备接上 */
-  private readonly starting = new Map<string, string>();
+  private readonly starting = new Map<string, { keyId: string; title?: string; key?: KeyRecord }>();
 
   /** 因客户端离线等原因被取消的排队消息：等客户端回来打开这个对话时，还给它放回输入框 */
   private readonly returned = new Map<string, Frame>();
@@ -394,11 +396,12 @@ export class ChatHub {
   }
 
   /** 这条消息已派发：等它的第一条事件出现后，让同 Key 的其他设备也收到这一轮。 */
-  runDispatched(sessionId: string, keyId: string) {
-    this.starting.set(sessionId, keyId);
+  runDispatched(sessionId: string, keyId: string, title?: string) {
+    const record = { keyId, title, key: title ? this.ctx.state.byId(keyId) : undefined };
+    this.starting.set(sessionId, record);
     // 万一迟迟没有事件（发送被拒等），不要一直挂着
     setTimeout(() => {
-      if (this.starting.get(sessionId) === keyId) this.starting.delete(sessionId);
+      if (this.starting.get(sessionId) === record) this.starting.delete(sessionId);
     }, 120_000).unref?.();
   }
 
@@ -419,9 +422,17 @@ export class ChatHub {
     if (!sessionId) return;
     if (!local && (frame.kind === 'session_upserted' || frame.kind === 'complete')) this.ctx.ownership?.invalidate?.();
     const starter = this.starting.get(sessionId);
-    if (starter && typeof frame.seq === 'number' && frame.kind !== 'chat_subscribed') {
+    if (starter && (frame.kind === 'protocol_error' || frame.kind === 'error' ||
+        (frame.kind === 'complete' && (frame.aborted || frame.exitCode)))) {
       this.starting.delete(sessionId);
-      this.attachOthers(sessionId, starter, source);
+    } else if (starter && (frame.kind === 'complete' ||
+        (typeof frame.seq === 'number' && frame.kind !== 'chat_subscribed' && frame.kind !== 'session_upserted'))) {
+      this.starting.delete(sessionId);
+      this.attachOthers(sessionId, starter.keyId, source);
+      if (starter.title && starter.key && this.ctx.titles) {
+        void this.ctx.titles.set(starter.key, sessionId, starter.title, true)
+          .catch(() => this.ctx.log('自动命名暂时失败，保留原会话名'));
+      }
     }
     if (frame.kind === 'complete') {
       this.runContexts.delete(sessionId);
@@ -1068,7 +1079,7 @@ class Bridge implements TunnelPeer {
         }
         // 优先用发起者自己的连接，这样流式事件直接送达；发起者已掉线则改用同 Key 的其他连接或网关自有连接。
         const target = this.clientOpen() && this.upstream?.readyState !== WebSocket.CLOSED ? this : this.hub.liveBridge(keyId);
-        this.hub.runDispatched(sessionId, keyId);
+        this.hub.runDispatched(sessionId, keyId, current.pendingTitles?.[sessionId] === projectPath ? shortTitle(original, options) : undefined);
         // CloudCLI 的实时事件里没有用户消息：别的设备打开着这个对话时，由网关告诉它们发了什么，不必等这一轮结束
         this.hub.notifyWatchers(keyId, sessionId, { kind: 'cf_user_message', sessionId, clientMessageId, content: original, attachments }, this);
         if (clientMessageId) this.hub.lastDispatch.set(sessionId, { clientMessageId, at: Date.now() });

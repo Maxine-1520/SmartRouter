@@ -1,3 +1,4 @@
+import { CloudTitles, NEW_CHAT, shortTitle } from './session-title.js';
 import { readFileSync, unlinkSync, chmodSync, existsSync, rmdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createServer as createHttpsServer } from 'node:https';
@@ -281,6 +282,7 @@ export class Gateway {
   private readonly sessionLists: ProjectSessions;
   readonly admission: Admission;
   readonly hub: ChatHub;
+  private readonly titles: CloudTitles;
   readonly schedules: ScheduledQueue;
   readonly folders: ProjectFolders;
   readonly artifacts: Artifacts;
@@ -558,7 +560,8 @@ export class Gateway {
       sessionsDir: config.claudeSessionsDir,
       steps: config.stopSteps,
     });
-    this.hub = new ChatHub({ artifactTransfer: rollback?.artifactTransfer, cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
+    this.titles = new CloudTitles(this.state, this.cloud, this.ownership, id => this.listChanged(id));
+    this.hub = new ChatHub({ titles: this.titles, artifactTransfer: rollback?.artifactTransfer, cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
       loadNativeModels: (key) => this.loadNativeModels(key), knownModelLimit: (model, key) => this.knownModelLimit(model, key) });
     this.schedules = new ScheduledQueue(config.stateDir, this, log);
     this.folders = new ProjectFolders(this);
@@ -1047,11 +1050,13 @@ export class Gateway {
         this.listChanged(key.id);
         return json(res, 201, { sessionId: s.id, provider: 'agy', projectPath: project.path });
       }
+      const title = typeof body.initialMessage === 'string' ? shortTitle(body.initialMessage) : undefined;
       const created = await this.cloud.data<{ sessionId: string }>('POST', '/api/providers/sessions', {
         provider: body.provider === 'codex' ? 'codex' : 'claude',
         projectPath: project.path,
-        initialMessage: typeof body.initialMessage === 'string' ? body.initialMessage.slice(0, 2000) : '',
+        initialMessage: title ?? NEW_CHAT,
       });
+      if (!title) this.state.pendingTitle(key, created.sessionId, project.path);
       own.rememberSession(created.sessionId, project.path, body.provider === 'codex' ? 'codex' : 'claude');
       this.listChanged(key.id);
       return json(res, 201, created);
@@ -1250,13 +1255,13 @@ export class Gateway {
       if (method === 'PUT' && !sub) {
         const body = await readBody(req);
         await own.assertSession(key, sessionId);
-        const renamed = await this.cloud.data('PUT', `/api/providers/sessions/${sessionId}`, { summary: String(body.summary ?? '').slice(0, 200) });
-        this.listChanged(key.id);
+        const renamed = await this.titles.set(key, sessionId, String(body.summary ?? '').slice(0, 200));
         return json(res, 200, renamed);
       }
       // 只归档，不从磁盘删除对话记录。
       if (method === 'DELETE' && !sub) {
         const archived = await this.cloud.data('DELETE', `/api/providers/sessions/${sessionId}`);
+        this.state.pendingTitle(key, sessionId);
         this.listChanged(key.id, { removedSession: sessionId });
         return json(res, 200, archived);
       }

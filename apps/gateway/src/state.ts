@@ -24,6 +24,8 @@ export interface KeyRecord {
   projectPrompts?: Record<string, ProjectPrompt>;
   /** 按最近置顶排序，不改变 projects 中记录的划入次序。 */
   pinnedProjects?: string[];
+  /** Only new, as-yet unnamed CloudCLI sessions. Do not retitle imported history. */
+  pendingTitles?: Record<string, string>;
   pinRevision?: number;
   /** 显式用户映射。旧 Key 不按备注、目录或名称推断归属。 */
   userId?: string;
@@ -368,6 +370,7 @@ export class GatewayState {
           kept.delete(path);
           next.folderRevisions[path] = this.folderRevision(key.id, path) + 1;
         }
+        if (prev.pendingTitles) next.pendingTitles = Object.fromEntries(Object.entries(prev.pendingTitles).filter(([,p]) => kept.has(p)));
         if (prev.pinnedProjects) {
           next.pinnedProjects = prev.pinnedProjects.filter(p => kept.has(p));
           next.pinRevision = (prev.pinRevision ?? 0) + Number(next.pinnedProjects.length !== prev.pinnedProjects.length);
@@ -643,6 +646,7 @@ export class GatewayState {
     key.folderRevisions = { ...key.folderRevisions, [path]: this.folderRevision(id, path) + 1 };
     if (key.userId && this.user(key.userId).account) key.executionRevision = (key.executionRevision ?? 0) + 1;
     key.projects = key.projects.filter((p) => p !== path);
+    if (key.pendingTitles) key.pendingTitles = Object.fromEntries(Object.entries(key.pendingTitles).filter(([,p]) => p !== path));
     if (key.pinnedProjects?.includes(path)) {
       key.pinnedProjects = key.pinnedProjects.filter(p => p !== path);
       key.pinRevision = (key.pinRevision ?? 0) + 1;
@@ -653,6 +657,15 @@ export class GatewayState {
     this.saveKey(key, true);
     this.accessChanged?.(id);
     return { ...key };
+  }
+
+  pendingTitle(key: KeyRecord, id: string, path?: string) {
+    if (this.byDigest(key.digest) !== key || (path && !key.projects.includes(path))) return;
+    if (!path && !Object.hasOwn(key.pendingTitles ?? {}, id)) return;
+    const pendingTitles = { ...key.pendingTitles };
+    if (path) pendingTitles[id] = path;
+    else delete pendingTitles[id];
+    this.saveKey({ ...key, pendingTitles });
   }
 
   setPinned(key: KeyRecord, path: string, pinned: boolean) {

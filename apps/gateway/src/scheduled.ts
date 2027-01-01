@@ -1,3 +1,4 @@
+import { shortTitle } from './session-title.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
@@ -233,7 +234,7 @@ export class ScheduledQueue {
           const options = applyCloudContext(state, sessionOptions(key, provider, plan.options), context);
           this.save({ ...plan, status: 'sending' });
           this.ctx.stopGuard.cancel(sessionId);
-          hub.runDispatched(sessionId, keyId);
+          hub.runDispatched(sessionId, keyId, key.pendingTitles?.[sessionId] === projectPath ? shortTitle(plan.content) : undefined);
           hub.announceContext(keyId, sessionId, context);
           sent = send({ type: 'chat.send', sessionId, content, options }, true);
         },

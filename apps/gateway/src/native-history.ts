@@ -77,7 +77,7 @@ export class NativeHistory {
     return Object.values(this.sessions)
       .filter((s) => s.projectPath === projectPath && s.keyId === keyId && !s.archived)
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((s) => ({ id: s.id, provider: 'codex' as const, engine: 'native', summary: s.title ?? '原生 Codex', lastActivity: new Date(s.updatedAt).toISOString() }));
+      .map((s) => ({ id: s.id, provider: 'codex' as const, engine: 'native', summary: s.title ?? '新对话', lastActivity: new Date(s.updatedAt).toISOString() }));
   }
 
   details(s: NativeSession) {

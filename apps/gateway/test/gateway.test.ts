@@ -50,6 +50,7 @@ const claudeProjectsDir = mkdtempSync(join(tmpdir(), 'cfgw-projects-'));
 /** 每个会话当前这一轮的事件（订阅时补发） */
 const runEvents = new Map<string, Frame[]>();
 /** 新建会话时收到的类型（会话 ID → provider） */
+const sessionNames = new Map<string, string>();
 const createdProviders = new Map<string, string>();
 const noThread = new Set<string>();
 const forks: string[] = [];
@@ -114,6 +115,7 @@ function fakeCloudCli(): Promise<Server> {
       const id = 'sess-' + (sessions.size + 1).toString().padStart(4, '0');
       sessions.set(id, body.projectPath);
       createdProviders.set(id, body.provider);
+      sessionNames.set(id, body.initialMessage);
       return send(201, { success: true, data: { sessionId: id, provider: body.provider, projectPath: body.projectPath } });
     }
     const models = url.pathname.match(/^\/api\/providers\/(claude|codex)\/models$/);
@@ -189,7 +191,8 @@ function fakeCloudCli(): Promise<Server> {
         return send(200, { success: true, data: { messages: [{ kind: 'text', role: 'user', content: 'look', images }], total: 1 } });
       }
       if (m[2]) return send(200, { success: true, data: { messages: [{ kind: 'text', content: 'hello' }], total: 1 } });
-      return send(200, { success: true, data: { sessionId: m[1], project: { path } } });
+      if (req.method === 'PUT') sessionNames.set(m[1]!, body.summary);
+      return send(200, { success: true, data: { sessionId: m[1], summary: sessionNames.get(m[1]!), project: { path } } });
     }
     send(404, { error: 'unknown ' + url.pathname });
   });
@@ -532,6 +535,39 @@ describe('gateway', () => {
       expect((await api(secret, 'GET', route(skill.id))).status).toBe(403);
     } finally {
       gateway.state.update(id, { revoked: true });
+      gateway.state.remove(id);
+    }
+  });
+
+  it('names a blank session on real dispatch once, preserving a manual title even if it is 新对话', async () => {
+    const secret = newSecret();
+    const { id } = gateway.state.issue(digestOf(secret), 'titles');
+    const peer = await client(secret, true);
+    try {
+      await peer.next(f => f.kind === 'cf_hello');
+      const { projectId } = (await api(secret, 'POST', '/v1/projects', { name: 'titles' })).body.project;
+      const create = async (): Promise<string> => (await api(secret, 'POST', '/v1/sessions', { projectId })).body.sessionId;
+      let seq = 0;
+      const send = async (sessionId: string, content: string) => {
+        peer.frames.length = 0;
+        peer.ws.send(JSON.stringify({ type:'chat.send', sessionId, content, clientMessageId:'titles-' + ++seq }));
+        await peer.next(f => f.kind === 'complete' && f.sessionId === sessionId);
+      };
+      const sessionId = await create();
+      expect(sessionNames.get(sessionId)).toBe('新对话');
+      await send(sessionId, '请帮我修复浏览器标题。第二个需求');
+      await peer.next(f => f.kind === 'cf_projects_changed' && sessionNames.get(sessionId) === '修复浏览器标题');
+      expect(gateway.state.byId(id).pendingTitles?.[sessionId]).toBeUndefined();
+      await send(sessionId, '新的内容');
+      expect(sessionNames.get(sessionId)).toBe('修复浏览器标题');
+      const manual = await create();
+      expect((await api(secret, 'PUT', '/v1/sessions/' + manual, {summary:'新对话'})).status).toBe(200);
+      expect(gateway.state.byId(id).pendingTitles?.[manual]).toBeUndefined();
+      await send(manual, '不要覆盖我的手工命名');
+      expect(sessionNames.get(manual)).toBe('新对话');
+    } finally {
+      peer.ws.close();
+      gateway.state.update(id, { revoked:true });
       gateway.state.remove(id);
     }
   });
