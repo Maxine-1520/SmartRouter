@@ -9,6 +9,7 @@ import { basename, dirname, extname, join, resolve as resolvePath } from 'node:p
 import { lstat, opendir, readFile } from 'node:fs/promises';
 import { WebSocketServer } from 'ws';
 import { Admission, poolOf, type MemoryUse, type Pool } from './admission.js';
+import { TurnIndex } from './turns.js';
 import { BIG_TRANSCRIPT_BYTES, BigHistory, type HistoryPage } from './bighistory.js';
 import { systemMemory } from './memory.js';
 import { CpuTamer } from './cputame.js';
@@ -276,6 +277,7 @@ function webHeaders(host: string, type: string): Record<string, string> {
 }
 
 export class Gateway {
+  private readonly turns = new TurnIndex();
   readonly state: GatewayState;
   readonly cloud: CloudCli;
   readonly ownership: Ownership;
@@ -1188,6 +1190,34 @@ export class Gateway {
       await own.assertSession(key, sessionId);
       const sub = m[2];
       const native = this.native.get(sessionId);
+      if (method === 'GET' && sub === '/messages' && (url.searchParams.get('view') === 'turns' || url.searchParams.has('process'))) {
+        const offset = Number(url.searchParams.get('offset') ?? 0);
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset > 1e9) return fail(res,400,'INVALID_OFFSET','历史偏移量无效');
+        const scope = JSON.stringify([key.id,sessionId]);
+        const process = url.searchParams.get('process');
+        const read = async (limit: number, skip: number) => {
+          await own.assertSession(key,sessionId);
+          if (native) return this.native.history(native,limit,skip);
+          if (this.agy.has(sessionId)) return this.agy.history(sessionId,limit,skip);
+          const result = await this.cloudPage(sessionId,limit,skip,() => this.cloud.data<HistoryPage>('GET',
+            '/api/providers/sessions/'+sessionId+'/messages?limit='+limit+'&offset='+skip));
+          if (!result) throw new NotFound('历史');
+          return result;
+        };
+        const data = process != null ? await this.turns.detail(scope,read,process,offset) :
+          await this.turns.page(scope,read,offset,this.admission.isActive(sessionId) || this.native.isRunning(sessionId) || this.agy.isRunning(sessionId));
+        const image: ImageRef = (type, base64) => {
+          const digest = imageDigest(base64);
+          const upload = this.uploads.findImage(digest, key.id);
+          if (upload) return upload;
+          const path = this.historyImages.stash(key.id, type, base64, digest);
+          return path ? { path } : undefined;
+        };
+        const page = slimHistory(data,native || this.agy.has(sessionId) ? undefined : image);
+        const result = native || this.agy.has(sessionId) || process ? page : await this.codexContext(sessionId,capContextWindow(page,this.compactWindow()));
+        await own.assertSession(key,sessionId);
+        return json(res,200,result);
+      }
       if (native) {
         if (method === 'GET' && sub === '/messages') {
           const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
