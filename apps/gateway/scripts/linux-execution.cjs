@@ -542,6 +542,21 @@ async function test() {
     probe.ws.close();
     console.log(engine,'Codex auto-compact',inputTokens,'requests',modelRequests-prior);
     assert.equal(modelRequests-prior,inputTokens===65000 ? 2 : 3);
+    if (inputTokens===65000) {
+      const route = 'sessions/'+sessionId+'/tasks', id = crypto.randomUUID();
+      const beforeTask = modelRequests;
+      await api(a2,route,{event:'start',id,mode:'success',source:'server'});
+      const result = {event:'end',id,source:'server',exitCode:0};
+      await api(a2,route,result);
+      await api(a2,route,result);
+      await wait(async()=> {
+        const tasks = (await api(a2,route)).tasks;
+        if (tasks[0]?.follow==='unknown') throw Error(engine+' failed to resume '+JSON.stringify((await api(a2,'sessions/'+sessionId+'/messages')).messages.slice(-2)).slice(-600));
+        return tasks[0]?.follow==='answered';
+      },30);
+      assert.equal(modelRequests-beforeTask,1);
+      console.log('PASS '+engine+' managed command single follow-up without a client');
+    }
   }
   await admin({op:'context.update',policy:{...policy,revision:both.revision}});
   await Promise.all([ready(A),ready(B)]);

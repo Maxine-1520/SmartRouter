@@ -92,7 +92,7 @@ export class NativeCodex extends NativeHistory {
   }
 
   private entry(run: Run, value: Frame) {
-    const frame = { id: randomUUID(), timestamp: new Date().toISOString(), ...value };
+    const frame = { id: randomUUID(), turnId: run.turnId, timestamp: new Date().toISOString(), ...value };
     this.record(run.session, frame);
     this.emit(run, frame);
   }
@@ -216,6 +216,7 @@ export class NativeCodex extends NativeHistory {
     s.access = access;
     s.approval = policy;
     run.model = trim(result.model) || model;
+    s.model = run.model;
     if (!s.title) s.title = shortTitle(display, options);
     this.save(s);
     this.emit(run, { kind: 'cf_codex_access', access, approval: policy, model: run.model, restrictReads: run.restrictReads });
@@ -346,7 +347,7 @@ export class NativeCodex extends NativeHistory {
       const done = method === 'item/completed';
       if (item.type === 'agentMessage' || item.type === 'plan' || item.type === 'exitedReviewMode') {
         const text = trim(item.type === 'exitedReviewMode' ? item.review : item.text, 256_000);
-        if (done && text) this.entry(run, { id: item.id, kind: 'text', role: 'assistant', model: run.model, content: text });
+        if (done && text) this.entry(run, { id: item.id, kind: 'text', role: 'assistant', model: run.model, content: text, phase: item.type === 'plan' || item.phase === 'commentary' ? 'progress' : item.phase === 'final_answer' ? 'final' : undefined });
       } else if (item.type === 'contextCompaction' && done) {
         run.compacted = true;
         this.entry(run, { id: item.id, kind: 'text', role: 'assistant', content: '', compact: { phase: 'done', trigger: run.compact ? 'manual' : 'auto' } });

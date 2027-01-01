@@ -19,6 +19,11 @@ function reply(req, res, test) {
     if (path !== '/v1/messages') { res.writeHead(404); return res.end('{}'); }
     const body = JSON.parse(raw);
     const main = body.model === model && raw.includes('SR_CLAUDE_');
+    const background = main && body.stream && raw.includes('SR_CLAUDE_BACKGROUND') && test.job;
+    if (background) test.job = false;
+    // Keep the mocked child request pending until the main turn returns.
+    if (!background && body.stream && raw.includes('SR_CHILD_FIXTURE') && !raw.includes('SR_CLAUDE_BACKGROUND'))
+      await new Promise(done=>setTimeout(done,2500));
     const tool = main && body.stream && test.read && raw.includes(test.read);
     const count = tool ? 112000 : 600;
     if (main) test.requests++;
@@ -35,7 +40,16 @@ function reply(req, res, test) {
     res.writeHead(200,{'content-type':'text/event-stream'});
     const send = (type, fields) => res.write('event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n');
     send('message_start',{message});
-    if (tool) {
+    if (background) {
+      const agent = background === 'agent';
+      const name = body.tools.find(t => (agent ? /^(agent|task)$/i : /^bash$/i).test(t.name))?.name;
+      assert(name);
+      const input = agent
+        ? {prompt:'Reply with SR_CHILD_FIXTURE',description:'Offline child fixture',subagent_type:'general-purpose',run_in_background:true}
+        : {command:'sleep 4 && echo SR_JOB_DONE',description:'Offline completion test',run_in_background:true};
+      send('content_block_start',{index:0,content_block:{type:'tool_use',name,id:'toolu_sr_bg',input:{}}});
+      send('content_block_delta',{index:0,delta:{type:'input_json_delta',partial_json:JSON.stringify(input)}});
+    } else if (tool) {
       const name = body.tools.find(t => /^read$/i.test(t.name))?.name;
       assert(name);
       send('content_block_start',{index:0,content_block:{type:'tool_use',name,id:'toolu_sr',input:{}}});
@@ -49,7 +63,7 @@ function reply(req, res, test) {
       }
     }
     send('content_block_stop',{index:0});
-    send('message_delta',{delta:{stop_reason:tool?'tool_use':'end_turn',stop_sequence:null},
+    send('message_delta',{delta:{stop_reason:tool||background?'tool_use':'end_turn',stop_sequence:null},
       usage:tool?{input_tokens:count,output_tokens:29}:{output_tokens:6}});
     send('message_stop',{});
     res.end();
@@ -119,6 +133,26 @@ module.exports = async function verifyClaude({a1,a2,pa,pa2,api,admin,ready,conne
       assert.equal(test.read,null);
       assert(test.content);
       assert(JSON.stringify(await api(key,'sessions/'+sessionId+'/messages')).includes('SR_CLAUDE_OK'));
+    }
+    for (const kind of ['bash','agent']) {
+      const job = await api(a1,'sessions',{projectId:pa.projectId,provider:'claude'});
+      const watcher = await connect(a1,true);
+      test.job = kind;
+      watcher.run(job.sessionId,{model,contextRevision:revision,permissionMode:'bypassPermissions'},'SR_CLAUDE_BACKGROUND');
+      await watcher.next(f=>f.kind==='complete');
+      const start = await watcher.next(f=>f.kind==='task_status' && f.event==='started');
+      watcher.ws.close();
+      await wait(async()=>{
+        const data = await api(a1,'sessions/'+job.sessionId+'/tasks');
+        return data.tasks.some(x=>x.id===start.taskId && x.status==='completed' && x.follow==='answered');
+      },40);
+      const page = await api(a1,'sessions/'+job.sessionId+'/messages?view=turns');
+      assert(page.turnOffset>0 && JSON.stringify(page.messages).includes('SR_CLAUDE_OK'));
+      const folded = page.messages.find(x=>x.kind==='process');
+      assert(folded?.processId);
+      const detail = await api(a1,'sessions/'+job.sessionId+'/messages?offset=0&process='+folded.processId);
+      assert(detail.messages.some(x=>x.kind==='tool_use'));
+      console.log('PASS Claude background '+kind+' after disconnect, automatic reply and focus history');
     }
     await admin({op:'context.update',policy:{...original,revision}});
     await ready(a1.userId);

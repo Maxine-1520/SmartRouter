@@ -26,6 +26,7 @@ const GUIDANCE_VERSION = 'g5';
 const INBOUND = new Set(['chat.send', 'chat.edit-send', 'chat.abort', 'chat.stop-task', 'chat.subscribe', 'chat.unsubscribe', 'chat.permission-response', 'cf.host.register', 'cf.stopAll', 'cf.interject', 'cf.sendNow']);
 
 export interface ChatContext {
+  tasks?: import('./tasks.js').Tasks;
   cloud: CloudCli;
   titles?: CloudTitles;
   ownership: Ownership;
@@ -224,6 +225,7 @@ export class ChatHub {
 
   /** 停止这把 Key 的全部任务：取消排队中的消息和未送达的插话，停止运行中的任务并复查确认。返回涉及的任务数。 */
   stopKey(keyId: string, reason = '停止全部任务'): number {
+    this.ctx.tasks?.cancel(keyId);
     const canceled = this.ctx.admission.cancelQueuedOf(keyId);
     for (const job of canceled) this.giveBack(job, reason);
     const running = this.ctx.admission.activeOf(keyId);
@@ -420,6 +422,7 @@ export class ChatHub {
   observe(frame: Frame, source?: Bridge, local = false) {
     const sessionId = typeof frame.sessionId === 'string' ? frame.sessionId : null;
     if (!sessionId) return;
+    this.ctx.tasks?.observe(frame);
     if (!local && (frame.kind === 'session_upserted' || frame.kind === 'complete')) this.ctx.ownership?.invalidate?.();
     const starter = this.starting.get(sessionId);
     if (starter && (frame.kind === 'protocol_error' || frame.kind === 'error' ||
@@ -758,6 +761,8 @@ class Bridge implements TunnelPeer {
         seen.add(id);
         this.detached.delete(id);
         this.subscribed.add(id);
+        const tasks = ctx.tasks?.view(this.key,id);
+        if (tasks?.length) this.send({kind:'cf_tasks',sessionId:id,tasks});
         this.send(this.hub.queueState(this.key.id, id));
         const context = this.hub.runContext(this.key.id, id);
         if (context) this.send(this.hub.contextFrame(id, context));
@@ -798,6 +803,7 @@ class Bridge implements TunnelPeer {
     }
 
     if (type === 'chat.abort') {
+      ctx.tasks?.cancel(this.key.id,sessionId);
       // 还在排队的消息直接取消，不必打扰 CloudCLI。
       // 内容还给点取消的这台设备放回输入框，别的设备只去掉那条消息
       const queued = ctx.admission.cancelQueued(sessionId, this.key.id);

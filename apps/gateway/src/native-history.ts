@@ -11,6 +11,7 @@ export interface NativeSession {
   projectPath: string;
   keyId: string;
   threadId?: string;
+  model?: string;
   title?: string;
   createdAt: number;
   updatedAt: number;
@@ -65,6 +66,7 @@ export class NativeHistory {
     const session: NativeSession = { id, keyId, projectPath, createdAt: Date.now(), updatedAt: Date.now() };
     if (fork) {
       session.threadId = fork.threadId;
+      session.model = fork.source.model;
       session.title = ('分支 · ' + (fork.source.title || 'Codex')).slice(0, 200);
       if (existsSync(this.path(fork.source.id))) copyFileSync(this.path(fork.source.id), this.path(id));
     }

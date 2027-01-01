@@ -2,6 +2,9 @@
  * 端到端：假 CloudCLI（HTTP + /ws）+ 真网关（自签证书）+ ws 客户端。
  * 验证 Key 鉴权、按 Key 隔离项目/会话、聊天转发过滤、排队与断线后补发。
  */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { Tasks } from '../src/tasks.js';
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer, type Server } from 'node:http';
@@ -50,6 +53,7 @@ const claudeProjectsDir = mkdtempSync(join(tmpdir(), 'cfgw-projects-'));
 /** 每个会话当前这一轮的事件（订阅时补发） */
 const runEvents = new Map<string, Frame[]>();
 /** 新建会话时收到的类型（会话 ID → provider） */
+const resumes: Frame[] = [];
 const sessionNames = new Map<string, string>();
 const createdProviders = new Map<string, string>();
 const noThread = new Set<string>();
@@ -207,6 +211,7 @@ function fakeCloudCli(): Promise<Server> {
         return ws.send(JSON.stringify({ kind: 'protocol_error', code: 'RUN_IN_PROGRESS', error: 'busy', sessionId: sid }));
       }
       if (f.type === 'chat.send') {
+        if (String(f.content).startsWith('后台命令 ')) resumes.push(f);
         if (String(f.content).startsWith('定时回连')) receivedSchedule.set(sid, f);
         running.add(sid);
         // 和真实 CloudCLI 一样：新一轮的事件只推给发起它的连接，并记下来供订阅时补发
@@ -571,6 +576,90 @@ describe('gateway', () => {
       gateway.state.remove(id);
     }
   });
+
+  it('persists managed results, handles task notifications without double dispatch and enforces key ownership', async () => {
+    const secret = newSecret();
+    gateway.state.issue(digestOf(secret),'tasks');
+    const key = gateway.state.byDigest(digestOf(secret))!;
+    const project = (await api(secret,'POST','/v1/projects',{name:'managed'})).body.project;
+    const sid = (await api(secret,'POST','/v1/sessions',{projectId:project.projectId})).body.sessionId;
+    const path = '/v1/sessions/'+sid+'/tasks';
+    const id = '11223344-1234-1234-1234-0123456789ab';
+    const registration = {source:'host',id,event:'start',mode:'analyze',description:'测试命令'};
+    const start = resumes.length;
+    try {
+      expect((await api(secretB,'POST',path,registration)).status).toBe(404);
+      expect((await api(secret,'POST',path,registration)).status).toBe(200);
+      const end = {source:'host',id,event:'end',exitCode:7};
+      running.add(sid);
+      await Promise.all([api(secret,'POST',path,end),api(secret,'POST',path,end)]);
+      gateway.tasks.tick();
+      await new Promise(r=>setTimeout(r,80));
+      expect(resumes.length).toBe(start);
+      running.delete(sid);
+      gateway.tasks.tick();
+      await vi.waitFor(()=>expect(gateway.tasks.view(key,sid)[0]).toMatchObject({status:'failed',exitCode:7,follow:'answered'}));
+      await api(secret,'POST',path,end);
+      gateway.tasks.tick();
+      expect(resumes.length).toBe(start+1);
+      expect(resumes.at(-1)?.sessionId).toBe(sid);
+      const restored = new Tasks(gateway,gateway.config.stateDir);
+      expect(restored.view(key,sid)[0]?.follow).toBe('answered');
+      restored.close();
+      const task = {sessionId:sid,kind:'task_status',taskId:'agent1'};
+      gateway.hub.observe({...task,event:'started',description:'后台构建'});
+      gateway.hub.observe({...task,event:'notification',status:'completed'});
+      gateway.hub.observe({sessionId:sid,kind:'cf_background_complete',taskIds:['agent1']});
+      gateway.hub.observe({...task,event:'notification',status:'completed'});
+      await vi.waitFor(()=>expect(gateway.tasks.view(key,sid)[0]).toMatchObject({status:'completed',follow:'answered',source:'cloud'}));
+      expect(resumes.length).toBe(start+1);
+      const cancelled = {...registration,id:'a'+id.slice(1)};
+      await api(secret,'POST',path,cancelled);
+      gateway.tasks.cancel(key.id,sid);
+      await api(secret,'POST',path,{...end,id:cancelled.id});
+      expect(gateway.tasks.view(key,sid)[0]?.follow).toBe('cancelled');
+      expect((await api(secretB,'GET',path)).status).toBe(404);
+      gateway.state.unassignProject(key.id,project.path);
+      expect(gateway.tasks.view(key,sid)).toEqual([]);
+    } finally {
+      running.delete(sid);
+      gateway.state.update(key.id,{revoked:true});
+      gateway.state.remove(key.id);
+    }
+  });
+
+  it('executes the portable task reporter offline against the isolated gateway without exposing its ticket to the command', async()=>{
+    const secret = newSecret();
+    gateway.state.issue(digestOf(secret),'reporter');
+    const key = gateway.state.byDigest(digestOf(secret))!;
+    const project = (await api(secret,'POST','/v1/projects',{name:'report'})).body.project;
+    const sid = (await api(secret,'POST','/v1/sessions',{projectId:project.projectId})).body.sessionId;
+    const cwd = mkdtempSync(join(tmpdir(),'sr-task-'));
+    try {
+      const script = fileURLToPath(new URL('../../../tools/smartrouter-task.mjs',import.meta.url));
+      const env = {...process.env,SMARTROUTER_TICKET:'cf2.'+Buffer.from(JSON.stringify({u:base,k:secret})).toString('base64url')};
+      await promisify(execFile)(process.execPath,[script,sid,'--foreground','--',process.execPath,'-e',
+        "console.log(process.env.SMARTROUTER_TICKET || 'clean')"],{cwd,env});
+      const receipt = gateway.tasks.view(key,sid)[0]!;
+      expect(receipt).toMatchObject({status:'completed',exitCode:0,follow:'none'});
+      const dir = join(cwd,'.smartrouter-tasks');
+      expect(readFileSync(join(dir,receipt.id+'.log'),'utf8').trim()).toBe('clean');
+      expect(readFileSync(join(dir,receipt.id+'.json'),'utf8')).not.toContain(secret);
+      await promisify(execFile)(process.execPath,[script,'--retry',receipt.id],{cwd,env});
+      expect(gateway.tasks.view(key,sid)).toHaveLength(1);
+      // 缺省模式会先退出启动器，独立进程在原目录写下结果并补报。
+      await promisify(execFile)(process.execPath,[script,sid,'notify','--',process.execPath,'-e',
+        "setTimeout(()=>process.exit(7),200)"],{cwd,env});
+      await vi.waitFor(()=>expect(gateway.tasks.view(key,sid)[0]).toMatchObject({
+        status:'failed',exitCode:7,follow:'none'
+      }), {timeout:5000});
+      expect(gateway.tasks.view(key,sid)).toHaveLength(2);
+    } finally {
+      gateway.state.update(key.id,{revoked:true});
+      gateway.state.remove(key.id);
+      rmSync(cwd,{recursive:true,force:true});
+    }
+  },15000);
 
   it('pins across desktop, browser and editor without mutating project ownership', async () => {
     const secret = newSecret();

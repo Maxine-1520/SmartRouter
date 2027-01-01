@@ -29,3 +29,6 @@ apps/gateway/src/webassets.generated.ts
 # AI 编程助手的本地说明
 /AGENT.md
 /AGENTS.md
+
+# SmartRouter managed command receipts and local logs
+.smartrouter-tasks/

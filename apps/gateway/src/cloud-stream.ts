@@ -151,6 +151,17 @@ export function enableCloudStreams(entry: string) {
       const hash = createHash('sha256').update(source).digest('hex');
       if (url === claude && hash === claudeHash) {
         return { ...result, source: source.replace('const sdkOptions = {};', 'const sdkOptions = {includePartialMessages:true};')
+          .replace('for await (const rawMessage of queryInstance) {', `
+            const srReports = new Set();
+            for await (const rawMessage of queryInstance) {
+              if (rawMessage.type === 'system' && rawMessage.subtype === 'task_notification' &&
+                !rawMessage.parent_tool_use_id && rawMessage.status !== 'stopped' && rawMessage.task_id)
+                srReports.add(rawMessage.task_id);
+              if (rawMessage.type === 'result' && srReports.size) {
+                ws.send({kind:'cf_background_complete',sessionId:capturedSessionId || sessionId,
+                  taskIds:[...srReports],failed:!!rawMessage.is_error});
+                srReports.clear();
+              }`)
           .replace('const transformedMessage = transformMessage(message);', `
             if (message.type === 'stream_event') {
               const e = message.event;

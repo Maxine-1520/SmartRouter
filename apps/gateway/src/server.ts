@@ -9,6 +9,7 @@ import { basename, dirname, extname, join, resolve as resolvePath } from 'node:p
 import { lstat, opendir, readFile } from 'node:fs/promises';
 import { WebSocketServer } from 'ws';
 import { Admission, poolOf, type MemoryUse, type Pool } from './admission.js';
+import { Tasks } from './tasks.js';
 import { TurnIndex } from './turns.js';
 import { BIG_TRANSCRIPT_BYTES, BigHistory, type HistoryPage } from './bighistory.js';
 import { systemMemory } from './memory.js';
@@ -286,6 +287,7 @@ export class Gateway {
   readonly hub: ChatHub;
   private readonly titles: CloudTitles;
   readonly schedules: ScheduledQueue;
+  readonly tasks: Tasks;
   readonly folders: ProjectFolders;
   readonly artifacts: Artifacts;
   readonly hostSsh: HostSsh;
@@ -563,7 +565,8 @@ export class Gateway {
       steps: config.stopSteps,
     });
     this.titles = new CloudTitles(this.state, this.cloud, this.ownership, id => this.listChanged(id));
-    this.hub = new ChatHub({ titles: this.titles, artifactTransfer: rollback?.artifactTransfer, cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
+    this.tasks = new Tasks(this,config.stateDir);
+    this.hub = new ChatHub({ tasks:this.tasks, titles: this.titles, artifactTransfer: rollback?.artifactTransfer, cloud: this.cloud, ownership: this.ownership, admission: this.admission, state: this.state, hostSsh: this.hostSsh, tunnels: this.tunnels, uploads: this.uploads, log, offlineStopMs: config.offlineStopMs, interjections: this.interjections, stopGuard: this.stopGuard, busy: (sessionId) => this.busy(sessionId), quota: () => this.quota.peek(), taskStopSteps: config.taskStopSteps, agy: this.agy, native: this.native, isForking: (id) => this.codexSessions.isForking(id), isChanging: (id) => this.codexSessions.isChanging(id), isBinding: (path) => this.folders.isChanging(path),
       loadNativeModels: (key) => this.loadNativeModels(key), knownModelLimit: (model, key) => this.knownModelLimit(model, key) });
     this.schedules = new ScheduledQueue(config.stateDir, this, log);
     this.folders = new ProjectFolders(this);
@@ -668,6 +671,7 @@ export class Gateway {
     if (this.config.executionOnly) return;
     try {
       const running = await this.cloud.data<{ sessions: Array<{ sessionId: string; provider?: string; background?: boolean }> }>('GET', '/api/providers/sessions/running');
+      this.tasks.reconcile(new Set(running.sessions.map(x=>x.sessionId)));
       this.backgroundSessions = new Set(running.sessions.filter((s) => s.background === true).map((s) => s.sessionId));
       const owners = new Map<string, { keyId: string; provider: Pool }>();
       for (const s of running.sessions) {
@@ -1072,6 +1076,12 @@ export class Gateway {
       own.rememberSession(created.sessionId, project.path, body.provider === 'codex' ? 'codex' : 'claude');
       this.listChanged(key.id);
       return json(res, 201, created);
+    }
+    if ((m = path.match(/^\/v1\/sessions\/([\w-]+)\/tasks$/))) {
+      const id = m[1]!;
+      await own.assertSession(key,id);
+      if (method === 'GET') return json(res,200,{tasks:this.tasks.view(key,id)});
+      if (method === 'POST') return json(res,200,await this.tasks.report(key,id,await readBody(req,2048)));
     }
     if (method === 'GET' && path === '/v1/running') {
       // 这把 Key 正在运行的对话，以及这一轮结束后仍在运行的后台任务（后台命令、子代理、工作流）
@@ -1628,6 +1638,7 @@ export class Gateway {
     const tamer = this.execution ? undefined : new CpuTamer(log);
     this.reconcileTimer = setInterval(() => {
       this.admission.recheck();
+      try { this.tasks.tick(); } catch { log('后台任务核对失败'); }
       tamer?.check();
       void this.reconcile();
     }, 4_000);
@@ -1798,6 +1809,7 @@ export class Gateway {
     clearInterval(this.sweepTimer);
     clearInterval(this.renewTimer);
     this.artifacts.close();
+    this.tasks.close();
     this.schedules.stop();
     this.hub.closeAll();
     this.tunnels.closeAll();
