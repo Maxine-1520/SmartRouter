@@ -58,6 +58,8 @@ function message(item: ChatItem) {
     const body = item.type === 'thinking' ? item.text : [JSON.stringify(item.input, null, 2), item.result?.content].filter(Boolean).join('\n');
     details.append(make('pre', body.slice(0, 20000)));
     node.append(details);
+  } else if (item.type === 'process') {
+    node.textContent = '执行过程 · ' + item.count + ' 条';
   } else if (item.type === 'compact') {
     node.textContent = '上下文压缩 · ' + ({ running: '进行中', done: '已完成', failed: '未完成' })[item.phase];
   } else if (item.type === 'notice') {

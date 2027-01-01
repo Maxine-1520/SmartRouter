@@ -104,7 +104,7 @@ export function BackgroundBar({ tasks, online, onStop }: { tasks: BackgroundTask
   return (
     <div className="background-bar">
       <div className="background-head">
-        <ClockCircleOutlined /> 后台还有 {tasks.length} 个任务在运行，完成后会接着回复；现在发的消息会作为插话送达
+        <ClockCircleOutlined /> 后台还有 {tasks.length} 个任务在运行，结束后可查看任务状态，当前消息将作为插话送达
         <span style={{ flex: 1 }} />
         {tasks.length > 1 && (
           <Button size="small" type="text" danger icon={<StopOutlined />} disabled={!online} onClick={() => onStop()}>全部停止</Button>

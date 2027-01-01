@@ -559,3 +559,11 @@ body {
 .session-inbox button > i.pending { background:#d59435; }
 .session-inbox small, .session-inbox span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .session-inbox small { max-width:36%; color:var(--sb-text-3); flex:none; }
+
+.current-question { display:block; flex:none; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left; padding:6px 16px; border:0; color:var(--text-2); background:var(--hover); cursor:pointer; }
+.tool-group-body { overflow:auto; max-height:55vh; overscroll-behavior:contain; }
+
+.task-results { margin:8px 0; padding:10px 12px; border-radius:10px; background:var(--hover); font-size:13px; color:var(--text-2); overflow-wrap:anywhere; }
+.task-results summary { cursor:pointer; }
+.task-results article { border-top:1px solid var(--border); padding:8px 0; }
+.task-results small { color:var(--text-3); }

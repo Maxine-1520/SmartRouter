@@ -146,6 +146,8 @@ export interface Project {
 }
 
 export interface HistoryPage {
+  turnOffset?: number;
+  processId?: string;
   messages: Frame[];
   total: number;
   hasMore: boolean;
@@ -391,6 +393,7 @@ export interface ClientApi {
     /** 手机：从相册选图片（压缩后上传，带本地预览） */
     pickImages?(onUpload?: (count: number) => void): Promise<Array<Attachment & { preview?: string }>>;
     pickFolder(): Promise<string | null>;
+    cancelTaskReply?(sid:string,id:string,source:string,keyId:string,origin?:string):Promise<unknown>;
     sessionSummary?(sessionId: string): Promise<SessionSummary>;
     sessions(projectId: string, offset?: number): Promise<{ sessions: SessionSummary[]; hasMore?: boolean; total?: number }>;
     /** provider：Claude Code（默认）、Codex 或 Antigravity，新建后不能再改 */
@@ -403,7 +406,7 @@ export interface ClientApi {
     /** 这段对话的类型（列表里没有这段对话时用） */
     sessionProvider(sessionId: string): Promise<Provider>;
     /** 分页读取：offset=0 是最新的 limit 条，offset 越大越早 */
-    history(sessionId: string, page?: { limit?: number; offset?: number }): Promise<HistoryPage>;
+    history(sessionId: string, page?: { limit?: number; offset?: number; turns?: boolean; process?: string }): Promise<HistoryPage>;
     renameSession(sessionId: string, summary: string): Promise<void>;
     archiveSession(sessionId: string): Promise<void>;
     context(engine: ContextEngine, model?: string): Promise<EffectiveContext>;

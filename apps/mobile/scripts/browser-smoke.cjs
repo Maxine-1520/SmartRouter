@@ -30,7 +30,7 @@ if (!process.versions.electron) {
       {projectId:'b',projectOrder:0,displayName:'第二项',sessions:[]}];
     const messages = [{id:'first',kind:'text',role:'assistant',content:'历史正文'}];
     let pins = {pinRevision:0,pinnedProjectIds:[]};
-    let lists = 0, pinnedAt;
+    let lists = 0, pinnedAt, details = 0;
     const server = https.createServer({cert:fixture('cert.pem'),key:fixture('key.pem')}, async (req,res) => {
       const url = new URL(req.url, 'https://127.0.0.1').pathname;
       if (!url.startsWith('/v1/')) {
@@ -64,6 +64,17 @@ if (!process.versions.electron) {
         pinnedAt = Date.now();
         broadcast({kind:'cf_projects_changed',...pins});
         return ok(pins);
+      }
+      if (url.endsWith('/messages') && req.url.includes('view=turns')) {
+        return ok({turnOffset:1002,total:1002,hasMore:false,messages:[
+          {role:'user',kind:'text',id:'firstQ',content:'千条测试提问'},
+          {id:'process-1',kind:'process',count:1000,processId:'t1'},
+          {role:'assistant',kind:'text',id:'finalA',content:'千条测试结果'}]});
+      }
+      if (url.endsWith('/messages') && req.url.includes('process=t1')) {
+        details++;
+        return ok({processId:'t1',total:1,hasMore:false,messages:[
+          {role:'assistant',kind:'text',id:'p1',content:'按需过程正文'}]});
       }
       if (url.endsWith('/messages')) return ok({messages,total:messages.length,hasMore:false});
       if (url.endsWith('/'+sessionId)) return ok({...title,sessionId});
@@ -186,7 +197,24 @@ if (!process.versions.electron) {
     broadcast({kind:'cf_projects_changed'});
     await a.until("document.title==='实验室 · 自动生成标题'");
     await a.until("document.body.innerText.split('首段正文接着输出').length===2");
-    assert.equal(await a.run(first),'实验室');
+    assert.equal(await a.run(first),'第二项');
+    await a.until("document.querySelector('.session-inbox')?.innerText.includes('待阅读')");
+    await a.click('.sidebar-head [aria-label="收起侧栏"]');
+    broadcast({kind:'cf_tasks',sessionId,tasks:[{id:'task-test',source:'cloud',description:'测试后台任务',started:Date.now(),status:'completed',follow:'answered'}]});
+    await a.until("document.querySelector('.task-results')?.innerText.includes('已回复')");
+    await a.click('[aria-label="专注模式"]');
+    await a.until("document.body.innerText.includes('千条测试提问') && document.body.innerText.includes('千条测试结果')");
+    assert.equal(details,0);
+    await a.click('.tool-group summary');
+    await a.until("document.body.innerText.includes('按需过程正文')");
+    await a.click('.tool-group summary');
+    await a.until("!document.body.innerText.includes('按需过程正文')");
+    await a.click('.tool-group summary');
+    await a.until("document.body.innerText.includes('按需过程正文')");
+    assert.equal(details,1);
+    await a.click('[aria-label="专注模式"]');
+    await a.until("document.body.innerText.includes('首段正文接着输出')");
+    console.log('PASS focused history, lazy expansion, cache and restore');
     projects[0].displayName = '新项目名';
     title.summary = '手动改名';
     broadcast({kind:'cf_projects_changed'});

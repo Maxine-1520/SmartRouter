@@ -423,6 +423,11 @@ async function start() {
     const { summary, title, provider } = await requireClient().http<SessionSummary>('GET','/v1/sessions/'+enc(id));
     return {id,summary,title,provider};
   });
+  handle('api:cancelTaskReply', (sid:string, id:string, source:string, keyId:string, origin?:string) => {
+    const c = requireClient();
+    if (c.ticket.id !== keyId || c.ticket.origin !== origin || c.state().status !== 'connected') throw new Error('连接已切换');
+    return c.http('POST','/v1/sessions/'+enc(sid)+'/tasks',{id,source,event:'cancel'});
+  });
   handle('api:sessionProvider', async (sessionId: string): Promise<Provider> => {
     const { provider } = await requireClient().http<{ provider?: string }>('GET', `/v1/sessions/${encodeURIComponent(sessionId)}`);
     return provider === 'codex' || provider === 'agy' ? provider : 'claude';
@@ -436,10 +441,10 @@ async function start() {
       throw error;
     }
   });
-  handle('api:history', (sessionId: string, page?: { limit?: number; offset?: number }) => {
+  handle('api:history', (sessionId: string, page?: { limit?: number; offset?: number; turns?: boolean; process?: string }) => {
     const limit = Math.min(500, Math.max(1, Math.floor(Number(page?.limit) || 150)));
     const offset = Math.max(0, Math.floor(Number(page?.offset) || 0));
-    return requireClient().http<HistoryPage>('GET', `/v1/sessions/${enc(sessionId)}/messages?limit=${limit}&offset=${offset}`, undefined, 60_000).catch(error => {
+    return requireClient().http<HistoryPage>('GET', `/v1/sessions/${enc(sessionId)}/messages?limit=${limit}&offset=${offset}${page?.turns ? '&view=turns' : page?.process ? '&process=' + enc(page.process) : ''}`, undefined, 60_000).catch(error => {
       // Electron 的 invoke 不保留 Error 自定义字段。只为不可访问的会话传递稳定标记。
       if (error instanceof GatewayHttpError && [401, 403, 404].includes(error.status)) throw new Error('SESSION_ACCESS_REVOKED');
       throw error;

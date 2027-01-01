@@ -528,3 +528,22 @@ it('groups pending confirmations, tracks only delivered replies and drops revoke
   cache.authorize(new Set(['p']));
   expect(cache.inbox.snapshot()).toEqual([]);
 });
+
+it.each([true,false])('专注模式按网关的原始偏移量翻页，并兼容旧版本（轮次支持 %s）', async supported => {
+  const {cache,api} = fixture();
+  const a = cache.get('p','A');
+  a.setFocus(true);
+  const latest:HistoryPage = {
+    messages:[{kind:'text',role:'user',id:'q',content:'提问'},
+      ...(supported ? [{kind:'process',processId:'proc',id:'folded',count:1000}] : []),text('final')],
+    total:1003,hasMore:true,...(supported ? {turnOffset:1002} : {})
+  };
+  api.history.mockResolvedValueOnce(latest).mockResolvedValueOnce(page(text('older')));
+  await a.reload();
+  await a.older(()=>{},true);
+  expect(api.history).toHaveBeenLastCalledWith('A',{turns:true,limit:80,offset:supported?1002:2});
+  expect(a.snapshot().chat.items.map(i=>i.id)).toEqual(supported?['older','q','folded','final']:['older','q','final']);
+  a.setFocus(false);
+  await a.reload();
+  expect(api.history).toHaveBeenLastCalledWith('A',{limit:80,offset:0});
+});

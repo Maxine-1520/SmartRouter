@@ -5,6 +5,7 @@ export type UserAttachment = { name: string; kind: 'image' | 'file'; preview?: s
 
 /** 界面上的一条消息。历史记录与实时事件都归一到这几种。 */
 export type ChatItem =
+  | { type: 'process'; id: string; processId: string; count: number; hasErrors: boolean }
   | {
       type: 'user';
       id: string;
@@ -16,7 +17,7 @@ export type ChatItem =
       interject?: boolean;
       at?: number;
     }
-  | { type: 'assistant'; id: string; text: string; model?: string; at?: number }
+  | { type: 'assistant'; phase?: 'progress' | 'final'; id: string; text: string; model?: string; at?: number }
   | { type: 'thinking'; id: string; text: string }
   | { type: 'tool'; id: string; toolId?: string; name: string; input: unknown; result?: { content: string; isError: boolean } }
   | { type: 'notice'; id: string; text: string; level: 'info' | 'error' }
@@ -59,7 +60,15 @@ export function queueText(state: Pick<ChatState, 'queuePosition' | 'queue'>): st
   return `服务器 ${name} 已满（${q.active}/${q.max}），排队第 ${n} 位，轮到后自动开始`;
 }
 
+export interface TaskRecord {
+  id:string; source:'cloud'|'host'|'server'; started:number; ended?:number; description:string;
+  status:'running'|'completed'|'stopped'|'failed'|'unknown'; exitCode?:number;
+  mode?:'notify'|'success'|'analyze'|'provider';
+  follow:'none'|'waiting'|'provider'|'sending'|'answered'|'unknown'|'cancelled'; summary?:string;
+}
+
 export interface ChatState {
+  tasks?: TaskRecord[];
   items: ChatItem[];
   /** 正在流式生成、尚未定稿的助手文本 */
   streaming: string;
@@ -101,6 +110,9 @@ function toolResultOf(raw: unknown): { content: string; isError: boolean } | und
 }
 
 /** CloudCLI 把压缩事件规整成带 compact 字段的助手消息，摘要带 isCompactSummary。 */
+const stage = (m: Frame) => m.phase === 'final_answer' || m.phase === 'final' ? 'final' as const :
+  m.phase === 'progress' || m.phase === 'commentary' ? 'progress' as const : undefined;
+
 function special(m: Frame, id: string): ChatItem | undefined {
   if (m.kind !== 'text') return undefined;
   const c = m.compact as { phase?: string; trigger?: string; preTokens?: number; postTokens?: number; durationMs?: number; error?: string | null } | undefined;
@@ -155,6 +167,10 @@ export function fromHistory(messages: Frame[]): ChatItem[] {
   for (const m of messages) {
     const id = String(m.id ?? localId());
     const at = messageTime(m.timestamp ?? m.createdAt);
+    if (m.kind === 'process' && typeof m.processId === 'string') {
+      items.push({type:'process', id, processId:m.processId, count:Number(m.count), hasErrors:!!m.hasErrors});
+      continue;
+    }
     const sp = special(m, id);
     if (sp) {
       // 历史里不会留下"进行中"；万一有，同一段里后来的结果会替换它
@@ -169,7 +185,7 @@ export function fromHistory(messages: Frame[]): ChatItem[] {
       items.push({ type: 'user', id, text: textOf(m.displayText ?? m.content), at,
         ...(m.interject === true || id.startsWith('ij-') ? { interject: true } : {}),
         ...(typeof m.clientMessageId === 'string' ? { clientMessageId: m.clientMessageId } : {}), ...(attachments.length ? { attachments } : {}) });
-    } else if (m.kind === 'text') items.push({ type: 'assistant', id, text: textOf(m.content), model: m.model as string | undefined, at });
+    } else if (m.kind === 'text') items.push({ type: 'assistant', id, phase: stage(m), text: textOf(m.content), model: m.model as string | undefined, at });
     else if (m.kind === 'thinking') items.push({ type: 'thinking', id, text: textOf(m.content) });
     else if (m.kind === 'tool_use') {
       items.push({ type: 'tool', id, toolId: m.toolId as string | undefined, name: String(m.toolName ?? '工具'), input: m.toolInput, result: toolResultOf(m.toolResult) });
@@ -286,7 +302,7 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
           return { ...s, streaming: '', items: settlePending(s.items) };
         }
       }
-      push({ type: 'assistant', id, at: messageTime(f.timestamp) ?? Date.now(), text: textOf(f.content), model: f.model as string | undefined });
+      push({ type: 'assistant', id, phase: stage(f), at: messageTime(f.timestamp) ?? Date.now(), text: textOf(f.content), model: f.model as string | undefined });
       return { ...s, streaming: '', running: true, items: settlePending(s.items) };
     case 'thinking': {
       const last = s.items[s.items.length - 1];
@@ -322,6 +338,10 @@ export function applyFrame(state: ChatState, f: Frame): ChatState {
       push({ type: 'notice', id, text: protocolErrorText(f), level: 'error' });
       return { ...s, queuePosition: null, running: keepRunning && s.running, items: keepRunning ? s.items : settlePending(s.items) };
     }
+    case 'cf_tasks':
+      return Array.isArray(f.tasks) ? {...s,tasks:f.tasks as TaskRecord[]} : s;
+    case 'cf_background_complete':
+      return { ...s, running:false, streaming:'', needsReload:true };
     case 'complete':
       // 一轮结束：以服务器历史记录为准重新读取，保证显示与实际记录一致
       // 用户停止（aborted）时进程已被结束，后台任务也随之停止

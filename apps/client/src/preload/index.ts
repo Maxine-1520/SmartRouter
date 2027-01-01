@@ -68,6 +68,7 @@ const api: ClientApi = {
     changeGoal: (sessionId, action, revision) => invoke('api:changeGoal', sessionId, action, revision),
     forkCodex: (sessionId) => invoke('api:forkCodex', sessionId),
     providers: () => invoke('api:providers'),
+    cancelTaskReply: (sid,id,source,keyId,origin) => invoke('api:cancelTaskReply',sid,id,source,keyId,origin),
     sessionSummary: (id) => invoke('api:sessionSummary',id),
     sessionProvider: (sessionId) => invoke('api:sessionProvider', sessionId),
     history: (sessionId, page) => invoke('api:history', sessionId, page),

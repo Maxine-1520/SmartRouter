@@ -349,6 +349,11 @@ export const api: ClientApi = {
     codexGoal: (sessionId) => http<CodexGoalResult>('GET', `/v1/sessions/${enc(sessionId)}/codex/goal`, undefined, 60_000),
     changeGoal: (sessionId, action, revision) => http<CodexGoalResult>('POST', `/v1/sessions/${enc(sessionId)}/codex/goal/control`, { action, revision }, 60_000),
     forkCodex: (sessionId) => http<{ sessionId: string }>('POST', `/v1/sessions/${enc(sessionId)}/codex/fork`, {}, 90_000),
+    cancelTaskReply: (sid,id,source,keyId,origin) => {
+      const c = requireClient();
+      if (c.ticket.id !== keyId || c.ticket.origin !== origin || c.state().status !== 'connected') return Promise.reject(new Error('连接已切换'));
+      return c.http('POST','/v1/sessions/'+enc(sid)+'/tasks',{id,source,event:'cancel'});
+    },
     sessionSummary: async (id) => {
       const { summary, title } = await http<Pick<SessionSummary, 'summary' | 'title'>>('GET', '/v1/sessions/' + enc(id));
       return { id, summary, title };
@@ -369,7 +374,7 @@ export const api: ClientApi = {
     history: (sessionId, page) => {
       const limit = Math.min(500, Math.max(1, Math.floor(Number(page?.limit) || 150)));
       const offset = Math.max(0, Math.floor(Number(page?.offset) || 0));
-      return http<HistoryPage>('GET', `/v1/sessions/${enc(sessionId)}/messages?limit=${limit}&offset=${offset}`, undefined, 60_000);
+      return http<HistoryPage>('GET', `/v1/sessions/${enc(sessionId)}/messages?limit=${limit}&offset=${offset}${page?.turns ? '&view=turns' : page?.process ? '&process=' + enc(page.process) : ''}`, undefined, 60_000);
     },
     renameSession: async (sessionId, summary) => void (await http('PUT', `/v1/sessions/${enc(sessionId)}`, { summary })),
     archiveSession: async (sessionId) => void (await http('DELETE', `/v1/sessions/${enc(sessionId)}`)),

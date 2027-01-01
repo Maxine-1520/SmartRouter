@@ -65,6 +65,18 @@ export class ChatSession {
   private value = initial();
   private listeners = new Set<() => void>();
   private raw: Frame[] = [];
+  private turnOffset?: number;
+  private focused = false;
+  setFocus(on: boolean) {
+    if (this.focused === on) return;
+    this.focused = on;
+    this.turnOffset = undefined;
+    this.raw = [];
+    this.dirty = true;
+    this.generation++;
+    this.tailPending = false;
+    if (this.opened) this.ensure();
+  }
   private persisted = new Set<string>();
   private interjections: Interjection[] = [];
   private results = new Map<string, Frame>();
@@ -257,6 +269,9 @@ export class ChatSession {
     let hasMore = !!page.hasMore && page.messages.length > 0;
     if (older && merged.raw.length === this.raw.length) hasMore = false; // 空页或全重复，避免反复请求同一 offset
     if (!older && merged.raw.length > page.messages.length) hasMore &&= this.value.older.hasMore;
+    if (page.turnOffset != null && !older && !merged.reset && this.turnOffset != null) {
+      this.turnOffset += page.total - this.value.older.total;
+    } else this.turnOffset = page.turnOffset;
     this.raw = merged.raw;
     const history = mergeInterjections(fromHistory(this.raw), this.interjections);
     const { chat, visible } = this.value;
@@ -301,7 +316,7 @@ export class ChatSession {
     this.patch({ loadingOlder: false });
     try {
       const [page, notes] = await Promise.all([
-        this.owner.cf.api.history(this.id, { limit: PAGE, offset: 0 }),
+        this.owner.cf.api.history(this.id, { limit: PAGE, offset: 0, ...(this.focused ? {turns:true} : {}) }),
         this.owner.cf.api.interjections(this.id).catch(() => this.interjections),
       ]);
       if (request !== this.generation || waiting && waiting !== this.indexWait) return;
@@ -312,7 +327,7 @@ export class ChatSession {
       }
       // 离开期间新增超过一页时向前补到已加载边界。若文件被替换或出现分页漂移，退回最新连续页。
       let { messages, hasMore } = page;
-      if (this.raw.length && hasMore && page.total > this.value.older.total && mergeTail(this.raw, messages).reset) {
+      if (page.turnOffset == null && this.raw.length && hasMore && page.total > this.value.older.total && mergeTail(this.raw, messages).reset) {
         const gap = page.total - this.value.older.total;
         let bytes = JSON.stringify(messages).length * 2;
         while (messages.length && messages.length <= gap && messages.length < this.owner.budget.records && bytes < this.owner.budget.bytes) {
@@ -343,10 +358,10 @@ export class ChatSession {
     }
   }
 
-  async older(keep: () => void) {
+  async older(keep: () => void, focus = false) {
     if (this.disposed) return;
     const { chat, visible, older, loadingOlder } = this.value;
-    if (chat.items.length > visible) {
+    if (!focus && chat.items.length > visible) {
       keep();
       this.patch({ visible: visible + WINDOW });
       return;
@@ -356,7 +371,7 @@ export class ChatSession {
     const position = this.receiverPosition;
     this.patch({ loadingOlder: true });
     try {
-      const page = await this.owner.cf.api.history(this.id, { limit: PAGE, offset: this.raw.length });
+      const page = await this.owner.cf.api.history(this.id, { limit: PAGE, offset: this.turnOffset ?? this.raw.length, ...(this.focused ? {turns:true} : {}) });
       if (request !== this.generation) return;
       keep();
       // 向前翻页不能抢先清除尚未出现在末页的本轮答复。
@@ -421,6 +436,7 @@ export class ChatSession {
     clearTimeout(this.publishTimer);
     this.publishTimer = undefined;
     this.raw = [];
+    this.turnOffset = undefined;
     this.bytes = 0;
     this.measuredItems = undefined;
     this.persisted.clear();

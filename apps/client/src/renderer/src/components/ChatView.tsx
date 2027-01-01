@@ -1,7 +1,8 @@
 import { ArrowUpOutlined, BulbOutlined, CameraOutlined, ClockCircleOutlined, CloseOutlined, CompressOutlined, ControlOutlined, CopyOutlined, CommentOutlined, EyeInvisibleOutlined, ThunderboltOutlined, FileOutlined, FolderOpenOutlined, LoadingOutlined, PaperClipOutlined, PauseOutlined, PictureOutlined, ToolOutlined } from '@ant-design/icons';
 import { Alert, App as AntApp, Button, Input, Modal, Select, Spin } from 'antd';
 import { memo, useEffect, useLayoutEffect, useSyncExternalStore, useRef, useState, type ComponentRef, type ReactNode } from 'react';
-import { formatTime, queueText, type ChatItem, type UserAttachment } from '@shared/chat';
+import { focusRows, turnStart, showTaskReply } from '@shared/focus';
+import { fromHistory, formatTime, queueText, type ChatItem, type UserAttachment } from '@shared/chat';
 import type { AppSettings, Attachment, ConnState, ModelOption, Project, Provider, SendOptions } from '@shared/types';
 import type { ChatSession } from '@shared/chat-sessions';
 import { CopyMenu } from '../rich/CopyMenu';
@@ -107,6 +108,8 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   const { chat: state, loading, draft, attachments, uploading, rawLength, visible, older, loadingOlder, steps, patch, access, runContext } =
     useSyncExternalStore(session.subscribe, session.snapshot);
   const { setDraft, setAttachments, setUploading, remember, dispatch } = session;
+  const [focus, toggleFocus] = useFocusMode();
+  useLayoutEffect(() => session.setFocus(focus), [session,focus]);
   useLayoutEffect(() => session.owner.open(session), [session]);
   const [artifact, setArtifact] = useState<ArtifactLink>();
   const [showPatch, setShowPatch] = useState(false);
@@ -114,7 +117,20 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   const agy = provider === 'agy';
   /** 不是 Claude：模型表来自对应的 CLI（/compact 只有 Codex 不支持） */
   const other = provider !== 'claude';
-  const [focus, toggleFocus] = useFocusMode();
+  useEffect(() => {
+    const read = () => {
+      if (!loading && session.reading.stick && document.visibilityState === 'visible' && document.hasFocus() && state.items.some(i => i.type === 'assistant')) {
+        session.owner.inbox.update(session.id, session.projectId, { unread: false });
+      }
+    };
+    read();
+    window.addEventListener('focus', read);
+    document.addEventListener('visibilitychange', read);
+    return () => {
+      window.removeEventListener('focus', read);
+      document.removeEventListener('visibilitychange', read);
+    };
+  }, [session, loading, state.running, state.items]);
   const composerInput = useRef<ComponentRef<typeof Input.TextArea>>(null);
   useEffect(() => {
     const compose = (event: Event) => {
@@ -169,12 +185,24 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   const schedule = useScheduled(sessionId, online);
 
   const anchor = useRef<number | null>(null);
-  const loadOlder = () => session.older(() => {
-    const el = scroller.current;
-    if (!el) return;
-    stick.current = false;
-    anchor.current = el.scrollHeight - el.scrollTop;
-  });
+  const [turnLimit, setTurnLimit] = useState(10);
+  const first = focus ? turnStart(state.items, turnLimit) : Math.max(0, state.items.length - visible);
+  const question = focus && state.running ? state.items.slice(first).reverse()
+    .find(i => i.type === 'user' && !i.interject && showTaskReply(i,state.tasks) === i) : undefined;
+  const loadOlder = () => {
+    if (focus && first > 0) {
+      if (scroller.current) anchor.current = scroller.current.scrollHeight - scroller.current.scrollTop;
+      setTurnLimit(n => n + 10);
+      return;
+    }
+    return session.older(() => {
+      if (focus) setTurnLimit(n=>n+10);
+      const el = scroller.current;
+      if (!el) return;
+      stick.current = false;
+      anchor.current = el.scrollHeight - el.scrollTop;
+    }, focus);
+  };
 
   useEffect(() => {
     let active = true;
@@ -212,6 +240,14 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
 
   // 切换前记录第一条可见消息和距窗口上沿的偏移。重新打开时后台可能新增了多条消息。
   const restoreReading = useRef(!session.reading.stick);
+  useLayoutEffect(() => {
+    session.revealLatest = () => {
+      stick.current = true;
+      restoreReading.current = false;
+      if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+    };
+    return () => { session.revealLatest = undefined; };
+  }, [session]);
   const rememberReading = (el: HTMLDivElement) => {
     const y = el.getBoundingClientRect().top;
     const row = stick.current ? undefined : Array.from(el.querySelectorAll<HTMLElement>('[data-msg-index]')).find(node => node.getBoundingClientRect().bottom > y);
@@ -244,7 +280,7 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
       return;
     }
     if (stick.current) el.scrollTop = el.scrollHeight;
-  }, [state.items, streaming, state.permissions, state.running, visible, loading]);
+  }, [state.items, streaming, state.permissions, state.running, visible, loading, turnLimit, focus]);
 
   // 消息渲染完后高度还会变（代码高亮、图片加载完）：停在底部时跟着留在底部，不出现"先停在半截再跳下去"
   useEffect(() => {
@@ -433,7 +469,8 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
   const waiting = state.running && !streaming && state.queuePosition == null && last?.type !== 'tool' && state.permissions.length === 0;
 
   // 桌面权限放在输入框下方，给分屏时的模型选择与发送操作留出宽度。
-  const navigation = <MessageNavigation scroller={scroller} onBottom={() => (stick.current = true)} focus={focus} onFocus={toggleFocus} />;
+  const [taskInfo,setTaskInfo] = useState(false);
+  const navigation = <MessageNavigation showTasks={agy ? undefined : () => setTaskInfo(true)} scroller={scroller} onBottom={() => (stick.current = true)} focus={focus} onFocus={toggleFocus} />;
   const variant = mobile ? 'filled' : 'borderless';
   const selects = (
     <>
@@ -474,7 +511,18 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
           onDraft={(text) => { setPanel(undefined); setDraft(text); }}
           onAccess={(permissionMode) => setPrefs((p) => ({ ...p, permissionMode }))} onFork={onFork} />
       )}
+      <Modal title="后台命令监控" open={taskInfo} footer={null} onCancel={() => setTaskInfo(false)}>
+        <p>当前会话 ID</p><Input readOnly value={sessionId} onFocus={e=>e.target.select()} />
+        <p>Claude 原生后台任务自动跟踪。独立命令可在执行机通过仓库中的工具登记，运行日志保存在该机项目的 .smartrouter-tasks 目录。</p>
+        <p>仅通知用 notify，成功后续聊用 success，结束后分析用 analyze。后两种模式可能产生额外模型用量。</p>
+        <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>node tools/smartrouter-task.mjs {sessionId} notify -- 程序 参数</pre>
+        <p>请按仓库说明配置执行环境。不要把连接票据写进对话、命令参数或项目文件。</p>
+      </Modal>
       {artifact && <ArtifactDialog link={artifact} sessionId={sessionId} projectId={project?.projectId} conn={conn} onClose={() => setArtifact(undefined)} />}
+      {question?.type === 'user' && <button className="current-question" onClick={() => {
+        goingUp();
+        scroller.current?.querySelector<HTMLElement>('[data-msg-index="' + state.items.indexOf(question) + '"]')?.scrollIntoView({block:'start'});
+      }}>↑ {question.text || '本轮提问'}</button>}
       <div className="chat-body">
       <div
         className="chat-scroll"
@@ -488,6 +536,10 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
           if (!near) stick.current = false;
           else if (Date.now() - upAt.current > 400) stick.current = true;
           if (!restoreReading.current) session.reading.stick = stick.current;
+          if (near && !loading && document.hasFocus() && document.visibilityState === 'visible' &&
+              session.owner.inbox.snapshot().some(x=>x.sessionId===sessionId && x.unread)) {
+            session.owner.inbox.update(sessionId,session.projectId,{unread:false});
+          }
         }}
         onWheel={(e) => {
           if (e.deltaY < 0) goingUp();
@@ -513,22 +565,24 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
             </div>
           )}
           {(() => {
-            const from = Math.max(0, state.items.length - visible);
+            const from = first;
             const remaining = Math.max(0, older.total - rawLength);
             return (
               <>
                 {(from > 0 || older.hasMore) && (
                   <div className="load-older">
                     <Button size="small" loading={loadingOlder} onClick={() => void loadOlder()}>
-                      {from > 0 ? `加载更早的消息（还有 ${from} 条）` : `加载更早的消息${remaining ? `（服务器上还有约 ${remaining} 条记录）` : ''}`}
+                      {focus ? '加载更早的对话' : from > 0 ? `加载更早的消息（还有 ${from} 条）` : `加载更早的消息${remaining ? `（服务器上还有约 ${remaining} 条记录）` : ''}`}
                     </Button>
                   </div>
                 )}
                 {focus
-                  ? foldProcess(state.items.slice(from), from).map((row) =>
-                      row.kind === 'item' ? <Item key={row.item.id} item={row.item} index={row.index} /> : <ProcessGroup key={`g-${row.items[0]!.item.id}`} items={row.items} />,
+                  ? focusRows(state.items, from, state.running).map((row) =>
+                      row.kind === 'item' ? row.item.type === 'process'
+                          ? <LazyProcess key={row.item.id} session={session} item={row.item} index={row.index} />
+                          : <Item key={row.item.id} item={showTaskReply(row.item,state.tasks)} index={row.index} /> : <ProcessGroup key={`g-${row.items[0]!.item.id}`} items={row.items} complete={row.complete} />,
                     )
-                  : state.items.slice(from).map((item, i) => <Item key={item.id} item={item} index={from + i} />)}
+                  : state.items.slice(from).map((item, i) => <Item key={item.id} item={showTaskReply(item,state.tasks)} index={from + i} />)}
               </>
             );
           })()}
@@ -551,6 +605,21 @@ function ChatBody({ session, localChanges, followUps, sessionId, project, conn, 
               <Button size="small" disabled={!online} onClick={() => cf.chat.abort(sessionId)}>取消排队</Button>
             </div>
           )}
+          {!!state.tasks?.length && <details className="task-results">
+            <summary>后台任务 · {state.tasks.length}　{taskLabel(state.tasks[0]!)}</summary>
+            {state.tasks.map(task => <article key={task.source + task.id}>
+              <strong>{task.description}</strong>
+              <div>{task.source === 'host' ? '本机' : task.source === 'server' ? 'VPS' : 'CloudCLI'} · {taskLabel(task)}</div>
+              <small>{formatTime(task.started)} {task.ended && ' · ' + Math.max(0,Math.round((task.ended-task.started)/1000))+' 秒'} {task.exitCode != null && ' · 退出码 '+task.exitCode}</small>
+              {task.source !== 'cloud' && <div>日志 · .smartrouter-tasks/{task.id}.log</div>}
+              {task.summary && <p>{task.summary}</p>}
+              {task.source !== 'cloud' && (task.mode === 'success' || task.mode === 'analyze') &&
+                (task.status === 'running' || task.follow === 'waiting') && <Button size="small" disabled={!online}
+                  onClick={() => void cf.api.cancelTaskReply?.(sessionId,task.id,task.source,conn.keyId!,conn.origin).catch(e => message.error(cleanError(e)))}>
+                  取消自动续聊
+                </Button>}
+            </article>)}
+          </details>}
           {!loading && localChanges}
           {state.permissions.map((p) => (
             <PermissionCard key={p.requestId} permission={p} disabled={!online} />
@@ -780,57 +849,71 @@ function useFocusMode(): [boolean, () => void] {
   return [on, toggle];
 }
 
-/** 专注模式下折起来的条目：普通工具调用和思考过程（提问、待办清单、计划这几种照常显示） */
-const KEEP_TOOLS = new Set(['AskUserQuestion', 'TodoWrite', 'ExitPlanMode']);
-const foldable = (item: ChatItem) => item.type === 'thinking' || (item.type === 'tool' && !KEEP_TOOLS.has(item.name));
-type Row = { kind: 'item'; item: ChatItem; index: number } | { kind: 'group'; items: Array<{ item: ChatItem; index: number }> };
-
-/** 把连在一起的工具调用、思考过程并成一组（只有一条的照常显示）。 */
-function foldProcess(items: ChatItem[], from: number): Row[] {
-  const rows: Row[] = [];
-  let run: Array<{ item: ChatItem; index: number }> = [];
-  const close = () => {
-    if (run.length === 1) rows.push({ kind: 'item', ...run[0]! });
-    else if (run.length) rows.push({ kind: 'group', items: run });
-    run = [];
-  };
-  items.forEach((item, i) => {
-    if (foldable(item)) run.push({ item, index: from + i });
-    else {
-      close();
-      rows.push({ kind: 'item', item, index: from + i });
-    }
-  });
-  close();
-  return rows;
+/** 执行正文仅在用户展开时请求。关闭 details 后保留已取的页，离开会话即释放。 */
+function taskLabel(task: import('@shared/chat').TaskRecord) {
+  const status = {running:'运行中',completed:'已完成',stopped:'已停止',failed:'执行失败',unknown:'状态未知'}[task.status];
+  const follow = {none:'',waiting:'等待续聊',provider:'等待 Claude 回复',sending:'正在续聊',answered:'已回复',unknown:'续聊未确认',cancelled:'已取消续聊'}[task.follow];
+  return [status,follow].filter(Boolean).join(' · ');
 }
 
-/** 折起来的一组：一行写"N 个工具调用"和最后一步在做什么，点开看每一步。 */
-function ProcessGroup({ items }: { items: Array<{ item: ChatItem; index: number }> }) {
-  const tools = items.map((x) => x.item).filter((i): i is Extract<ChatItem, { type: 'tool' }> => i.type === 'tool');
-  const thoughts = items.length - tools.length;
-  const last = tools[tools.length - 1];
-  const state = tools.some((t) => !t.result) ? 'run' : tools.some((t) => t.result?.isError) ? 'err' : 'ok';
-  const label = [tools.length ? `${tools.length} 个工具调用` : '', thoughts ? `${thoughts} 段思考` : ''].filter(Boolean).join('、');
-  return (
-    <details className="msg tool tool-group">
-      <summary>
-        <span className={`badge-dot ${tools.length ? state : 'ok'}`} />
-        <ToolOutlined />
-        <span className="tool-name">{label}</span>
-        <span className="tool-desc">{last ? `${last.name} ${toolSummary(last.name, last.input)}` : ''}</span>
-      </summary>
-      <div className="tool-group-body">
-        {items.map((x) => (
-          <Item key={x.item.id} item={x.item} index={x.index} />
-        ))}
-      </div>
-    </details>
-  );
+function LazyProcess({session,item,index}: { session:ChatSession; item:Extract<ChatItem,{type:'process'}>; index:number }) {
+  const [open,setOpen] = useState(false);
+  const [items,setItems] = useState<ChatItem[]>([]);
+  const [more,setMore] = useState(true);
+  const [loading,setLoading] = useState(false);
+  const [error,setError] = useState('');
+  const cursor = useRef(0);
+  const pending = useRef(false);
+  const load = async () => {
+    if (pending.current || session.disposed || !more) return;
+    pending.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const page = await session.owner.cf.api.history(session.id,{process:item.processId,offset:cursor.current,limit:50});
+      if (session.disposed) return;
+      if (page.processId !== item.processId) throw Error('请刷新会话后再试');
+      cursor.current++;
+      setItems(prev => prev.concat(fromHistory(page.messages)));
+      setMore(page.hasMore);
+    } catch(e) { setError(cleanError(e)); }
+    finally { pending.current = false; setLoading(false); }
+  };
+  return <details className="msg tool tool-group" onToggle={e => {
+    setOpen(e.currentTarget.open);
+    if (e.currentTarget.open && !cursor.current) void load();
+  }}>
+    <summary><span className={'badge-dot ' + (item.hasErrors ? 'err' : 'ok')} /><ToolOutlined />
+      <span className="tool-name">执行过程 · {item.count} 条{item.hasErrors ? ' · 含错误' : ''}</span>
+    </summary>
+    {open && <div className="tool-group-body">
+      {items.map((x,i) => <Item key={x.id+'-'+i} item={x} index={index} />)}
+      {error && <Alert message={error} type="warning" action={<Button onClick={() => void session.reload()}>刷新会话</Button>} />}
+      {more && <Button size="small" loading={loading} onClick={() => void load()}>{error ? '重试' : '加载更多执行过程'}</Button>}
+    </div>}
+  </details>;
+}
+
+function ProcessGroup({ items, complete }: { items: Array<{ item: ChatItem; index: number }>; complete: boolean }) {
+  const [open,setOpen] = useState(false);
+  const [limit,setLimit] = useState(50);
+  const last = items.at(-1)?.item;
+  const error = items.some(x => x.item.type === 'tool' && x.item.result?.isError);
+  return <details className="msg tool tool-group" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>
+      <span className={'badge-dot ' + (error ? 'err' : complete ? 'ok' : 'run')} /><ToolOutlined />
+      <span className="tool-name">{complete ? '执行过程' : '正在执行'} · {items.length} 条{error ? ' · 含错误' : ''}</span>
+      {last?.type === 'tool' && <span className="tool-desc">{last.name} {toolSummary(last.name, last.input)}</span>}
+    </summary>
+    {open && <div className="tool-group-body">
+      {items.slice(0,limit).map(x => <Item key={x.item.id} item={x.item} index={x.index} />)}
+      {items.length > limit && <Button size="small" onClick={() => setLimit(v => v+50)}>加载更多执行过程</Button>}
+    </div>}
+  </details>;
 }
 
 /** 右侧按钮：专注模式、上一条消息、下一条消息、跳到最下方（后三个照搬 smarttree）。 */
-function MessageNavigation({ scroller, onBottom, focus, onFocus }: { scroller: React.RefObject<HTMLDivElement | null>; onBottom(): void; focus: boolean; onFocus(): void }) {
+function MessageNavigation({ scroller, onBottom, focus, onFocus, showTasks }: { showTasks?:()=>void; scroller: React.RefObject<HTMLDivElement | null>; onBottom(): void; focus: boolean; onFocus(): void }) {
   const jump = (dir: -1 | 1) => {
     const container = scroller.current;
     if (!container) return;
@@ -841,10 +924,11 @@ function MessageNavigation({ scroller, onBottom, focus, onFocus }: { scroller: R
   };
   return (
     <div className="message-navigation">
+      {showTasks && <button type="button" aria-label="后台命令监控" title="后台命令监控" onClick={showTasks}><ClockCircleOutlined /></button>}
       <button
         type="button"
         className={focus ? 'on' : undefined}
-        title={focus ? '专注模式已开：工具调用和思考过程折叠成一行（点一下展开全部）' : '专注模式：把工具调用和思考过程折叠成一行'}
+        title={focus ? '关闭专注模式，恢复完整时间线' : '专注模式，保留提问和最终回答'}
         aria-label="专注模式"
         aria-pressed={focus}
         onClick={onFocus}
