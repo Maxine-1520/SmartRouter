@@ -20,7 +20,7 @@ def module(name):
 
 installer = module('install_gateway')
 probe = module('gateway_probe')
-VERSION = '0.56.0'
+VERSION = '0.57.0'
 LIVE = {'instanceId': '1'*32, 'authId': 'a'*16, 'projectId': 'temporary-1'}
 
 
@@ -216,6 +216,9 @@ class Upgrade(unittest.TestCase):
             (55, {'executionOnly': True}, {}),
             (56, {'liveTest': LIVE}, {}),
             (56, {'rollback': {}}, {}),
+            (57, {}, {'keys': [{'pinnedProjects': []}]}),
+            (57, {}, {'keys': [{'pinRevision': 1}]}),
+            (57, {}, {'keys': [{'pendingTitles': {}}]}),
             (56, {'executionOnly': True}, {'migration': {'version': 1, 'users': {}}}),
         ]:
             state = {'version': 1, 'keys': [], **extra}
@@ -235,8 +238,8 @@ class Upgrade(unittest.TestCase):
             installer.compatible(VERSION, {}, {'version': 1, 'keys': [], 'migration': {'version': 1, 'users': {}}})
 
     def test_reject_downgrade_using_actual_bundle_and_manifest(self):
-        self.previous('0.57.0')
-        for actual in ('0.55.0', '0.57.0'):
+        self.previous('0.58.0')
+        for actual in ('0.55.0', '0.58.0'):
             self.target.write_text(actual)
             with self.assertRaises(installer.InstallError):
                 installer.install(self.params)
@@ -245,7 +248,7 @@ class Upgrade(unittest.TestCase):
             installer.install(self.params)
         self.target.write_text('0.55.0')
         with self.assertRaisesRegex(installer.InstallError, '声明'):
-            installer.install(dict(self.params, version='0.57.0'))
+            installer.install(dict(self.params, version='0.58.0'))
         self.assertFalse(self.events)
 
     def test_active_queue_never_stopped(self):

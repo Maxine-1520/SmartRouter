@@ -250,6 +250,8 @@ async function migratedProject(key,granted) {
   const hits = await api(key,'search?q=SR_BEFORE_NATIVE');
   assert.deepEqual(hits.results.flatMap(p=>p.sessions.map(s=>s.sessionId)),[key.sessions.NATIVE]);
   await api(key,'sessions/'+key.threads.NATIVE+'/messages',undefined,404);
+  assert.equal(project.pinned,true);
+  assert.equal(project.pinRevision,3);
   assert.equal(project.folderRevision,5);
   assert.equal(project.localFolder,granted ? key.folder : null);
   assert.equal(project.projectPrompt?.before,'SR_OLD_PROJECT');

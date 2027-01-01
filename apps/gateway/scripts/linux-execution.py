@@ -228,7 +228,7 @@ def migrate_guest(migration, profile_path):
     file(layout.profile, json.dumps(profile))
     file(layout.cfg, json.dumps(dict(stateDir=layout.logical(layout.state), workRoot=ALIAS, executionOnly=True)),
          CENTRAL, 0o600)
-    file(layout.installed, json.dumps(dict(user='control', home='/home/control', version='0.56.0',
+    file(layout.installed, json.dumps(dict(user='control', home='/home/control', version='0.57.0',
                                          bundle=migration.BUNDLE, config=layout.logical(layout.cfg), executionOnly=True)))
     layout.bundle.parent.mkdir(parents=True)
     shutil.copyfile(BUNDLE, layout.bundle)
@@ -238,6 +238,7 @@ def migrate_guest(migration, profile_path):
     state['keys'] = [dict(id=key, digest=digest, projects=[project], note='migration', createdAt=100,
                           revokedAt=None, lastUsedAt=None, providers=['codex'],
                           policy=dict(native=True, nativeOnly=False, host=True, files=True, codexWorkspaceOnly=True),
+                          pinnedProjects=[project], pinRevision=3,
                           folders={project: folder}, folderRevisions={project: 4},
                           projectPrompts={project: dict(before='SR_OLD_PROJECT', after='')})]
     file(layout.json, json.dumps(state), CENTRAL, 0o600)

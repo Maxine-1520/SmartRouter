@@ -402,7 +402,7 @@ def inspect_deployment(layout, state):
                   isolated=cfg.get('executionOnly') is True and installed.get('executionOnly') is True
                   and cfg.get('cloudcli') is None)
     if layout.uid:
-        require(report['gateway'] == '0.56.0' and report['isolated'], 'isolated-gateway-required')
+        require(report['gateway'] == '0.57.0' and report['isolated'], 'isolated-gateway-required')
         layout.root_file(layout.profile)
         layout.owner()
         check_directories(layout)
@@ -423,7 +423,7 @@ def check_directories(layout):
 
 
 def key_routes(layout, state, profile, worker=False):
-    """Pin the UID, bump invalidation epochs, and move only local folder settings into the private state."""
+    """Pin the UID, bump invalidation epochs, and move project preferences into the private state."""
     data = decode(encode(state))
     users, keys, _ = related_projects(data)
     user = users[layout.uid]
@@ -456,6 +456,21 @@ def key_routes(layout, state, profile, worker=False):
         for name in ('folders', 'projectPrompts'):
             original = key.pop(name, {})
             local[name] = {path: original[path] for path in key['projects'] if path in original}
+        # Preserve user choices across a switch, never carrying projects from another Key.
+        projects = set(key['projects'])
+        if 'pinnedProjects' in key or 'pinRevision' in key:
+            pinned = key.pop('pinnedProjects', [])
+            revision = key.pop('pinRevision', 0)
+            require(isinstance(pinned, list) and all(isinstance(p, str) for p in pinned)
+                    and len(pinned) == len(set(pinned)) and type(revision) is int and 0 <= revision < 2**53 - 1,
+                    'invalid-project-pins')
+            local['pinnedProjects'] = [p for p in pinned if p in projects]
+            local['pinRevision'] = revision + int(len(local['pinnedProjects']) != len(pinned))
+        if 'pendingTitles' in key:
+            pending = key.pop('pendingTitles')
+            require(isinstance(pending, dict) and all(isinstance(p, str) for p in pending.values()),
+                    'invalid-pending-titles')
+            local['pendingTitles'] = {sid: p for sid, p in pending.items() if p in projects}
         # Match execution-profile.effectiveKey and GatewayState.installExecution. No reusable credential digest.
         local.update(projectEpochs={p: revisions[p] for p in key['projects']},
                      digest=key['digest'][:16] + '0' * 48, lastUsedAt=None)

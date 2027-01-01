@@ -237,6 +237,8 @@ def compatible(version, config, state, previous=None):
                 minimum = max(minimum, 53)
             if 'userId' in key or 'skillReview' in key or {'publicSkills', 'personalSkills'} & policy.keys():
                 minimum = max(minimum, 54)
+            if {'pinnedProjects', 'pinRevision', 'pendingTitles'} & key.keys():
+                minimum = max(minimum, 57)
             if 'executionRevision' in key:
                 minimum = max(minimum, 55)
         if 'migration' in state:

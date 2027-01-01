@@ -60,7 +60,7 @@ class Migration(unittest.TestCase):
         put(self.mapping, MAPPING)
         l = self.l = m.Layout(m.validate_map(MAPPING), self.base)
         put(l.bundle, b'mock bundle')
-        put(l.installed, dict(version='0.56.0', bundle=m.BUNDLE, user='workspace', home='/home/workspace',
+        put(l.installed, dict(version='0.57.0', bundle=m.BUNDLE, user='workspace', home='/home/workspace',
                               config=l.logical(l.cfg), executionOnly=True))
         put(l.cfg, dict(workRoot=l.logical(l.work), stateDir=l.logical(l.state), executionOnly=True, test=PRIVATE))
         put(l.profile, dict(version=1, userId=USER, account='sr_lab', uid=31001, gid=31001, limits={},
@@ -157,6 +157,8 @@ class Migration(unittest.TestCase):
     def test_only_selected_data_and_project_cwd_survive_switch(self):
         l = self.l
         before = m.load(l.json)
+        before['keys'][0].update(pinnedProjects=[A, B], pinRevision=7, pendingTitles={CLAUDE: A, CODEX: B})
+        put(l.json, before)
         source = m.tree(l.home)
         fp = self.staged()
         self.assertTrue(l.lock.exists())
@@ -175,7 +177,7 @@ class Migration(unittest.TestCase):
         self.assertFalse(after['migration']['users'][USER]['pending'])
         self.assertFalse(after['keys'][0]['policy']['host'])
         self.assertNotIn('nativeFullAccess', after['keys'][0]['policy'])
-        for k in ('host', 'folders', 'projectPrompts'):
+        for k in ('host', 'folders', 'projectPrompts', 'pinnedProjects', 'pinRevision', 'pendingTitles'):
             self.assertNotIn(k, after['keys'][0])
         for rel, item in source.items():
             if item['directory'] or l.home / rel == l.json:
@@ -199,6 +201,9 @@ class Migration(unittest.TestCase):
         self.assertEqual(row['folders'], {A: r'S:\lab'})
         self.assertEqual(row['projectPrompts'][A]['before'], 'hello')
         self.assertEqual(row['projectEpochs'][A], 5)
+        self.assertEqual(row['pinnedProjects'], [A])
+        self.assertEqual(row['pinRevision'], 8)
+        self.assertEqual(row['pendingTitles'], {CLAUDE: A})
         self.assertEqual(m.load(l.target / 'state/native-codex/sessions.json')[SESSION]['threadId'], THREAD)
         with closing(m.database(l.target / 'state/cloud.db')) as db:
             self.assertEqual({r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")},
