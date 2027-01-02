@@ -239,6 +239,8 @@ def compatible(version, config, state, previous=None):
                 minimum = max(minimum, 54)
             if {'pinnedProjects', 'pinRevision', 'pendingTitles'} & key.keys():
                 minimum = max(minimum, 57)
+            if 'manualOrder' in key:
+                minimum = max(minimum, 58)
             if 'executionRevision' in key:
                 minimum = max(minimum, 55)
         if 'migration' in state:
@@ -573,6 +575,9 @@ def install_locked(options, host, version, data):
     def read_state():
         require(read_file(state_path.parent / '.migration.json', uid) is None,
                 '离线迁移尚未完成，请先核对迁移记录。', 'recovery_pending')
+        if version_tuple(version) < (0, 58, 0):
+            require(read_file(state_path.parent / 'tasks.json', uid) is None,
+                    '已有后台任务记录，需要网关 0.58.0 或更高版本。', 'version_incompatible')
         saved = read_file(state_path, uid)
         state = parse_record(saved, '网关状态') if saved is not None else None
         compatible(version, config, state, manifest.get('version'))

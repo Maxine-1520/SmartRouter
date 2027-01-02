@@ -27,8 +27,8 @@ function fixture() {
     ], keys: {} } };
     ipcMain.handle('fleet:list', () => fleet);
     ipcMain.handle('app:info', () => ({ version: 'test' }));
-    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.51.0' : '0.57.0',
-      active: true, installed: true, cloudcli: true, bundledVersion: '0.57.0', keys }));
+    ipcMain.handle('gateway:status', (_, id) => ({ serverId: id, version: id === 'legacy' ? '0.51.0' : '0.58.0',
+      active: true, installed: true, cloudcli: true, bundledVersion: '0.58.0', keys }));
     keys[1].userId='c'.repeat(16);
     ipcMain.handle('gateway:users', () => ({ revision:1,users:[{
       id:keys[1].userId,account:'sr_fixture',name:'Bob',enabled:true,limits:{},createdAt:1,

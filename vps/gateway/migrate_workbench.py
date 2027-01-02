@@ -402,7 +402,7 @@ def inspect_deployment(layout, state):
                   isolated=cfg.get('executionOnly') is True and installed.get('executionOnly') is True
                   and cfg.get('cloudcli') is None)
     if layout.uid:
-        require(report['gateway'] == '0.57.0' and report['isolated'], 'isolated-gateway-required')
+        require(report['gateway'] == '0.58.0' and report['isolated'], 'isolated-gateway-required')
         layout.root_file(layout.profile)
         layout.owner()
         check_directories(layout)
@@ -458,14 +458,21 @@ def key_routes(layout, state, profile, worker=False):
             local[name] = {path: original[path] for path in key['projects'] if path in original}
         # Preserve user choices across a switch, never carrying projects from another Key.
         projects = set(key['projects'])
-        if 'pinnedProjects' in key or 'pinRevision' in key:
+        if 'pinnedProjects' in key or 'pinRevision' in key or 'manualOrder' in key:
+            order_changed = False
+            if 'manualOrder' in key:
+                order = key.pop('manualOrder')
+                require(isinstance(order, list) and all(isinstance(p, str) for p in order)
+                        and len(order) == len(set(order)), 'invalid-project-order')
+                local['manualOrder'] = [p for p in order if p in projects]
+                order_changed = len(local['manualOrder']) != len(order)
             pinned = key.pop('pinnedProjects', [])
             revision = key.pop('pinRevision', 0)
             require(isinstance(pinned, list) and all(isinstance(p, str) for p in pinned)
                     and len(pinned) == len(set(pinned)) and type(revision) is int and 0 <= revision < 2**53 - 1,
                     'invalid-project-pins')
             local['pinnedProjects'] = [p for p in pinned if p in projects]
-            local['pinRevision'] = revision + int(len(local['pinnedProjects']) != len(pinned))
+            local['pinRevision'] = revision + int(order_changed or len(local['pinnedProjects']) != len(pinned))
         if 'pendingTitles' in key:
             pending = key.pop('pendingTitles')
             require(isinstance(pending, dict) and all(isinstance(p, str) for p in pending.values()),
@@ -757,6 +764,23 @@ class Inventory:
 
     def pending(self):
         l = self.l
+        # Existing task receipts remain in the source archive. Never replay a follow-up on the new worker.
+        tasks = l.state / 'tasks.json'
+        if exists(tasks):
+            self.remember(tasks, user_data=True)
+            records = load(tasks)
+            require(isinstance(records, list), 'invalid-task-ledger')
+            for task in records:
+                require(isinstance(task, dict) and isinstance(task.get('keyId'), str)
+                        and isinstance(task.get('path'), str), 'invalid-task-ledger')
+                if task['keyId'] in l.selected or task['path'] in self.selected:
+                    if (task.get('status') not in ('completed', 'failed', 'stopped', 'unknown') or
+                            task.get('follow') not in ('answered', 'cancelled', 'none', 'unknown')):
+                        self.errors['task-not-drained'] += 1
+                    else:
+                        self.counts['retainedTasks'] += 1
+                        if 'unknown' in (task['status'], task['follow']):
+                            self.counts['unconfirmedTasks'] += 1
         folder = l.state / 'scheduled'
         if exists(folder):
             inspect(folder, True)

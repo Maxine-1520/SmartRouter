@@ -20,7 +20,7 @@ def module(name):
 
 installer = module('install_gateway')
 probe = module('gateway_probe')
-VERSION = '0.57.0'
+VERSION = '0.58.0'
 LIVE = {'instanceId': '1'*32, 'authId': 'a'*16, 'projectId': 'temporary-1'}
 
 
@@ -219,6 +219,7 @@ class Upgrade(unittest.TestCase):
             (57, {}, {'keys': [{'pinnedProjects': []}]}),
             (57, {}, {'keys': [{'pinRevision': 1}]}),
             (57, {}, {'keys': [{'pendingTitles': {}}]}),
+            (58, {}, {'keys': [{'manualOrder': []}]}),
             (56, {'executionOnly': True}, {'migration': {'version': 1, 'users': {}}}),
         ]:
             state = {'version': 1, 'keys': [], **extra}
@@ -227,6 +228,12 @@ class Upgrade(unittest.TestCase):
                 installer.compatible(f'0.{minor - 1}.99', cfg, state)
         with self.assertRaises(installer.InstallError):
             installer.compatible(VERSION, {}, {'version': 2, 'keys': []})
+
+    def test_task_records_require_compatible_gateway_without_manifest(self):
+        self.state.with_name('tasks.json').write_text('[]')
+        with self.assertRaisesRegex(installer.InstallError, '后台任务'):
+            installer.install(dict(self.params, version='0.57.0'))
+        self.assertFalse(self.events)
 
     def test_incomplete_migration_blocks_install_and_status(self):
         (self.state.parent / '.migration.json').write_text('{}')
@@ -238,8 +245,8 @@ class Upgrade(unittest.TestCase):
             installer.compatible(VERSION, {}, {'version': 1, 'keys': [], 'migration': {'version': 1, 'users': {}}})
 
     def test_reject_downgrade_using_actual_bundle_and_manifest(self):
-        self.previous('0.58.0')
-        for actual in ('0.55.0', '0.58.0'):
+        self.previous('0.59.0')
+        for actual in ('0.55.0', '0.59.0'):
             self.target.write_text(actual)
             with self.assertRaises(installer.InstallError):
                 installer.install(self.params)
@@ -248,7 +255,7 @@ class Upgrade(unittest.TestCase):
             installer.install(self.params)
         self.target.write_text('0.55.0')
         with self.assertRaisesRegex(installer.InstallError, '声明'):
-            installer.install(dict(self.params, version='0.58.0'))
+            installer.install(dict(self.params, version='0.59.0'))
         self.assertFalse(self.events)
 
     def test_active_queue_never_stopped(self):

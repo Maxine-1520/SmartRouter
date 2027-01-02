@@ -228,7 +228,7 @@ def migrate_guest(migration, profile_path):
     file(layout.profile, json.dumps(profile))
     file(layout.cfg, json.dumps(dict(stateDir=layout.logical(layout.state), workRoot=ALIAS, executionOnly=True)),
          CENTRAL, 0o600)
-    file(layout.installed, json.dumps(dict(user='control', home='/home/control', version='0.57.0',
+    file(layout.installed, json.dumps(dict(user='control', home='/home/control', version='0.58.0',
                                          bundle=migration.BUNDLE, config=layout.logical(layout.cfg), executionOnly=True)))
     layout.bundle.parent.mkdir(parents=True)
     shutil.copyfile(BUNDLE, layout.bundle)
