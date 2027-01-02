@@ -1,8 +1,8 @@
 # 在 SmartRouter 中使用 Codex 研究工作台
 
-研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[工作台集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.11.0`（Android 版本号 28），网关为 `0.57.0`，VS Code 扩展为 `0.5.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
+研究工作台已同步上游 SmartRouter 2.9（`eb1b17a`），并选择性集成 [PR #1](https://github.com/Maxine-1520/SmartRouter/pull/1) 的工作区和会话功能。详见[工作台集成记录](INTEGRATION.md)。当前桌面和 Android 研究版源码为 `2.12.0`（Android 版本号 29），网关为 `0.58.0`，VS Code 扩展为 `0.6.0`。桌面程序沿用原应用标识，Android 研究版可独立安装。升级前保留旧安装包。参见[各版变更](../CHANGELOG.md)。
 
-## R6 开发版
+## 2.12.0 · 导航、专注模式和后台任务
 
 项目首次进入时全部折叠。打开侧栏可直接定位到当前会话，顶部汇总待确认和待阅读，项目手柄支持同组拖动。专注模式下已完成的执行过程可以按需展开。后台任务卡片显示完成与续聊状态。独立命令需通过工具登记。
 
@@ -49,7 +49,7 @@ Windows 桌面端打开“管理 Key”。验证并保存后会连接新 Key 并
 
 ## 从测试实例开始
 
-1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。按[升级手册](GATEWAY-UPGRADE.md)确认管理端显示网关 `0.57.0`。已有用户迁往独立账号时，先读[迁移手册](MIGRATION.md)。VS Code 要求网关提供 Key 策略。
+1. 在维护窗口保存现有版本、网关状态、应用配置和必要历史，确保当前任务已完成。用本分支构建出的管理端安装或升级**测试网关**。按[升级手册](GATEWAY-UPGRADE.md)确认管理端显示网关 `0.58.0`。已有用户迁往独立账号时，先读[迁移手册](MIGRATION.md)。VS Code 要求网关提供 Key 策略。
 2. 核对 CloudCLI 和 Codex。部署脚本 `vps/agent/agent.py` 固定 CloudCLI 1.37.7，其随附的 Codex 可以单独更新。网关默认查找 `/opt/safe-code/cloudcli/node_modules/@openai/codex/bin/codex.js`，与服务器 PATH 上的其他版本可能不同。用维护模块检查 Codex 版本、模型和当前工作账户的登录状态。离线协议测试使用 0.179.0。版本变化后请再次测试。
 3. 在“全体网关管理”中签发**测试 Key**，在“可用”里开通 Codex，打开“策略”。建议先勾选“仅限原生 Codex”，需要看文件时再启用只读浏览。保留默认工作区限制，关闭 SSH 和提权审批，暂不开启原生完全放行。自己的日常兼容 Key 可以继续使用原设置。
 4. 在 VS Code 扩展菜单选择“从 VSIX 安装”，打开 `apps/vscode/release/smartrouter-workbench.vsix`。在可信工作区打开 SmartRouter 活动栏，点击插头，输入管理端签发的 `cf2.` Key。也可使用本分支的 Windows 客户端。iPhone 网页由新版网关内嵌。Android 原生应用须从同一分支重新打包。

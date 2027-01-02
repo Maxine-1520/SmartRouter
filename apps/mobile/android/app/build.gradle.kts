@@ -24,8 +24,8 @@ android {
         minSdk = 26
         // 34：不强制全面屏绘制，状态栏和导航栏由系统留出，界面不必处理系统栏遮挡
         targetSdk = 34
-        versionCode = 28
-        versionName = "2.11.0"
+        versionCode = 29
+        versionName = "2.12.0"
     }
 
     signingConfigs {
