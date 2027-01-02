@@ -146,8 +146,22 @@ module.exports = async function verifyClaude({a1,a2,pa,pa2,api,admin,ready,conne
         const data = await api(a1,'sessions/'+job.sessionId+'/tasks');
         return data.tasks.some(x=>x.id===start.taskId && x.status==='completed' && x.follow==='answered');
       },40);
-      const page = await api(a1,'sessions/'+job.sessionId+'/messages?view=turns');
+      // The provider reports the result before its historical index and running list settle.
+      // A live turn deliberately returns uncollapsed tools. Verify the first settled page.
+      let pending;
+      const page = await wait(async()=>{
+        const history = await api(a1,'sessions/'+job.sessionId+'/messages?view=turns');
+        const active = (await admin({op:'status'})).active;
+        if (active || !history.messages.some(x=>x.kind==='process' || x.kind==='tool_use')) {
+          const reason = active ? 'active run' : 'history index';
+          if (pending!==reason) console.log('Waiting for Claude '+kind+' '+reason);
+          pending = reason;
+          return false;
+        }
+        return history;
+      });
       assert(page.turnOffset>0 && JSON.stringify(page.messages).includes('SR_CLAUDE_OK'));
+      assert(!page.messages.some(x=>x.kind==='tool_use'));
       const folded = page.messages.find(x=>x.kind==='process');
       assert(folded?.processId);
       const detail = await api(a1,'sessions/'+job.sessionId+'/messages?offset=0&process='+folded.processId);
